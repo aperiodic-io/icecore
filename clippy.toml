@@ -1,0 +1,11 @@
+# The clock seam: the time and unbounded queues are read through each crate's `clock` module,
+# which a deterministic simulator replaces. Nothing else calls these. (`Instant::elapsed` reads
+# the clock inside std: write `clock::now() - start`.)
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "read the time through the crate's `clock::now`" },
+    { path = "std::time::Instant::elapsed", reason = "it reads the clock: `clock::now() - start`" },
+    { path = "std::time::SystemTime::now", reason = "read the time through the crate's `clock::system_now`" },
+    { path = "tokio::time::Instant::now", reason = "read the time through the crate's `clock` module" },
+    { path = "tokio::time::Instant::elapsed", reason = "it reads the clock: `clock::now() - start`" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "make the channel in the crate's `clock` module, with the clock" },
+]

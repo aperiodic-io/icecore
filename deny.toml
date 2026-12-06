@@ -1,0 +1,36 @@
+# Dependency licences a public Apache-2.0 release can carry (the design notes):
+# `cargo deny check licenses`. Permissive only; no copyleft is needed today.
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "BSL-1.0",              # xxhash-rust, ryu
+  "CDLA-Permissive-2.0",  # webpki-roots' Mozilla CA list
+  "CC0-1.0",              # tiny-keccak (public domain): parquet's ahash on wasm32 alone
+]
+# the unpublished crates (`publish = false`)
+private = { ignore = true }
+
+# `cargo deny check advisories bans sources` (ci.yml, publication): no RustSec advisory, every
+# crate from crates.io. An ignore names its advisory and why it stays.
+[advisories]
+ignore = [
+  # chrono and humantime unmaintained (informational, no patched version): object_store needs
+  # both, the gateway formats its RFC 3339 dates with chrono, and the benches' and tests' iggy,
+  # rskafka and cucumber need them too.
+  { id = "RUSTSEC-2026-0543", reason = "chrono: object_store, the gateway's dates, iggy, rskafka" },
+  { id = "RUSTSEC-2026-0542", reason = "humantime: object_store, iggy, cucumber" },
+]
+
+[bans]
+multiple-versions = "warn" # (two majors of rand, syn, ... through dependencies: not ours to fix)
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

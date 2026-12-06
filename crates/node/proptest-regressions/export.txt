@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2af4ab56aceb25f15f24c02fcf825b8f19cdf0a08aa6f3f126625510518d672d # shrinks to adds = [], gone = [], wms = [], hour = false
+cc 0ceaf61bd6e2a4c7acc660b89360944556beac8d8786c7ab34b0325ae84a5d6a # shrinks to p = Part { topic: "-𐀀: \u{b}[", dt: "0000-00-00", hr: None }, at = Index(7939105044381326012), x = 115
+cc 9fd073609c989873c779f74d4f0e6e1a6b83446f1bd4d66db3f7ff86d9617de0 # shrinks to steps = [Append(1, 1), Pass, Append(1, 1), Append(0, 1), FailCommit, Append(0, 1)]
+cc c893de0e3125f72aea38be1602db582a7ae9754f0faafb06ff9ee9039df2c2f4 # shrinks to a = "", b = ".", n = 1
+cc d7a1b4acb49128c7bbb88cd9d47f2f931b8bf0912cb402e1ee8beb6e0bca5de7 # shrinks to steps = [Append(1, 1), Append(0, 1)]

@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"revoke_key","tenant":"t","key":"k"}}

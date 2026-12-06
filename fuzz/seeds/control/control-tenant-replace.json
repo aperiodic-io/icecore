@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"replace","from":1,"nodes":[{"id":0,"domain":"a","addr":"127.0.0.1:7000"}],"rules":{"scheme":1,"target_copies":2,"copies":{"t/":3}}}}

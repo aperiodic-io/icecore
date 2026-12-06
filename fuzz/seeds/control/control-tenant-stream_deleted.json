@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"stream_deleted","stream":"t/s"}}

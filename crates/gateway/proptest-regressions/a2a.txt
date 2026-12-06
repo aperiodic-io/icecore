@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ba946267839f1dcd899baa166d3b4039111a37b5119980cebdc830d7b5b57806 # shrinks to days = 0, ms = 0
+cc 7445699f6beca944b85174cab1b4c73312691d375531fdd8f7adc0f8131b7401 # shrinks to events = [Object {"task": Object {"contextId": String("c"), "history": Array [Object {"messageId": String("m"), "parts": Array [Object {"text": String("hi")}], "role": String("ROLE_USER")}], "id": String("t"), "status": Object {"state": String("TASK_STATE_SUBMITTED")}}}]
+cc 8e4ac99bc08af73fdb6419d424897465a6c0a175168e29f8aeec9093689d2f04 # shrinks to body = []
+cc fdfda00d99e22083dc64fc1fafbf96259b9195964b28c29c4ee33817debe77f4 # shrinks to a = "", b = ""
+cc 92c83ac8c3e6ad84a98f7175a5ec926206b342db11990426a5a975267441a9f4 # shrinks to events = [Object {"task": Object {"contextId": String("c"), "history": Array [Object {"messageId": String("m"), "parts": Array [Object {"text": String("hi")}], "role": String("ROLE_USER")}], "id": String("t"), "status": Object {"state": String("TASK_STATE_SUBMITTED")}}}, Object {"statusUpdate": Object {"contextId": String("c"), "status": Object {"state": String("TASK_STATE_COMPLETED")}, "taskId": String("t")}}, Number(7)]

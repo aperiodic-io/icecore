@@ -1,0 +1,1 @@
+{"op":"status","node_id":0,"domain":"a","batches":1,"events":2,"bytes":3,"wal_bytes":4,"fsyncs":5,"segments":1,"recovery_scanned_bytes":0,"dedup_dropped":0,"dedup_entries":0,"dedup_window_s":0,"logs":[{"log":{"stream":"t/s","writer":"w","epoch":1},"contiguous":3,"high":4}],"streams_hot":1,"streams_dormant":0}

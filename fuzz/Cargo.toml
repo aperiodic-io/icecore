@@ -1,0 +1,84 @@
+# Fuzz targets for the codecs, the archive chunk's and pack's decoders, and the
+# decoders of what the network sends a node (frames, batches, control JSON) (cargo-fuzz, a nightly
+# toolchain):
+#   cargo +nightly fuzz run frame -- -max_total_time=60
+# Its own workspace: libFuzzer and the sanitizer are not part of the product's build.
+[package]
+name = "icecore-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+icecore-client = { path = "../clients/rust" }
+icecore-node = { path = "../crates/node" }
+# (the archive and batch targets seal what they hand the decoders)
+crc32c = "0.6"
+# (the wire targets: frames read from a socket, JSON bodies)
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1"
+serde = "1"
+serde_json = "1"
+tokio = "1"
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reader"
+path = "fuzz_targets/reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "round_trip"
+path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batch"
+path = "fuzz_targets/batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_round_trip"
+path = "fuzz_targets/wire_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false

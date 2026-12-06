@@ -1,0 +1,57 @@
+[package]
+name = "icecore-client"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Rust SDK for Icecore: producers with dedup keys, readers with cursors valid on every node"
+repository.workspace = true
+rust-version = "1.90"
+
+[dependencies]
+icecore-codec = { path = "../codec", optional = true }
+icecore-wire = { path = "../../crates/wire", default-features = false }
+anyhow = "1"
+bytes = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[features]
+default = ["agents"]
+# Agent sessions (the design notes §4.2): context extents and every item marked
+# `cfg(feature = "agents")`. Off, the crate has no agent code: an agent setting or request is refused.
+agents = ["icecore-wire/agents", "dep:icecore-codec"]
+# A Icecore cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
+# started at will.
+testkit = []
+
+[dev-dependencies]
+parking_lot = "0.12"
+proptest = "1"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[[test]]
+name = "sdk"
+required-features = ["testkit"]
+
+[[test]]
+name = "model"
+required-features = ["testkit"]
+
+[[test]]
+name = "smoke"
+required-features = ["testkit"]
+
+# (the trace codec's workloads: agents only)
+[[example]]
+name = "sessions"
+required-features = ["agents"]
+
+[[example]]
+name = "transit"
+required-features = ["agents"]
+
+[lints]
+workspace = true

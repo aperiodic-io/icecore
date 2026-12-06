@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4b0e0a4934be101db564fd0f001a8dd135ed38b7085a4921c4450d13caadde01 # shrinks to spans = [], groups = 1, strings = false
+cc 8dcd9a2b9fe0efdcabfdeaa31d2a295de34a68328a260821cfed4779c0adcf53 # shrinks to spans = [Span { trace_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], span_id: [0, 0, 0, 0, 0, 0, 0, 0], parent_span_id: None, name: "", kind: 0, start_ns: 0, end_ns: 0, status_code: 0, status_message: "", attributes: [("gen_ai.conversation.id", Array([Double(-121306696.79416145)]))] }], groups = 1, strings = false

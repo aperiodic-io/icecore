@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e0f8797264993bedacd1ac45636a47e34143bfe5dd45b4ee8bdb7d8b52953840 # shrinks to rs = []
+cc 85cbf56641644a2e59413f9a7a51d3e953fa751bdf7c7c7ed62204c6b5996291 # shrinks to at = 0, until = 0, now = 0, ended = false
+cc 8cfc5bbbde7df3eea7f5016498af807639aeaea1d369f1ae1e2633393e1da996 # shrinks to id = "0a0aa00000a00aaa00aaa0aaaaaaaa0a", other = ""
+cc c47678857b511988c9432c7e3f7a071d506c94a42b6e0cf1f3f04a6d0917dbeb # shrinks to r = Created { tool: "a", arguments: Object {"s": String("")}, at_ms: 0, ttl_ms: 0, until_ms: 0 }, junk = []

@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Icecore viewer</title>
+<style>
+:root { --bg: #fafafa; --fg: #1d1d1f; --mute: #6b6b70; --line: #dcdce0; --card: #fff; --accent: #2557d6; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151517; --fg: #ececee; --mute: #9a9aa2; --line: #2e2e33; --card: #1e1e21; --accent: #7aa2ff; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 15px; margin: 0 12px 0 0; }
+input, button { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+main { display: grid; grid-template-columns: minmax(160px, 260px) 1fr; min-height: calc(100vh - 52px); }
+@media (max-width: 640px) { main { grid-template-columns: 1fr; } }
+nav { border-right: 1px solid var(--line); padding: 8px; overflow: auto; }
+nav a { display: block; padding: 4px 6px; border-radius: 4px; color: inherit; text-decoration: none; word-break: break-all; }
+nav a:hover, nav a.on { background: var(--card); color: var(--accent); }
+section { padding: 8px 16px; overflow: auto; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.mute { color: var(--mute); }
+.event { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+.event .meta { color: var(--mute); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+.event .meta a { color: var(--accent); cursor: pointer; }
+pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.4 ui-monospace, monospace; }
+.turn { margin-top: 6px; }
+.turn b { text-transform: capitalize; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Icecore</h1>
+  <span id="auth">
+    <input id="token" type="password" placeholder="token" autocomplete="off" size="18">
+    <input id="prefix" placeholder="prefix (optional)" size="14">
+    <button id="list">List streams</button>
+  </span>
+  <span id="status" class="mute"></span>
+</header>
+<main>
+  <nav id="streams"></nav>
+  <section>
+    <div class="bar">
+      <strong id="name" class="mute">No stream</strong>
+      <button id="start" hidden>From the start</button>
+      <button id="share" hidden>Share link</button>
+      <button id="fork" hidden>Fork here</button>
+      <button id="digest" hidden>Digest</button>
+    </div>
+    <div id="note" class="mute"></div>
+    <div id="events"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const url = new URL(location.href);
+const share = url.searchParams.get("share");
+let token = "";
+try { token = sessionStorage.getItem("icecore-token") || ""; } catch (_) {}
+$("token").value = token;
+let follow = null; // the AbortController of the tail being followed
+let current = null; // { stream, cursor }
+
+const path = (s) => s.split("/").map(encodeURIComponent).join("/");
+const headers = () => (token && !share ? { Authorization: "Bearer " + token } : {});
+const q = (more) => {
+  const p = new URLSearchParams(more);
+  if (share) p.set("share", share);
+  const s = p.toString();
+  return s ? "?" + s : "";
+};
+const say = (t) => { $("status").textContent = t; };
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+
+async function list() {
+  token = $("token").value.trim();
+  try { sessionStorage.setItem("icecore-token", token); } catch (_) {}
+  const prefix = $("prefix").value.trim();
+  const r = await fetch("/v1/streams" + (prefix ? "?prefix=" + encodeURIComponent(prefix) : ""), { headers: headers() });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) return say(r.status + ": " + (body.error || "refused"));
+  const nav = $("streams");
+  nav.replaceChildren();
+  for (const s of body.streams || []) {
+    const a = el("a", "", s);
+    a.href = "#";
+    a.onclick = (e) => { e.preventDefault(); open(s, ""); };
+    nav.append(a);
+  }
+  say((body.streams || []).length + " streams" + (body.more ? ", more" : ""));
+}
+
+// A model call as a transcript: the request's messages, and the answer's text.
+function transcript(v) {
+  const turns = [];
+  const text = (c) => typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => p.text || p.content || "").join("") : JSON.stringify(c);
+  if (v.system) turns.push(["system", text(v.system)]);
+  for (const m of v.messages || []) turns.push([m.role || "?", text(m.content)]);
+  for (const c of v.choices || []) if (c.message) turns.push([c.message.role || "assistant", text(c.message.content)]);
+  if (v.role && v.content) turns.push([v.role, text(v.content)]);
+  return turns;
+}
+
+function render(e, from) {
+  const card = el("div", "event");
+  const meta = el("div", "meta");
+  meta.append(el("span", "", e.writer + " · epoch " + e.epoch + " · seq " + e.seq));
+  if (e.time_us) meta.append(el("span", "", new Date(e.time_us / 1000).toISOString()));
+  const seek = el("a", "", "follow from here");
+  seek.onclick = () => open(current.stream, from);
+  meta.append(seek);
+  card.append(meta);
+  if (e.text === undefined) {
+    card.append(el("pre", "mute", "(" + Math.floor(e.base64.length * 3 / 4) + " bytes, not text)"));
+    return card;
+  }
+  let v;
+  try { v = JSON.parse(e.text); } catch (_) {}
+  const turns = v && typeof v === "object" ? transcript(v) : [];
+  if (turns.length) {
+    for (const [role, t] of turns) {
+      const d = el("div", "turn");
+      d.append(el("b", "", role + ": "), el("span", "", t));
+      card.append(d);
+    }
+    const raw = el("details");
+    raw.append(el("summary", "mute", "JSON"), el("pre", "", JSON.stringify(v, null, 2)));
+    card.append(raw);
+  } else {
+    card.append(el("pre", "", v !== undefined ? JSON.stringify(v, null, 2) : e.text));
+  }
+  return card;
+}
+
+// Follows `stream` from position `from` ("" is its start): the tail's server-sent events,
+// read with fetch (EventSource cannot send a token; a share link rides in the query).
+async function open(stream, from) {
+  if (follow) follow.abort();
+  follow = new AbortController();
+  current = { stream, cursor: from };
+  $("name").textContent = stream;
+  $("name").className = "";
+  for (const a of $("streams").children) a.classList.toggle("on", a.textContent === stream);
+  $("events").replaceChildren();
+  $("start").hidden = false;
+  $("share").hidden = !!share || !token;
+  probe(stream);
+  say("following");
+  try {
+    const r = await fetch("/v1/streams/" + path(stream) + "/tail" + q(from ? { cursor: from } : {}), { headers: headers(), signal: follow.signal });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      return say(r.status + ": " + (body.error || "refused"));
+    }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let end;
+      while ((end = buf.indexOf("\n\n")) >= 0) {
+        const msg = buf.slice(0, end);
+        buf = buf.slice(end + 2);
+        const data = msg.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).join("\n");
+        if (!data) continue;
+        const page = JSON.parse(data);
+        if (page.error) { say("ended: " + page.error); continue; }
+        const at = current.cursor;
+        for (const e of page.events) $("events").append(render(e, at));
+        current.cursor = page.cursor;
+      }
+    }
+    say("ended");
+  } catch (e) {
+    if (e.name !== "AbortError") say("ended: " + e.message);
+  }
+}
+
+// The fork and digest buttons show only where this gateway answers those routes.
+async function probe(stream) {
+  $("fork").hidden = $("digest").hidden = true;
+  const base = "/v1/streams/" + path(stream);
+  const answers = async (r) => r.status !== 404 || (await r.json().catch(() => ({}))).error !== "no such request";
+  try {
+    $("digest").hidden = !(await answers(await fetch(base + "/digest" + q({}), { headers: headers() })));
+    // (a fork with no source forks nothing: the door says whether it knows the route)
+    if (!share) $("fork").hidden = !(await answers(await fetch(base + "/fork", { method: "POST", headers: headers(), body: "{}" })));
+  } catch (_) {}
+}
+
+$("list").onclick = list;
+$("start").onclick = () => open(current.stream, "");
+$("share").onclick = async () => {
+  const r = await fetch("/v1/streams/" + path(current.stream) + "/share?ttl_s=86400", { method: "POST", headers: headers() });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) return say(r.status + ": " + (body.error || "refused"));
+  const link = location.origin + "/ui?" + new URLSearchParams({ stream: current.stream, share: body.share });
+  $("note").replaceChildren(el("span", "", "Read-only for a day: "), Object.assign(el("a", "", link), { href: link }));
+};
+$("fork").onclick = async () => {
+  const to = prompt("Fork into stream:", current.stream + "-fork");
+  if (!to) return;
+  const r = await fetch("/v1/streams/" + path(to) + "/fork", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ from: current.stream, cursor: current.cursor }) });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) return say(r.status + ": " + (body.error || "refused"));
+  open(to, "");
+};
+$("digest").onclick = async () => {
+  const r = await fetch("/v1/streams/" + path(current.stream) + "/digest" + q({}), { headers: headers() });
+  const body = await r.json().catch(() => ({}));
+  $("note").replaceChildren(el("pre", "", JSON.stringify(body, null, 2)));
+};
+
+if (share) {
+  $("auth").hidden = true;
+  $("streams").hidden = true;
+  open(url.searchParams.get("stream") || "", "");
+} else if (token) {
+  list();
+}
+</script>
+</body>
+</html>

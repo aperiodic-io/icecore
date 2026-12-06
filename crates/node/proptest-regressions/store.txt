@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c852d5700cb48dee5696cbdb443eae7566fc153946c99b31a2458a5b7e1f3522 # shrinks to ops = [Write(0), Sync(Index(0)), Read(1), Write(0), Sync(Index(0))]
+cc a29a1f7d7499e3301db0068c3e458e365c517d2a66b80cdba2b6b6082b0bb67b # shrinks to ops = [Write(1, Index(3689348814741910324)), Write(0, Index(0)), Sync(Index(0)), Write(1, Index(0)), Sync(Index(0)), Sync(Index(0)), Write(0, Index(0))]
+cc 7165af08e40e6aee2b914ce8bab272e181f1fb8b6f112c051937aaabfa311c0b # shrinks to ops = [Write(2, Index(0)), Write(0, Index(0)), Write(0, Index(0)), Sync(Index(0)), Trim(0), Write(0, Index(0)), Doze, Write(0, Index(0)), Pack(2), Read]
+cc 60ec93766341bf18e68012c9df5f55512f37a57cbeeea4d67adb55b339a219aa # shrinks to ops = [Adopt(1, 4), Write(1, Index(14757395258967641293)), Sync(Index(0)), Write(0, Index(0)), Sync(Index(0)), Write(0, Index(0)), Sync(Index(0)), Read, Trim(0), StartAt(1, 6), Read]
+cc d45bc2d7d1d24bc981d5ea52c0c6c25916b553d6e158334843b944e303b199eb # shrinks to ops = [Write(0, Index(0)), Write(1, Index(0)), Sync(Index(0)), Sync(Index(0)), Write(1, Index(0)), Sync(Index(0)), Write(1, Index(0)), Read, Sync(Index(0)), Trim(0), StartAt(0, 2), Pack(0), Read]

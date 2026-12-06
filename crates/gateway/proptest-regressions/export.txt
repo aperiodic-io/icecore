@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc aa5b28ebdaf1ada6ae306bb65ae599b0b55394d5901bed1b17d49dee25b2bda2 # shrinks to calls = [(false, 1, false)], order = []
+cc ec3b76db531906b76fe8519a4d56955c36262a2be6751a076ce1bb08f9d3a54a # shrinks to events = [Event { stream: "a/a", writer: "__owner", epoch: 0, seq: 0, event_time_us: 0, payload: b"null" }]
+cc c4278f4ea6b11c04ec69428ffddec1c9008d4da5e594e97c2ddcdda7dd84da47 # shrinks to events = [Event { stream: "a/a", writer: "__owner", epoch: 0, seq: 0, event_time_us: 0, payload: b"\"\x80\"" }]

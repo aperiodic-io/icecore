@@ -1,0 +1,46 @@
+[package]
+name = "icecore-storage"
+description = "Node-local durable segment log for the Icecore broker (Linux only)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+# Dev-only, for the deterministic simulation (crates/cluster/tests/sim.rs): the log's files on
+# the simulated host's disk (turmoil's `unstable-fs`), lost at its crash unless synced. Never on
+# in a build that ships.
+[features]
+sim = ["dep:turmoil"]
+
+[dependencies]
+bytes = "1"
+crc32c = "0.6"
+# fallocate, safely. `use-libc`: through libc, where the acceptance tests' shim of a full disk
+# sees it (tests/acceptance/lostwrites.c)
+rustix = { version = "1", features = ["fs", "use-libc"] }
+thiserror = "2"
+turmoil = { version = "0.7.2", optional = true, features = ["unstable-fs"] }
+
+[dev-dependencies]
+gungraun = "0.19.4"
+proptest = "1"
+rand = "0.9"
+tempfile = "3"
+
+# The log on the simulated disk, crashed at random (the `sim` feature's seam)
+[[test]]
+name = "sim_disk"
+required-features = ["sim"]
+
+# Instruction-count gate (CI fails a PR that adds more than 2% instructions)
+[[bench]]
+name = "gate"
+harness = false
+
+# The concurrency models' engine (`model_shuttle`), built only for them (`--cfg shuttle`)
+[target.'cfg(shuttle)'.dev-dependencies]
+shuttle = "0.9.10"
+
+[lints]
+workspace = true

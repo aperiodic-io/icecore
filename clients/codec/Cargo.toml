@@ -1,0 +1,33 @@
+[package]
+name = "icecore-codec"
+description = "The trace codec (zstd with the previous event as its prefix), and its encoder behind a C ABI: WebAssembly for the TypeScript SDK, a shared library for the Python SDK"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.90"
+version.workspace = true
+
+# (an rlib for its tests; `clients/codec/build.sh` builds the cdylib with `cargo rustc
+# --crate-type cdylib`: a cdylib in every build carries the same unmangled symbols as the test
+# binary, and llvm-cov then counts the tests' calls of them as none)
+
+[dependencies]
+anyhow = "1"
+zstd = { version = "0.14.4", default-features = false }
+proptest = { version = "1", optional = true }
+
+[features]
+# the C ABI (`abi`, its `#[no_mangle]` exports): build.sh and setup.py's builds of the SDKs'
+# libraries alone, not every crate that takes the codec (its tests build it with `cfg(test)`)
+abi = []
+# the sessions the codec's tests write, for the mesh's reader tests
+sessions = ["dep:proptest"]
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+# (the props' hand-made frames carry zstd's checksum: XXH64's low 32 bits)
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+[lints]
+workspace = true

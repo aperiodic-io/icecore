@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a36b98f54995ec87195f274f4859b159ee03c7e0bb2ccc7037966e0408c3b243 # shrinks to fail_after = None, ops = [Burst([(826, true)]), Burst([(1235, true), (1627, true), (2462, true), (2229, false), (2076, false)]), Burst([(2551, false), (1789, false), (2831, false), (297, false)]), Burst([(2665, true), (2970, true)]), Burst([(216, true), (1961, false), (2469, false), (2827, false), (2605, false)]), Retain(121856), Retain(89088), Burst([(2482, false), (1628, true), (800, false), (2918, false), (1134, true)]), Burst([(1673, true), (424, false), (839, false)]), Burst([(1181, true), (2425, false), (643, false), (2517, false), (2108, true)]), Burst([(869, true)]), Burst([(620, true)]), Burst([(2698, false), (2045, true), (617, false)])]

@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"set_class","tenant":"t","class":{"retention_ms":60000,"extents":true,"append_bytes_per_s":null,"stored_bytes":1024,"streams":8,"pack":false}}}

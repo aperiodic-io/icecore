@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"restore","commands":[{"op":"create_tenant","id":"t"},{"op":"delete_tenant","id":"t"}]}}

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 042cc037fb7d42d88056025ed399f9d2cb910faa1d9d4d0f89227ee3c0b8d65d # shrinks to up = "a", rest = ""
+cc 2c81f53e3f0eb8aefb69bff6c674de70f97e7355bab5c4bdfbe56dd86d6ab895 # shrinks to events = [(["event: message_stop"], false)], torn = "", cuts = []
+cc 6e6ec862f1ecca62e4572a5ac7e0c620d316b3af65b63baf2c8bc7f881b052b3 # shrinks to mine = [], named = "a"
+cc 433713882ab3c21eaa46120286b28dda51f37252b4ecd31590cf2ad9fe67f9b9 # shrinks to segments = ["v1", "a"], seps = ["/", "\\", "/", "/", "/", "/"]

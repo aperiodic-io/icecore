@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1340547af93b99ad4e816cb843fb85906c08deb703e34073276332c71d5fcd59 # shrinks to frames = [[(0, 0, false, false)]]
+cc f258a51f404d638d5ac30ec5270fa5fd319d3becb559442a2675c9d856971ca3 # shrinks to frames = [[(1, 0, false, false), (0, 1, false, false), (1, 2, false, false), (1, 2, false, false), (2, 1, false, false)], [(0, 2, false, false), (1, 2, false, false), (0, 2, false, false), (0, 2, false, true), (1, 1, true, false)]]
+cc 0fdb014d73cbcebda1a9ef53f302ff2487dfca11c6c044ed21b65e8d2bc3c7c9 # shrinks to frames = [[(1, 1, true, false), (1, 0, false, false)]]

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/storage", "crates/wire", "crates/node", "crates/gateway", "clients/codec", "clients/rust"]
+exclude = ["fuzz"]
+
+# Every member opts in (`[lints] workspace = true`). `unsafe_code` is denied here, and forbidden
+# at the root of a crate that has none; an unsafe block allows it where it is, with its reason.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(shuttle)", "cfg(tokio_unstable)"] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+# (the public core's, which publishes the SDKs too: each brand's export renames it)
+repository = "https://github.com/aperiodic-io/icecore"
+# the toolchain's (rust-toolchain.toml), the only one these crates are built with; icecore-wire and
+# icecore-client say the older one CI also builds them with
+rust-version = "1.97"
+
+[profile.release]
+debug = 1
+codegen-units = 4

@@ -1,0 +1,1 @@
+{"op":"placement","version":1,"nodes":[{"id":0,"domain":"a","addr":"127.0.0.1:7000"}],"scheme":1,"target_copies":2,"copies":{"t/":3},"settled":true}

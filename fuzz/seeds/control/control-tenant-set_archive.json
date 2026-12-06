@@ -1,0 +1,1 @@
+{"op":"tenant","command":{"op":"set_archive","tenant":"t","archive":"s3://b"}}

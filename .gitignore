@@ -1,0 +1,15 @@
+/target
+/run
+# a CI job's own toolchains and Kani (RUSTUP_HOME, KANI_HOME in .github/workflows/ci.yml)
+/.rustup
+/.kani
+*.secret
+/results/harness*/
+/mutants.out*/
+# Model checker cache
+.models-pass/
+__pycache__/
+clients/python/libicecore_codec.*
+clients/typescript/codec.wasm
+clients/python/build/
+clients/python/*.egg-info/

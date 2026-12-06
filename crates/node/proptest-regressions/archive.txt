@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 063e0e2a0e833e79299cd904b24e0dd853867cf9bdae281e57b50795089849dc # shrinks to log = LogId { stream: "a", writer: "A", epoch: 0 }, other = LogId { stream: "a", writer: "A", epoch: 0 }, from = 0, below = 0, sizes = [0], flip = Index(0), big = true, times = [0, 0, 0, 0, 0, 0]
