@@ -23,6 +23,7 @@ pub mod owned;
 mod smallmap;
 pub use icecore_wire::proto;
 pub use icecore_wire::rpc;
+pub mod sigterm;
 pub mod store;
 pub mod summary;
 #[cfg(any(test, feature = "test-util"))]

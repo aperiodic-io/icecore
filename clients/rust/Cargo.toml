@@ -6,10 +6,14 @@ license = "Apache-2.0"
 description = "Rust SDK for Icecore: producers with dedup keys, readers with cursors valid on every node"
 repository.workspace = true
 rust-version = "1.90"
+readme = "README.md"
+documentation = "https://docs.rs/icecore-client"
+keywords = ["streaming", "broker", "log", "dedup", "sdk"]
+categories = ["network-programming", "asynchronous", "database"]
 
 [dependencies]
-icecore-codec = { path = "../codec", optional = true }
-icecore-wire = { path = "../../crates/wire", default-features = false }
+icecore-codec = { path = "../codec", version = "0.1.0", optional = true }
+icecore-wire = { path = "../../crates/wire", version = "0.1.0", default-features = false }
 anyhow = "1"
 bytes = "1"
 serde_json = "1"
@@ -24,6 +28,9 @@ agents = ["icecore-wire/agents", "dep:icecore-codec"]
 # A Icecore cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
 # started at will.
 testkit = []
+# The low-level wire client under the SDK (`Client::mesh`, `Client::tail`, `Owner::takeover` at
+# an epoch of the caller's): icecore-wire's API and its errors, outside this crate's.
+wire = []
 
 [dev-dependencies]
 parking_lot = "0.12"

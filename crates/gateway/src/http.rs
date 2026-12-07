@@ -62,7 +62,7 @@ pub(crate) type Body = BoxBody<Bytes, Infallible>;
 /// in chunks as it reads it; here the whole body is held while it is encoded).
 pub const MAX_EVENT: usize = 64 << 20;
 /// The content type of an append whose body is an event the client encoded
-/// (`icecore_client::extents::Encoder::encode`), sent with its `Idempotency-Key`.
+/// (`icecore_wire::extents::Encoder::encode`), sent with its `Idempotency-Key`.
 pub const EXTENTS: &str = "application/x-icecore-extents";
 /// Bytes of stored batches a read looks at by default, and at most. What a page holds is
 /// bounded apart from it: the events of a read rebuild to about
@@ -105,6 +105,8 @@ pub enum Route {
     Share(String),
     /// `POST /v1/traces`: OTLP/HTTP spans (`crate::otlp`).
     Traces,
+    /// `POST /v1/logs`: OTLP/HTTP log records (`crate::otlp`).
+    Logs,
     /// `GET /v1/streams/<s>/digest`: the stream's history as a digest (`chain`).
     Digest(String),
     /// `POST /v1/agui/threads/<t>/events` (`/input`: true): an AG-UI thread's (`agui`).
@@ -174,6 +176,9 @@ pub fn route(method: &Method, path: &str) -> Option<Route> {
     }
     if path == "/v1/traces" {
         return (method == Method::POST).then_some(Route::Traces);
+    }
+    if path == "/v1/logs" {
+        return (method == Method::POST).then_some(Route::Logs);
     }
     if let Some((thread, input)) = crate::agui::route(path) {
         return match *method {
@@ -260,7 +265,7 @@ fn too_large_in(stream: &str, len: usize) -> Result<(), Refusal> {
 /// stream: a chunk tag, then format version 1 (the extents codec's). No gateway wrote a later
 /// version there, so a raw event that begins as one is raw, and is read and put as such.
 fn looks_encoded(p: &[u8]) -> bool {
-    p.len() > 1 && p[0] <= icecore_client::chunks::ABORT && p[1] == 1
+    p.len() > 1 && p[0] <= icecore_wire::chunks::ABORT && p[1] == 1
 }
 
 /// A raw stream's event an older gateway wrote encoded (before `agents/` was raw) is refused
@@ -559,8 +564,8 @@ fn reclaim() -> Refusal {
 
 /// What an owner's refusal answers with (`Owner::takeover`, `Owner::append`): a newer owner's
 /// fence 409 `fenced`, a delete 404 `deleted`, anything else 503.
-pub(crate) fn owner_refusal(e: &anyhow::Error) -> Refusal {
-    match e.downcast_ref::<OwnerRefused>() {
+pub(crate) fn owner_refusal(e: &icecore_client::Error) -> Refusal {
+    match e.refused() {
         Some(OwnerRefused::Fenced(newer)) => fenced(*newer),
         Some(OwnerRefused::Deleted(floor)) => refuse_as(
             StatusCode::NOT_FOUND,
@@ -578,10 +583,14 @@ pub(crate) fn owner_refusal(e: &anyhow::Error) -> Refusal {
 /// What an owner's read that failed with `e` answers: a read is told of a delete by no node,
 /// as an append is, so the nodes' floor says (`floor`): one above the claim's `epoch` is 404
 /// `deleted`; else, or with no floor known, `e`'s refusal (`owner_refusal`).
-fn read_refusal(e: &anyhow::Error, floor: Result<u64>, epoch: u64) -> Refusal {
+fn read_refusal(
+    e: &icecore_client::Error,
+    floor: icecore_client::Result<u64>,
+    epoch: u64,
+) -> Refusal {
     match floor {
         Ok(floor) if floor > epoch => {
-            owner_refusal(&anyhow::Error::new(OwnerRefused::Deleted(floor)))
+            owner_refusal(&icecore_client::Error::new(OwnerRefused::Deleted(floor)))
         }
         _ => owner_refusal(e),
     }
@@ -725,7 +734,7 @@ pub(crate) fn most_owned(stream: &str) -> usize {
 // Limitation: a decoder an owner, up to the codec's arena bound each; drop idle ones if owners pile up
 struct Held {
     owner: Owner,
-    arena: Option<(icecore_client::extents::Decoder, u64)>,
+    arena: Option<(icecore_wire::extents::Decoder, u64)>,
 }
 
 struct Writer {
@@ -1294,7 +1303,8 @@ impl Http {
         let tenant = &*held;
         tenant.meter(Use::Requests, 1);
         match route {
-            Route::Traces => crate::otlp::traces(self, held.clone(), req).await,
+            Route::Traces => crate::otlp::post::<crate::otlp::Span>(self, held.clone(), req).await,
+            Route::Logs => crate::otlp::post::<crate::otlp::Log>(self, held.clone(), req).await,
             Route::Append(stream) => {
                 scoped(tenant.cfg.writes(&stream), &stream)?;
                 self.append(tenant, &stream, req).await
@@ -1316,8 +1326,9 @@ impl Http {
                     );
                     return refuse(StatusCode::BAD_REQUEST, why);
                 };
-                let unknown =
-                    |e: anyhow::Error| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}"));
+                let unknown = |e: icecore_client::Error| {
+                    refuse(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}"))
+                };
                 if matches!(route, Route::Commit(_)) {
                     let len = content_length(&req)?;
                     if len > MAX_CURSOR_BYTES {
@@ -1863,7 +1874,7 @@ impl Http {
             Some(((writer, epoch, seq), time_us)) => {
                 // (an event this door would not take whole it does not take encoded: every
                 // reader rebuilds it)
-                match icecore_client::extents::check(&body, seq) {
+                match icecore_wire::extents::check(&body, seq) {
                     Err(why) => {
                         let why = format!("not an encoded event: {why}");
                         return refuse(StatusCode::BAD_REQUEST, why);
@@ -1881,7 +1892,7 @@ impl Http {
                 // that compressed differently would do the same: compression off here if a
                 // bump ever does
                 let mut p = self.client.producer_at(stream, &writer, epoch, seq);
-                p.set_batch_codec(icecore_client::proto::BatchCodec::Lz4);
+                p.set_batch_codec(icecore_wire::proto::BatchCodec::Lz4);
                 p.set_chunked(true);
                 p.send(time_us, &[], &body);
                 let at = serde_json::json!({
@@ -1975,6 +1986,7 @@ impl Http {
         // (an event the reader refused is said, never a position past it)
         let read = (c.poll(max.clamp(1, MAX_READ_BYTES)).await)
             .and_then(|e| c.take_refused().map_or(Ok(e), Err))
+            .map_err(anyhow::Error::from)
             .and_then(|e| encoded_here(stream, &e).map(|()| e));
         match read {
             Ok(events) => {
@@ -2417,12 +2429,13 @@ impl Http {
         // each batch the copy appends: admitted, given room, and metered as an append
         let to_ = &to;
         let charge = |bytes: u64, events: u64| async move {
-            self.admit(tenant, to_, bytes).await?;
-            let room = self.room(bytes as usize).await?;
+            let refused = icecore_client::Error::new;
+            self.admit(tenant, to_, bytes).await.map_err(refused)?;
+            let room = self.room(bytes as usize).await.map_err(refused)?;
             tenant.meter(Use::AppendedEvents, events);
             tenant.meter(Use::AppendedBytes, bytes);
             tenant.meter(Use::AppendedWireBytes, bytes);
-            Ok::<_, anyhow::Error>(room)
+            Ok(room)
         };
         // the clock the door's claims are taken at (`Client::own`): a fork is above one before it
         let epoch = icecore_client::epoch_nanos();
@@ -2546,7 +2559,7 @@ impl Http {
         let stored = match encoded {
             false => body.to_vec(),
             true => {
-                let logical = match icecore_client::extents::check(body, seq) {
+                let logical = match icecore_wire::extents::check(body, seq) {
                     Ok(len) => len,
                     Err(why) => {
                         return refuse(
@@ -2563,7 +2576,7 @@ impl Http {
                     return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
                 }
                 let (back, recipe) =
-                    icecore_client::extents::header(body).expect("as `check` read it");
+                    icecore_wire::extents::header(body).expect("as `check` read it");
                 let arena = match back {
                     0 => Some((Default::default(), seq)),
                     _ => arena.filter(|a| seq.checked_sub(back) == Some(a.1)),
@@ -2624,7 +2637,7 @@ impl Http {
         h: tokio::sync::OwnedMutexGuard<Held>,
         stream: &str,
         epoch: u64,
-        r: anyhow::Result<u64>,
+        r: icecore_client::Result<u64>,
         logical: usize,
     ) -> Result<(serde_json::Value, usize), Refusal> {
         match r {
@@ -2657,7 +2670,7 @@ impl Http {
         now_us: u64,
         dedup: Option<&[u8]>,
         body: &[u8],
-    ) -> Result<serde_json::Value> {
+    ) -> icecore_client::Result<serde_json::Value> {
         let w = self.free_writer(stream).await;
         let mut g = w.lock().await;
         g.used = crate::clock::tokio_now();
@@ -2846,6 +2859,7 @@ impl Tailing {
                 )),
                 Ok(()) => (self.consumer.poll(READ_BYTES).await)
                     .and_then(|e| self.consumer.take_refused().map_or(Ok(e), Err))
+                    .map_err(anyhow::Error::from)
                     .and_then(|e| encoded_here(&self.stream, &e).map(|()| e)),
             };
             match read {
@@ -3131,11 +3145,11 @@ pub(crate) mod props {
         /// failure's own refusal.
         #[test]
         fn a_failed_owner_s_read_says_deleted_only_above_its_claim(epoch in 1..u64::MAX, by in 0..u64::MAX) {
-            let failed = || anyhow::anyhow!("node 0 holds nothing at 0");
+            let failed = || icecore_client::Error::new(std::io::Error::other("node 0 holds nothing at 0"));
             let above = epoch.saturating_add(by.max(1));
             let Refusal(status, body) = read_refusal(&failed(), Ok(above), epoch);
             prop_assert_eq!((status, body["deleted_below"].as_u64()), (StatusCode::NOT_FOUND, Some(above)));
-            for floor in [Ok(epoch), Ok(epoch.saturating_sub(by)), Err(anyhow::anyhow!("no node"))] {
+            for floor in [Ok(epoch), Ok(epoch.saturating_sub(by)), Err(icecore_client::Error::new(std::io::Error::other("no node")))] {
                 let Refusal(status, body) = read_refusal(&failed(), floor, epoch);
                 prop_assert_eq!((status, body["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some(code::UNAVAILABLE)));
             }
@@ -3144,10 +3158,10 @@ pub(crate) mod props {
         /// Why: an owner's refusal is what its client branches on: a newer owner (stop, or
         /// claim again), a delete (the session is gone), or a fault (try again). Whatever the
         /// epochs, a fence is 409 `fenced` with the newer epoch, a delete 404 `deleted` with
-        /// its floor, through the context the owner adds, and anything else 503.
+        /// its floor, and anything else 503.
         #[test]
         fn an_owner_s_refusal_says_its_code_and_epoch(e in any::<u64>(), ctx in ".{0,20}") {
-            let says = |r: OwnerRefused| owner_refusal(&anyhow::Error::new(r).context(ctx.clone()));
+            let says = |r: OwnerRefused| owner_refusal(&icecore_client::Error::new(r));
             let Refusal(status, body) = says(OwnerRefused::Fenced(e));
             prop_assert_eq!(status, StatusCode::CONFLICT);
             prop_assert_eq!(body["code"].as_str(), Some(code::FENCED));
@@ -3156,7 +3170,8 @@ pub(crate) mod props {
             prop_assert_eq!(status, StatusCode::NOT_FOUND);
             prop_assert_eq!(body["code"].as_str(), Some(code::DELETED));
             prop_assert_eq!(body["deleted_below"].as_u64(), Some(e));
-            for other in [anyhow::Error::new(OwnerRefused::Malformed), anyhow::anyhow!("{ctx}")] {
+            let other = icecore_client::Error::new(std::io::Error::other(ctx.clone()));
+            for other in [icecore_client::Error::new(OwnerRefused::Malformed), other] {
                 let Refusal(status, body) = owner_refusal(&other);
                 prop_assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                 prop_assert_eq!(body["code"].as_str(), Some(code::UNAVAILABLE));
@@ -3192,6 +3207,7 @@ pub(crate) mod props {
                 Some(Route::List) => prop_assert_eq!(path, "/v1/streams"),
                 Some(Route::Usage) => prop_assert_eq!(path, "/v1/usage"),
                 Some(Route::Traces) => prop_assert!(path == "/v1/traces" && m == 1),
+                Some(Route::Logs) => prop_assert!(path == "/v1/logs" && m == 1),
                 Some(Route::AguiPost(t, input) | Route::AguiTail(t, input)) => {
                     prop_assert!(crate::agui::thread_ok(&t) && m < 2);
                     prop_assert_eq!(crate::agui::route(&path), Some((t, input)));
@@ -4406,7 +4422,7 @@ pub(crate) mod model {
             "{a}"
         );
         // an encoded event, for the claim's own log: its arena starts in it
-        let mut enc = icecore_client::extents::Encoder::new(Default::default());
+        let mut enc = icecore_wire::extents::Encoder::new(Default::default());
         let encoded: &'static [u8] = enc.encode(0, b"encoded").unwrap().leak();
         let ct = format!("content-type: {EXTENTS}\r\n");
         let (status, a) = append(at, epoch(e1) + &ct, encoded).await;
@@ -4462,7 +4478,7 @@ pub(crate) mod model {
         assert_eq!((status, a["seq"].as_u64()), (200, Some(5)), "{a}");
         // an encoded event whose arena starts before the claim's log: refused (its log
         // starts at the claim's next sequence number, 5, and this one goes back 7 from 6)
-        let mut enc = icecore_client::extents::Encoder::new(Default::default());
+        let mut enc = icecore_wire::extents::Encoder::new(Default::default());
         enc.encode(0, b"reset").unwrap();
         let back: &'static [u8] = enc.encode(7, b"reset, and on").unwrap().leak();
         let (status, a) = append(at, epoch(e4) + &ct, back).await;
@@ -4487,7 +4503,7 @@ pub(crate) mod model {
         );
         // the bound is the event's as stored, decoded: an encoded one small on the wire that
         // decodes past it is refused too
-        let mut big = icecore_client::extents::Encoder::new(Default::default());
+        let mut big = icecore_wire::extents::Encoder::new(Default::default());
         let half = vec![7u8; most / 2 + 1];
         let first: &'static [u8] = big.encode(7, &half).unwrap().leak();
         let (status, a) = append(at, epoch(e4) + &ct, first).await;
@@ -4616,7 +4632,7 @@ pub(crate) mod model {
         let node = Node::open(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
         let (_door, at) = door_to(node_at, |_| {}).await;
-        let mut enc = icecore_client::extents::Encoder::new(Default::default());
+        let mut enc = icecore_wire::extents::Encoder::new(Default::default());
         let encoded = enc.encode(0, &[b'x'; 300]).unwrap();
         let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
         for _ in 0..2 {
@@ -4627,7 +4643,7 @@ pub(crate) mod model {
         let client = Client::connect(&[format!("tcp://{node_at}")], "tok").unwrap();
         let mut tail = client.tail("acme/s", &Cursor::default()).await.unwrap();
         let b = tail.next().await.unwrap().unwrap();
-        assert_eq!(&b.bytes[..4], icecore_client::proto::BATCH_MAGIC_Z);
+        assert_eq!(&b.bytes[..4], icecore_wire::proto::BATCH_MAGIC_Z);
         drop(node);
     }
 
@@ -4672,7 +4688,7 @@ pub(crate) mod model {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let mut enc = icecore_client::extents::Encoder::new(Default::default());
+        let mut enc = icecore_wire::extents::Encoder::new(Default::default());
         let (encoded, on) = (
             enc.encode(2, b"third, encoded").unwrap(),
             enc.encode(3, b"third, encoded, and on").unwrap(),
@@ -4706,7 +4722,7 @@ pub(crate) mod model {
         // it or before was encoded against what the door does not hold, and is refused
         let (status, a) = post(owner.clone(), b"fifth".to_vec()).await;
         assert_eq!((status, a["seq"].as_u64()), (200, Some(4)), "{a}");
-        let mut at_plain = icecore_client::extents::Encoder::new(Default::default());
+        let mut at_plain = icecore_wire::extents::Encoder::new(Default::default());
         at_plain.encode(4, b"fifth").unwrap();
         for back in [
             enc.encode(5, b"and on and on").unwrap(),
@@ -4720,7 +4736,7 @@ pub(crate) mod model {
             );
         }
         // one whose bytes do not decode to what its recipe says (damaged on its way) too
-        let mut damaged = icecore_client::extents::Encoder::new(Default::default())
+        let mut damaged = icecore_wire::extents::Encoder::new(Default::default())
             .encode(5, b"sixth")
             .unwrap();
         *damaged.last_mut().unwrap() ^= 1;
@@ -4915,7 +4931,7 @@ pub(crate) mod model {
         assert_eq!(status, 400);
         let (status, r) = ask(at, "GET", "/v1/streams/acme/s/events", "acme", b"").await;
         assert_eq!((status, texts(r)), (200, vec!["plain".to_string()]));
-        let mut enc = icecore_client::extents::Encoder::new(Default::default());
+        let mut enc = icecore_wire::extents::Encoder::new(Default::default());
         let encoded = enc.encode(0, b"x").unwrap();
         let head = format!("content-type: {EXTENTS}\r\nidempotency-key: w:1:0\r\n");
         let (status, _) = post(format!("{inbox}/events"), head, encoded).await;
@@ -6032,6 +6048,7 @@ pub(crate) mod model {
             ("GET", "/v1/streams?prefix=acme/s1"),
             ("GET", "/v1/usage"),
             ("POST", "/v1/traces"),
+            ("POST", "/v1/logs"),
         ] {
             let (status, said) = ask(at, method, &with(path), "", b"x").await;
             assert_eq!(

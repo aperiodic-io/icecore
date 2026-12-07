@@ -17,6 +17,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 icecore-client = { path = "../clients/rust" }
+icecore-wire = { path = "../crates/wire" }
 icecore-node = { path = "../crates/node" }
 # (the archive and batch targets seal what they hand the decoders)
 crc32c = "0.6"

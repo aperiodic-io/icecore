@@ -9,6 +9,7 @@
 //! own epoch's. A batch is acknowledged once a majority of the stream's nodes hold the log
 //! through it.
 
+use crate::Error;
 use crate::mesh::MeshClient;
 use crate::proto::{Batch, Control, ControlResp, Kind, LogId, OWNER, Refused};
 use anyhow::{Context, Result, bail};
@@ -203,7 +204,12 @@ impl Owner {
     /// `majority_tail`): the owner takes the best of their copies, and makes a majority hold
     /// it as its own log before it returns. Refused (`Refused::Fenced`) if a majority promised
     /// a newer owner, and `Refused::Deleted` if the stream is deleted below `epoch`.
-    pub async fn takeover(mc: Arc<MeshClient>, stream: &str, epoch: u64) -> Result<Owner> {
+    #[cfg(feature = "wire")]
+    pub async fn takeover(mc: Arc<MeshClient>, stream: &str, epoch: u64) -> crate::Result<Owner> {
+        Self::takeover_(mc, stream, epoch).await.map_err(Error)
+    }
+
+    pub(crate) async fn takeover_(mc: Arc<MeshClient>, stream: &str, epoch: u64) -> Result<Owner> {
         let promise = Control::Promise {
             stream: stream.into(),
             epoch,
@@ -309,7 +315,11 @@ impl Owner {
     /// owner, and none deleted the stream above this owner. Then no other owner appended and
     /// no delete took the log, and what this owner knows of the log is all of it. Asking
     /// writes nothing and fences no one (a reader may ask: `Need::Read`).
-    pub async fn current(&self) -> Result<bool> {
+    pub async fn current(&self) -> crate::Result<bool> {
+        self.current_().await.map_err(Error)
+    }
+
+    async fn current_(&self) -> Result<bool> {
         let owned = Control::Owned {
             stream: self.stream.clone(),
         };
@@ -359,15 +369,15 @@ impl Owner {
     /// once a majority of the stream's nodes hold the log through it. An owner superseded at a
     /// majority is refused (`Refused::Fenced`) and stores nothing a reader will read. An
     /// outcome that is not known leaves the owner to take over again (a new `Owner`).
-    pub async fn append(&mut self, events: &[(u64, &[u8])]) -> Result<u64> {
-        self.append_as(events, false).await
+    pub async fn append(&mut self, events: &[(u64, &[u8])]) -> crate::Result<u64> {
+        self.append_as(events, false).await.map_err(Error)
     }
 
     /// Appends a checkpoint (`ControlEvent::Checkpoint`) of `state` at time `time` (µs), as
     /// `append` does: once acknowledged it is the stream's latest, which the owner tells the
     /// nodes with its next request (model rule `ckpt_acked`): each keeps the log from it
     /// (`keep_checkpoint`), and a claim is handed it (`read_checkpoint`). Its sequence number.
-    pub async fn checkpoint(&mut self, time: u64, state: serde_json::Value) -> Result<u64> {
+    pub async fn checkpoint(&mut self, time: u64, state: serde_json::Value) -> crate::Result<u64> {
         self.append_control(time, &ControlEvent::Checkpoint { state })
             .await
     }
@@ -376,7 +386,7 @@ impl Owner {
     /// time `time` (µs), as `append` does: advisory (decision 6), fencing no one; the next
     /// claim reads it (`last_handoff`) while it is the stream's last event. Its sequence
     /// number.
-    pub async fn handoff(&mut self, time: u64, to: &str, note: &str) -> Result<u64> {
+    pub async fn handoff(&mut self, time: u64, to: &str, note: &str) -> crate::Result<u64> {
         let e = ControlEvent::Handoff {
             from: self.epoch,
             to: to.into(),
@@ -387,9 +397,11 @@ impl Owner {
 
     /// Appends control event `e` at time `time` (µs), as `append` does; a checkpoint is then
     /// the stream's latest (`checkpoint`). Its sequence number.
-    pub async fn append_control(&mut self, time: u64, e: &ControlEvent) -> Result<u64> {
+    pub async fn append_control(&mut self, time: u64, e: &ControlEvent) -> crate::Result<u64> {
         let ckpt = matches!(e, ControlEvent::Checkpoint { .. });
-        self.append_as(&[(time, &e.encode())], ckpt).await
+        self.append_as(&[(time, &e.encode())], ckpt)
+            .await
+            .map_err(Error)
     }
 
     /// The stream's latest checkpoint the owner knows: its sequence number.
@@ -401,13 +413,17 @@ impl Owner {
     /// from the node that handed it over at the takeover, which keeps it (retention takes
     /// no other node's checkpoint either, but one with none may have taken it), or for the
     /// owner's own from any node of its log.
-    pub async fn read_checkpoint(&self) -> Result<Option<(u64, serde_json::Value)>> {
+    pub async fn read_checkpoint(&self) -> crate::Result<Option<(u64, serde_json::Value)>> {
+        self.read_checkpoint_().await.map_err(Error)
+    }
+
+    async fn read_checkpoint_(&self) -> Result<Option<(u64, serde_json::Value)>> {
         let Some(k) = self.ckpt else {
             return Ok(None);
         };
         let got = match self.ckpt_node {
             Some(n) => self.read_from(n, k, 1).await?,
-            None => self.read(k, 1).await?,
+            None => self.read_(k, 1).await?,
         };
         // (the first event read is `k`'s: `fetch_log` keeps the batch that holds it, no later)
         match got.first().and_then(|e| ControlEvent::parse(&e.1)) {
@@ -418,7 +434,11 @@ impl Owner {
 
     /// The stream's last event if it is a handoff and retention left it: (sequence number,
     /// from, to, note). A handoff followed by any event is no longer the last word.
-    pub async fn last_handoff(&self) -> Result<Option<(u64, u64, String, String)>> {
+    pub async fn last_handoff(&self) -> crate::Result<Option<(u64, u64, String, String)>> {
+        self.last_handoff_().await.map_err(Error)
+    }
+
+    async fn last_handoff_(&self) -> Result<Option<(u64, u64, String, String)>> {
         let Some(last) = self.len.checked_sub(1) else {
             return Ok(None);
         };
@@ -487,7 +507,11 @@ impl Owner {
 
     /// The log's events from sequence number `from`, at most about `max_bytes` of them, as
     /// (sequence number, payload): from a node that holds the log through its end.
-    pub async fn read(&self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
+    pub async fn read(&self, from: u64, max_bytes: u32) -> crate::Result<Vec<(u64, Bytes)>> {
+        self.read_(from, max_bytes).await.map_err(Error)
+    }
+
+    async fn read_(&self, from: u64, max_bytes: u32) -> Result<Vec<(u64, Bytes)>> {
         let node = (self.held.iter().find(|h| h.1 >= self.len)).context("no node holds the log")?;
         self.read_from(node.0, from, max_bytes).await
     }
@@ -788,7 +812,21 @@ fn resume_step(
 /// (`from`, `at`, `to`): a retry after a crash goes on from where the copy got to; one after
 /// the fork finished returns None, and takes nothing over. A refused fork takes nothing over.
 /// While it copies, readers of `to` read a prefix of the fork.
-pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
+pub async fn fork<G, F: std::future::Future<Output = crate::Result<G>>>(
+    client: &crate::Client,
+    from: &str,
+    at: u64,
+    to: &str,
+    epoch: u64,
+    charge: impl FnMut(u64, u64) -> F,
+) -> crate::Result<Option<Owner>> {
+    fork_(client, from, at, to, epoch, charge)
+        .await
+        .map_err(Error)
+}
+
+#[cfg(feature = "agents")]
+async fn fork_<G, F: std::future::Future<Output = crate::Result<G>>>(
     client: &crate::Client,
     from: &str,
     at: u64,
@@ -796,7 +834,7 @@ pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
     epoch: u64,
     mut charge: impl FnMut(u64, u64) -> F,
 ) -> Result<Option<Owner>> {
-    let mc = client.mesh();
+    let mc = &client.mc;
     // A owned, and held as far as `at` by a node: else refused before anything is read
     let (_, copies) = ask_all(
         mc,
@@ -872,7 +910,7 @@ pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
             }
         }
     }
-    let mut o = Owner::takeover(mc.clone(), to, epoch).await?;
+    let mut o = Owner::takeover_(mc.clone(), to, epoch).await?;
     // B's owner holds what was compared, no more and no less: an append past the look (a
     // writer's, raced) is no fork's, and the next ask compares it
     anyhow::ensure!(o.len() == k, "{to} changed as it was compared: ask again");
@@ -891,14 +929,16 @@ pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
         if batch.is_empty() {
             return Err(beyond(k));
         }
-        let _room = charge(bytes as u64, batch.len() as u64).await?;
+        let _room = charge(bytes as u64, batch.len() as u64)
+            .await
+            .map_err(|e| e.0)?;
         let events: Vec<(u64, &[u8])> = batch.iter().map(|e| (e.0, &e.1[..])).collect();
-        o.append(&events).await?;
+        o.append_as(&events, false).await?;
         k += batch.len() as u64;
     }
     // Finish(c): the fork event at `at` (rule `stop_at`)
-    let _room = charge(fork.len() as u64, 1).await?;
-    o.append(&[(crate::clock::epoch_nanos() / 1000, &fork)])
+    let _room = charge(fork.len() as u64, 1).await.map_err(|e| e.0)?;
+    o.append_as(&[(crate::clock::epoch_nanos() / 1000, &fork)], false)
         .await?;
     Ok(Some(o))
 }
@@ -937,7 +977,7 @@ impl Seqs {
     /// The next event, None once the readers read no further.
     async fn peek(&mut self) -> Result<Option<&(u64, Bytes)>> {
         while !self.done && !self.ahead.contains_key(&self.next) {
-            let events = self.c.poll(1 << 20).await?;
+            let events = self.c.poll_(1 << 20).await?;
             self.done = events.is_empty();
             for e in events {
                 if e.writer != OWNER {

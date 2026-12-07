@@ -1,56 +1,71 @@
-//! `POST /v1/traces`: OTLP/HTTP ingest of GenAI traces (the design notes).
+//! `POST /v1/traces` and `POST /v1/logs`: OTLP/HTTP ingest of GenAI traces (the design notes;
+//! an earlier change E4).
 //!
 //! - **Encodings.** `application/x-protobuf` (`decode_protobuf`, a hand-written decoder of the
-//!   few messages a span takes) or `application/json` (`decode_json`: hex ids, integer enums,
-//!   64-bit numbers as strings or numbers); either may be `Content-Encoding: gzip`.
-//! - **Where a span goes** (`stream_of`): one with `gen_ai.conversation.id` to
+//!   few messages a span or a log record takes) or `application/json` (`decode_json`: hex ids,
+//!   integer enums, 64-bit numbers as strings or numbers); either may be `Content-Encoding: gzip`.
+//! - **Where a record goes** (`stream_of`): one with `gen_ai.conversation.id` to
 //!   `{prefix}/{conversation id}`, the others to `{prefix}/traces/{trace id}`, under the
-//!   tenant's first prefix. Each span is one event, its JSON (`span_json`, `SPAN_VERSION`),
-//!   with the GenAI attributes of `KEPT` and no others, and its resource's attributes whole
-//!   (`service.name` among them; an event of version 1, before them, has none).
-//! - **Answers.** 200 `{}`, or `partialSuccess` naming the spans no stream could take; 400
+//!   tenant's first prefix (a log record of neither is not taken). Each is one event, its JSON
+//!   (`span_json`, `log_json`, `SPAN_VERSION`): every attribute it was sent (the GenAI ones of
+//!   `TYPED` as fields of their own, the rest a map within `MAX_ATTRIBUTES`), a span's events and
+//!   links, the message content wherever it was sent (`Content`) as one list in and one out, and
+//!   its resource's attributes whole (`service.name` among them).
+//! - **Answers.** 200 `{}`, or `partialSuccess` naming the records no stream could take; 400
 //!   for bad data; a refused append's own answer (429, 503) otherwise, which the exporter
 //!   retries.
-pub const KEPT: [&str; 9] = [
-    "gen_ai.conversation.id",
-    "gen_ai.operation.name",
-    "gen_ai.provider.name",
-    "gen_ai.system",
-    "gen_ai.request.model",
-    "gen_ai.usage.input_tokens",
-    "gen_ai.usage.output_tokens",
-    "gen_ai.input.messages",
-    "gen_ai.output.messages",
+
+/// The GenAI attributes stored as fields of their own (a string's not empty, a count an
+/// integer: of another value, the attribute stays among the others), by the field's name.
+/// Message content is `Content`'s.
+pub const TYPED: [(&str, &str); 7] = [
+    ("gen_ai.conversation.id", "conversationId"),
+    ("gen_ai.operation.name", "operationName"),
+    ("gen_ai.provider.name", "providerName"),
+    ("gen_ai.system", "system"),
+    ("gen_ai.request.model", "requestModel"),
+    ("gen_ai.usage.input_tokens", "inputTokens"),
+    ("gen_ai.usage.output_tokens", "outputTokens"),
 ];
 /// How deep values nest in arrays and maps: deeper is refused. (A map is 4 levels of
 /// OTLP/JSON, whose parser stops at 128: 16 is where both encodings take the same values.)
 pub const MAX_DEPTH: usize = 16;
 
-/// Why a request's bytes are not spans.
+/// Why a request's bytes are not records.
 pub type Bad = &'static str;
 
-/// A span whose ids are not a trace id of 16 bytes and a span id of 8: not taken, and named
-/// in `partialSuccess` (the request's other spans are).
+/// A record whose ids are not a trace id of 16 bytes and a span id of 8 (a log record's may be
+/// none; a span's links' must be): not taken, and named in `partialSuccess` (the request's
+/// other records are).
 pub const BAD_ID: Bad = "a trace id of other than 16 bytes, or a span id of other than 8";
-/// Most spans a request holds: past it, 413 (an SDK's batch is 512, a collector's 8,192).
+/// Most records a request holds: past it, 413 (an SDK's batch is 512, a collector's 8,192).
 pub const MAX_SPANS: usize = 1 << 14;
-pub const TOO_MANY: Bad = "more spans than a request may hold";
+/// Most events a span keeps, and most links (an SDK's default, 128): past it, dropped and
+/// counted (`droppedEventsCount`, `droppedLinksCount`). Review of an earlier change: each is 2 bytes on the
+/// wire and far more stored, and a span of a million took the door to 1.6 GB.
+pub const MAX_EVENTS: usize = 128;
+/// Most values a request decodes to (attributes, the values in them, events, links): past
+/// it, 413. A value is 2 bytes on the wire at least and ~100 decoded, so `MAX_REQUEST` bytes
+/// of empty ones were ~800 MB (review of an earlier change); an SDK's batch of 512 spans of 100 attributes
+/// is 100K, a collector's of 8,192, 1.6M.
+pub const MAX_VALUES: usize = MAX_REQUEST / 8;
+pub const TOO_MANY: Bad = "more records than a request may hold";
 
-/// A request's spans, and how many it held whose ids were bad (`BAD_ID`).
+/// A request's records, and how many it held whose ids were bad (`BAD_ID`).
 #[derive(Debug, PartialEq)]
-pub struct Decoded {
-    pub spans: Vec<Span>,
+pub struct Decoded<R> {
+    pub records: Vec<R>,
     pub bad_ids: u64,
 }
 
-impl Decoded {
-    /// Takes one more span, or counts a bad one: refused past `MAX_SPANS`.
-    fn add(&mut self, s: Result<Span, Bad>) -> Result<(), Bad> {
-        if self.spans.len() + self.bad_ids as usize >= MAX_SPANS {
+impl<R> Decoded<R> {
+    /// Takes one more record, or counts a bad one: refused past `MAX_SPANS`.
+    fn add(&mut self, s: Result<R, Bad>) -> Result<(), Bad> {
+        if self.records.len() + self.bad_ids as usize >= MAX_SPANS {
             return Err(TOO_MANY);
         }
         match s {
-            Ok(s) => self.spans.push(s),
+            Ok(s) => self.records.push(s),
             Err(BAD_ID) => self.bad_ids += 1,
             Err(why) => return Err(why),
         }
@@ -59,8 +74,9 @@ impl Decoded {
 }
 
 /// An attribute's value (OTLP's `AnyValue`; `Empty` is one with none set).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
+    #[default]
     Empty,
     Str(String),
     Bool(bool),
@@ -71,7 +87,9 @@ pub enum Value {
     Map(Vec<(String, Value)>),
 }
 
-/// What is kept of a span.
+type Resource = std::sync::Arc<Vec<(String, Value)>>;
+
+/// A span as sent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Span {
     pub trace_id: [u8; 16],
@@ -83,14 +101,133 @@ pub struct Span {
     pub end_ns: u64,
     pub status_code: i32,
     pub status_message: String,
-    /// Those of `KEPT`, in the order sent.
+    /// Every one, in the order sent.
     pub attributes: Vec<(String, Value)>,
+    /// The attributes its SDK dropped, its own, its events' and its links' together.
+    pub dropped_attributes: u32,
+    /// Up to `MAX_EVENTS` each, in the order sent; those past it, and those its SDK dropped,
+    /// counted.
+    pub events: Vec<Event>,
+    pub dropped_events: u32,
+    pub links: Vec<Link>,
+    pub dropped_links: u32,
     /// Its resource's attributes (`service.name` among them), as sent: one copy for the spans
     /// of its group.
-    pub resource: std::sync::Arc<Vec<(String, Value)>>,
+    pub resource: Resource,
 }
 
-// ---- protobuf (opentelemetry/proto/collector/trace/v1, trace/v1, common/v1) ----
+/// A span's event (`Span.Event`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Event {
+    pub time_ns: u64,
+    pub name: String,
+    pub attributes: Vec<(String, Value)>,
+}
+
+/// A span's link to another (`Span.Link`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Link {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+    pub attributes: Vec<(String, Value)>,
+}
+
+/// A log record as sent (`LogRecord`), with the trace and span it was written in, if any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Log {
+    pub time_ns: u64,
+    pub observed_ns: u64,
+    pub severity_number: i32,
+    pub severity_text: String,
+    pub event_name: String,
+    pub body: Value,
+    pub attributes: Vec<(String, Value)>,
+    pub dropped_attributes: u32,
+    pub trace_id: Option<[u8; 16]>,
+    pub span_id: Option<[u8; 8]>,
+    pub resource: Resource,
+}
+
+/// What `/v1/traces` and `/v1/logs` take: a request is resources of scopes of records, the
+/// same field numbers in either.
+pub trait Record: Sized + Send + 'static {
+    /// OTLP/JSON's names of a request's groups, a group's scopes, and a scope's records.
+    const JSON: [&'static str; 3];
+    /// `partialSuccess`'s count of those not taken, in OTLP/JSON.
+    const REJECTED: &'static str;
+    /// It decoded, taking each value it holds of the request's `left` (`MAX_VALUES`).
+    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad>;
+    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad>;
+    fn set_resource(&mut self, r: Resource);
+    fn attributes(&self) -> &[(String, Value)];
+    fn trace(&self) -> Option<[u8; 16]>;
+    /// The event it is stored as.
+    fn json(&self) -> Json;
+    /// Its name in `Seen`, stored to `stream` as `body`.
+    fn digest(&self, stream: &str, body: &[u8]) -> u64;
+}
+
+impl Record for Span {
+    const JSON: [&'static str; 3] = ["resourceSpans", "scopeSpans", "spans"];
+    const REJECTED: &'static str = "rejectedSpans";
+    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad> {
+        pb_span(b, left)
+    }
+    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad> {
+        js_span(v, left)
+    }
+    fn set_resource(&mut self, r: Resource) {
+        self.resource = r;
+    }
+    fn attributes(&self) -> &[(String, Value)] {
+        &self.attributes
+    }
+    fn trace(&self) -> Option<[u8; 16]> {
+        Some(self.trace_id)
+    }
+    fn json(&self) -> Json {
+        span_json(self)
+    }
+    /// Its stream, trace id and span id: a retry of it is the same span whatever it holds.
+    fn digest(&self, stream: &str, _: &[u8]) -> u64 {
+        let key = [stream.as_bytes(), &[0], &self.trace_id, &self.span_id].concat();
+        xxhash_rust::xxh3::xxh3_64(&key)
+    }
+}
+
+impl Record for Log {
+    const JSON: [&'static str; 3] = ["resourceLogs", "scopeLogs", "logRecords"];
+    const REJECTED: &'static str = "rejectedLogRecords";
+    fn pb(b: &[u8], left: &mut usize) -> Result<Self, Bad> {
+        pb_log(b, left)
+    }
+    fn js(v: &Json, left: &mut usize) -> Result<Self, Bad> {
+        js_log(v, left)
+    }
+    fn set_resource(&mut self, r: Resource) {
+        self.resource = r;
+    }
+    fn attributes(&self) -> &[(String, Value)] {
+        &self.attributes
+    }
+    fn trace(&self) -> Option<[u8; 16]> {
+        self.trace_id
+    }
+    fn json(&self) -> Json {
+        log_json(self)
+    }
+    /// Its stream and what is stored of it (a log record has no id): a retry sends the same
+    /// bytes.
+    // Limitation: two records identical to the nanosecond in one window (`Seen`) are one, the
+    // second taken as a retry and not counted (review of an earlier change); a record's own id if an SDK
+    // ever sends one
+    fn digest(&self, stream: &str, body: &[u8]) -> u64 {
+        let key = [stream.as_bytes(), &[1], body].concat();
+        xxhash_rust::xxh3::xxh3_64(&key)
+    }
+}
+
+// ---- protobuf (opentelemetry/proto/collector/{trace,logs}/v1, {trace,logs}/v1, common/v1) ----
 
 /// A field's value, by its wire type (groups, 3 and 4, are refused).
 enum Wire<'a> {
@@ -175,6 +312,11 @@ fn varint_of(w: Wire<'_>) -> Result<u64, Bad> {
     }
 }
 
+/// A `uint32` count: the low 32 bits of its varint, as protobuf reads one.
+fn count(w: Wire<'_>) -> Result<u32, Bad> {
+    varint_of(w).map(|x| x as u32)
+}
+
 fn fixed64(w: Wire<'_>) -> Result<u64, Bad> {
     match w {
         Wire::I64(x) => Ok(x),
@@ -186,17 +328,33 @@ fn id<const N: usize>(b: &[u8]) -> Result<[u8; N], Bad> {
     b.try_into().map_err(|_| BAD_ID)
 }
 
-/// The spans of an `ExportTraceServiceRequest`.
-pub fn decode_protobuf(b: &[u8]) -> Result<Decoded, Bad> {
+/// An id that may be none (empty, or all zeros: OTLP's none): a log record's, a parent's.
+fn maybe_id<const N: usize>(b: &[u8]) -> Result<Option<[u8; N]>, Bad> {
+    Ok(nonzero((!b.is_empty()).then(|| id(b)).transpose()?))
+}
+
+/// An id of all zeros is none (review of an earlier change: no `traces/000…` stream).
+fn nonzero<const N: usize>(id: Option<[u8; N]>) -> Option<[u8; N]> {
+    id.filter(|i| *i != [0; N])
+}
+
+/// Takes one of a request's `MAX_VALUES` values: past them, `TOO_LARGE`.
+fn charge(left: &mut usize) -> Result<(), Bad> {
+    *left = left.checked_sub(1).ok_or(TOO_LARGE)?;
+    Ok(())
+}
+
+/// The records of an `Export{Trace,Logs}ServiceRequest`.
+pub fn decode_protobuf<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
     let mut out = Decoded {
-        spans: vec![],
+        records: vec![],
         bad_ids: 0,
     };
-    let mut budget = 0;
+    let (mut budget, mut left) = (0, MAX_VALUES);
     for f in fields(b) {
         if let (1, w) = f? {
-            // ResourceSpans: its resource (1: its attributes, 1) and scope spans (2)
-            let (from, mut resource, mut bytes) = (out.spans.len(), vec![], 0);
+            // Resource{Spans,Logs}: its resource (1: its attributes, 1) and scopes (2)
+            let (from, mut resource, mut bytes) = (out.records.len(), vec![], 0);
             for f in fields(len_of(w)?) {
                 match f? {
                     (1, w) => {
@@ -204,47 +362,55 @@ pub fn decode_protobuf(b: &[u8]) -> Result<Decoded, Bad> {
                         bytes += r.len();
                         for f in fields(r) {
                             if let (1, w) = f? {
-                                resource.push(pb_kv(len_of(w)?, 0)?);
+                                resource.push(pb_kv(len_of(w)?, 0, &mut left)?);
                             }
                         }
                     }
                     (2, w) => {
-                        // ScopeSpans: its spans (2)
+                        // Scope{Spans,Logs}: its records (2)
                         for f in fields(len_of(w)?) {
                             if let (2, w) = f? {
-                                out.add(pb_span(len_of(w)?))?;
+                                out.add(R::pb(len_of(w)?, &mut left))?;
                             }
                         }
                     }
                     _ => {}
                 }
             }
-            share(&mut out.spans[from..], resource, bytes, &mut budget)?;
+            share(&mut out.records[from..], resource, bytes, &mut budget)?;
         }
     }
     Ok(out)
 }
 
-/// A group's resource (`bytes` of the request) on each of its spans, one copy shared, counted
-/// against `MAX_RESOURCES` as it is stored with each.
-fn share(
-    spans: &mut [Span],
+/// A group's resource (`bytes` of the request) on each of its records, one copy shared,
+/// counted against `MAX_RESOURCES` as it is stored with each.
+fn share<R: Record>(
+    records: &mut [R],
     resource: Vec<(String, Value)>,
     bytes: usize,
     budget: &mut usize,
 ) -> Result<(), Bad> {
-    *budget = budget.saturating_add(bytes.saturating_mul(spans.len()));
+    *budget = budget.saturating_add(bytes.saturating_mul(records.len()));
     if *budget > MAX_RESOURCES {
         return Err(RESOURCE_TOO_LARGE);
     }
     let resource = std::sync::Arc::new(resource);
-    spans.iter_mut().for_each(|s| s.resource = resource.clone());
+    records
+        .iter_mut()
+        .for_each(|s| s.set_resource(resource.clone()));
     Ok(())
 }
 
-fn pb_span(b: &[u8]) -> Result<Span, Bad> {
+/// Attributes (`KeyValue`s) as they come, one at a time.
+fn pb_attribute(w: Wire<'_>, to: &mut Vec<(String, Value)>, left: &mut usize) -> Result<(), Bad> {
+    to.push(pb_kv(len_of(w)?, 0, left)?);
+    Ok(())
+}
+
+fn pb_span(b: &[u8], left: &mut usize) -> Result<Span, Bad> {
     let (mut trace, mut span, mut parent): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
-    let mut s = Span::default();
+    let (mut s, mut bad_link) = (Span::default(), false);
     for f in fields(b) {
         match f? {
             (1, w) => trace = len_of(w)?,
@@ -254,12 +420,57 @@ fn pb_span(b: &[u8]) -> Result<Span, Bad> {
             (6, w) => s.kind = varint_of(w)? as i32,
             (7, w) => s.start_ns = fixed64(w)?,
             (8, w) => s.end_ns = fixed64(w)?,
-            (9, w) => {
-                let (k, v) = pb_kv(len_of(w)?, 0)?;
-                if KEPT.contains(&k.as_str()) {
-                    s.attributes.push((k, v));
-                }
+            (9, w) => pb_attribute(w, &mut s.attributes, left)?,
+            (10, w) => s.dropped_attributes = s.dropped_attributes.saturating_add(count(w)?),
+            (11, _) if s.events.len() == MAX_EVENTS => {
+                s.dropped_events = s.dropped_events.saturating_add(1)
             }
+            (11, w) => {
+                // Event: its time (1), name (2), attributes (3), those dropped (4)
+                charge(left)?;
+                let mut e = Event::default();
+                for f in fields(len_of(w)?) {
+                    match f? {
+                        (1, w) => e.time_ns = fixed64(w)?,
+                        (2, w) => e.name = string(w)?,
+                        (3, w) => pb_attribute(w, &mut e.attributes, left)?,
+                        (4, w) => {
+                            s.dropped_attributes = s.dropped_attributes.saturating_add(count(w)?)
+                        }
+                        _ => {}
+                    }
+                }
+                s.events.push(e);
+            }
+            (12, w) => s.dropped_events = s.dropped_events.saturating_add(count(w)?),
+            (13, _) if s.links.len() == MAX_EVENTS => {
+                s.dropped_links = s.dropped_links.saturating_add(1)
+            }
+            (13, w) => {
+                // Link: its trace id (1), span id (2), attributes (4), those dropped (5)
+                charge(left)?;
+                let (mut trace, mut span): (&[u8], &[u8]) = (&[], &[]);
+                let mut attributes = vec![];
+                for f in fields(len_of(w)?) {
+                    match f? {
+                        (1, w) => trace = len_of(w)?,
+                        (2, w) => span = len_of(w)?,
+                        (4, w) => pb_attribute(w, &mut attributes, left)?,
+                        (5, w) => {
+                            s.dropped_attributes = s.dropped_attributes.saturating_add(count(w)?)
+                        }
+                        _ => {}
+                    }
+                }
+                // (a link of bad ids is the span's: not taken, the others' errors still said)
+                bad_link |= trace.len() != 16 || span.len() != 8;
+                s.links.push(Link {
+                    trace_id: id(trace).unwrap_or_default(),
+                    span_id: id(span).unwrap_or_default(),
+                    attributes,
+                });
+            }
+            (14, w) => s.dropped_links = s.dropped_links.saturating_add(count(w)?),
             (15, w) => {
                 for f in fields(len_of(w)?) {
                     match f? {
@@ -273,23 +484,49 @@ fn pb_span(b: &[u8]) -> Result<Span, Bad> {
         }
     }
     (s.trace_id, s.span_id) = (id(trace)?, id(span)?);
-    s.parent_span_id = (!parent.is_empty()).then(|| id(parent)).transpose()?;
+    s.parent_span_id = maybe_id(parent)?;
+    if bad_link {
+        return Err(BAD_ID);
+    }
     Ok(s)
 }
 
-fn pb_kv(b: &[u8], depth: usize) -> Result<(String, Value), Bad> {
+fn pb_log(b: &[u8], left: &mut usize) -> Result<Log, Bad> {
+    let (mut trace, mut span): (&[u8], &[u8]) = (&[], &[]);
+    let mut l = Log::default();
+    for f in fields(b) {
+        match f? {
+            (1, w) => l.time_ns = fixed64(w)?,
+            (2, w) => l.severity_number = varint_of(w)? as i32,
+            (3, w) => l.severity_text = string(w)?,
+            (5, w) => l.body = pb_value(len_of(w)?, 0, left)?,
+            (6, w) => pb_attribute(w, &mut l.attributes, left)?,
+            (7, w) => l.dropped_attributes = l.dropped_attributes.saturating_add(count(w)?),
+            (9, w) => trace = len_of(w)?,
+            (10, w) => span = len_of(w)?,
+            (11, w) => l.observed_ns = fixed64(w)?,
+            (12, w) => l.event_name = string(w)?,
+            _ => {}
+        }
+    }
+    (l.trace_id, l.span_id) = (maybe_id(trace)?, maybe_id(span)?);
+    Ok(l)
+}
+
+fn pb_kv(b: &[u8], depth: usize, left: &mut usize) -> Result<(String, Value), Bad> {
+    charge(left)?;
     let (mut k, mut v) = (String::new(), Value::Empty);
     for f in fields(b) {
         match f? {
             (1, w) => k = string(w)?,
-            (2, w) => v = pb_value(len_of(w)?, depth)?,
+            (2, w) => v = pb_value(len_of(w)?, depth, left)?,
             _ => {}
         }
     }
     Ok((k, v))
 }
 
-fn pb_value(b: &[u8], depth: usize) -> Result<Value, Bad> {
+fn pb_value(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, Bad> {
     if depth > MAX_DEPTH {
         return Err(DEEP);
     }
@@ -304,7 +541,8 @@ fn pb_value(b: &[u8], depth: usize) -> Result<Value, Bad> {
                 let mut a = vec![];
                 for f in fields(len_of(w)?) {
                     if let (1, w) = f? {
-                        a.push(pb_value(len_of(w)?, depth + 1)?);
+                        charge(left)?;
+                        a.push(pb_value(len_of(w)?, depth + 1, left)?);
                     }
                 }
                 Value::Array(a)
@@ -313,7 +551,7 @@ fn pb_value(b: &[u8], depth: usize) -> Result<Value, Bad> {
                 let mut m = vec![];
                 for f in fields(len_of(w)?) {
                     if let (1, w) = f? {
-                        m.push(pb_kv(len_of(w)?, depth + 1)?);
+                        m.push(pb_kv(len_of(w)?, depth + 1, left)?);
                     }
                 }
                 Value::Map(m)
@@ -385,72 +623,126 @@ fn hex_id<const N: usize>(v: &Json, key: &str) -> Result<Option<[u8; N]>, Bad> {
     Ok(Some(out))
 }
 
-/// The spans of an `ExportTraceServiceRequest` in OTLP/JSON.
-pub fn decode_json(b: &[u8]) -> Result<Decoded, Bad> {
+/// The records of an `Export{Trace,Logs}ServiceRequest` in OTLP/JSON.
+// Limitation: parsed whole before `MAX_VALUES` counts it (serde_json's tree, ~30× the bytes at
+// worst: ~500 MB of `MAX_REQUEST`); a streaming parse if JSON senders are many
+pub fn decode_json<R: Record>(b: &[u8]) -> Result<Decoded<R>, Bad> {
     let v: Json = serde_json::from_slice(b).map_err(|_| "not JSON")?;
     if !v.is_object() {
         return Err("not an object");
     }
     let mut out = Decoded {
-        spans: vec![],
+        records: vec![],
         bad_ids: 0,
     };
-    let mut budget = 0;
-    for rs in list(&v, "resourceSpans")? {
-        let from = out.spans.len();
-        for ss in list(rs, "scopeSpans")? {
-            for s in list(ss, "spans")? {
-                out.add(js_span(s))?;
+    let [groups, scopes, records] = R::JSON;
+    let (mut budget, mut left) = (0, MAX_VALUES);
+    for rs in list(&v, groups)? {
+        let from = out.records.len();
+        for ss in list(rs, scopes)? {
+            for s in list(ss, records)? {
+                out.add(R::js(s, &mut left))?;
             }
         }
         let (resource, bytes) = match rs.get("resource").filter(|r| !r.is_null()) {
-            Some(r) => (
-                (list(r, "attributes")?.iter())
-                    .map(|kv| js_kv(kv, 0))
-                    .collect::<Result<Vec<_>, _>>()?,
-                r.to_string().len(),
-            ),
+            Some(r) => (js_attributes(r, &mut left)?, r.to_string().len()),
             None => (vec![], 0),
         };
-        share(&mut out.spans[from..], resource, bytes, &mut budget)?;
+        share(&mut out.records[from..], resource, bytes, &mut budget)?;
     }
     Ok(out)
 }
 
-fn js_span(v: &Json) -> Result<Span, Bad> {
+fn js_attributes(v: &Json, left: &mut usize) -> Result<Vec<(String, Value)>, Bad> {
+    (list(v, "attributes")?.iter())
+        .map(|kv| js_kv(kv, 0, left))
+        .collect()
+}
+
+/// `droppedAttributesCount`, a `uint32` (0 if none).
+fn js_dropped(v: &Json) -> Result<u32, Bad> {
+    Ok(number(v, "droppedAttributesCount")?.unwrap_or(0))
+}
+
+fn js_span(v: &Json, left: &mut usize) -> Result<Span, Bad> {
     let missing = || BAD_ID;
     let mut s = Span {
         trace_id: hex_id(v, "traceId")?.ok_or_else(missing)?,
         span_id: hex_id(v, "spanId")?.ok_or_else(missing)?,
-        parent_span_id: hex_id(v, "parentSpanId")?,
+        parent_span_id: nonzero(hex_id(v, "parentSpanId")?),
         name: text(v, "name")?.into(),
         kind: number(v, "kind")?.unwrap_or(0),
         start_ns: number(v, "startTimeUnixNano")?.unwrap_or(0),
         end_ns: number(v, "endTimeUnixNano")?.unwrap_or(0),
+        attributes: js_attributes(v, left)?,
+        dropped_attributes: js_dropped(v)?,
+        dropped_events: number(v, "droppedEventsCount")?.unwrap_or(0),
+        dropped_links: number(v, "droppedLinksCount")?.unwrap_or(0),
         ..Span::default()
     };
     if let Some(st) = v.get("status").filter(|s| !s.is_null()) {
         s.status_code = number(st, "code")?.unwrap_or(0);
         s.status_message = text(st, "message")?.into();
     }
-    for kv in list(v, "attributes")? {
-        let (k, v) = js_kv(kv, 0)?;
-        if KEPT.contains(&k.as_str()) {
-            s.attributes.push((k, v));
+    for e in list(v, "events")? {
+        if s.events.len() == MAX_EVENTS {
+            s.dropped_events = s.dropped_events.saturating_add(1);
+            continue;
         }
+        charge(left)?;
+        s.dropped_attributes = s.dropped_attributes.saturating_add(js_dropped(e)?);
+        s.events.push(Event {
+            time_ns: number(e, "timeUnixNano")?.unwrap_or(0),
+            name: text(e, "name")?.into(),
+            attributes: js_attributes(e, left)?,
+        });
+    }
+    for l in list(v, "links")? {
+        if s.links.len() == MAX_EVENTS {
+            s.dropped_links = s.dropped_links.saturating_add(1);
+            continue;
+        }
+        charge(left)?;
+        s.dropped_attributes = s.dropped_attributes.saturating_add(js_dropped(l)?);
+        s.links.push(Link {
+            trace_id: hex_id(l, "traceId")?.ok_or_else(missing)?,
+            span_id: hex_id(l, "spanId")?.ok_or_else(missing)?,
+            attributes: js_attributes(l, left)?,
+        });
     }
     Ok(s)
 }
 
-fn js_kv(v: &Json, depth: usize) -> Result<(String, Value), Bad> {
+fn js_log(v: &Json, left: &mut usize) -> Result<Log, Bad> {
+    let body = match v.get("body") {
+        None | Some(Json::Null) => Value::Empty,
+        Some(b) => js_value(b, 0, left)?,
+    };
+    Ok(Log {
+        time_ns: number(v, "timeUnixNano")?.unwrap_or(0),
+        observed_ns: number(v, "observedTimeUnixNano")?.unwrap_or(0),
+        severity_number: number(v, "severityNumber")?.unwrap_or(0),
+        severity_text: text(v, "severityText")?.into(),
+        event_name: text(v, "eventName")?.into(),
+        body,
+        attributes: js_attributes(v, left)?,
+        dropped_attributes: js_dropped(v)?,
+        trace_id: nonzero(hex_id(v, "traceId")?),
+        span_id: nonzero(hex_id(v, "spanId")?),
+        resource: Default::default(),
+    })
+}
+
+fn js_kv(v: &Json, depth: usize, left: &mut usize) -> Result<(String, Value), Bad> {
+    charge(left)?;
     let k = text(v, "key")?.to_string();
     match v.get("value") {
         None | Some(Json::Null) => Ok((k, Value::Empty)),
-        Some(x) => Ok((k, js_value(x, depth)?)),
+        Some(x) => Ok((k, js_value(x, depth, left)?)),
     }
 }
 
-fn js_value(v: &Json, depth: usize) -> Result<Value, Bad> {
+fn js_value(v: &Json, depth: usize, left: &mut usize) -> Result<Value, Bad> {
     if depth > MAX_DEPTH {
         return Err(DEEP);
     }
@@ -470,14 +762,17 @@ fn js_value(v: &Json, depth: usize) -> Result<Value, Bad> {
         let values = list(a, "values")?.iter();
         Value::Array(
             values
-                .map(|x| js_value(x, depth + 1))
+                .map(|x| {
+                    charge(left)?;
+                    js_value(x, depth + 1, left)
+                })
                 .collect::<Result<_, _>>()?,
         )
     } else if let Some(m) = some("kvlistValue") {
         let values = list(m, "values")?.iter();
         Value::Map(
             values
-                .map(|x| js_kv(x, depth + 1))
+                .map(|x| js_kv(x, depth + 1, left))
                 .collect::<Result<_, _>>()?,
         )
     } else if let Some(b) = some("bytesValue") {
@@ -526,20 +821,24 @@ fn hex(b: &[u8]) -> String {
 }
 
 pub const NO_STREAM: Bad =
-    "a conversation id of other than [A-Za-z0-9._~-], or too long: its span is not stored";
+    "a conversation id of other than [A-Za-z0-9._~-], or too long: its record is not stored";
+pub const NO_TRACE: Bad =
+    "a log record of no trace id and no conversation id: no stream of a trace takes it";
 
-/// The stream a span is stored to, under the tenant's `prefix`: its conversation's (a
-/// non-empty string `gen_ai.conversation.id`), else its trace's. A conversation id is the
-/// name's last part and nothing else, so none names another stream (`traces/…`), a request
-/// on one (`…/events`), a query or a line: `NO_STREAM` otherwise.
-pub fn stream_of(prefix: &str, s: &Span) -> Result<String, Bad> {
+/// The stream a record is stored to, under the tenant's `prefix`: its conversation's (a
+/// non-empty string `gen_ai.conversation.id`), else its trace's (`NO_TRACE`: a log record of
+/// none). A conversation id is the name's last part and nothing else, so none names another
+/// stream (`traces/…`), a request on one (`…/events`), a query or a line: `NO_STREAM`
+/// otherwise.
+pub fn stream_of<R: Record>(prefix: &str, s: &R) -> Result<String, Bad> {
     let prefix = prefix.trim_end_matches('/');
-    let conversation = s.attributes.iter().rev().find_map(|(k, v)| match v {
+    let conversation = s.attributes().iter().rev().find_map(|(k, v)| match v {
         Value::Str(c) if k == "gen_ai.conversation.id" && !c.is_empty() => Some(c),
         _ => None,
     });
     let Some(c) = conversation else {
-        return Ok(format!("{prefix}/traces/{}", hex(&s.trace_id)));
+        let trace = s.trace().ok_or(NO_TRACE)?;
+        return Ok(format!("{prefix}/traces/{}", hex(&trace)));
     };
     let plain = |b: &u8| b.is_ascii_alphanumeric() || b"._~-".contains(b);
     let stream = format!("{prefix}/{c}");
@@ -563,17 +862,289 @@ fn value_json(v: &Value) -> Json {
     }
 }
 
-/// The stored span's format (`span_json`): 2 holds `resource`; an event with no `version` is
-/// 1, of no resource (`service.name` unknown).
-pub const SPAN_VERSION: u64 = 2;
+/// The stored record's format (`span_json`, `log_json`): 3 holds every attribute (the GenAI
+/// ones of `TYPED` as fields), a span's events and links, log records (`"signal": "log"`) and
+/// the messages (`Content`); 2 holds `resource` and the attributes of `TYPED` alone; an event
+/// with no `version` is 1, of no resource (`service.name` unknown). A reader of a stream reads
+/// each (`icecore_node::export`'s `otel_traces` does).
+pub const SPAN_VERSION: u64 = 3;
+/// Most bytes of a record's attributes as stored (a span's own, its events' and its links'
+/// together; each its key and its value's JSON): past it, an attribute is dropped and counted
+/// in `droppedAttributesCount`. Message content is not counted (`Content`): it is what is kept.
+// Limitation: one bound for every tenant; a tenant's own if one sends larger attributes
+pub const MAX_ATTRIBUTES: usize = 256 << 10;
+
+type Object = serde_json::Map<String, Json>;
+
+/// A call's messages, from wherever they were sent, as the GenAI conventions write them: one
+/// list in, one out, each message `{role, parts: [{type: "text", content}], …}`.
+#[derive(Default)]
+struct Content {
+    input: Vec<Json>,
+    output: Vec<Json>,
+    /// `gen_ai.{prompt,completion}.<i>.<field>`: by out or in, then the index as a number.
+    indexed: std::collections::BTreeMap<(bool, u64), Object>,
+}
+
+const INPUT: &str = "gen_ai.input.messages";
+const OUTPUT: &str = "gen_ai.output.messages";
+
+/// A list of messages as an attribute holds it: a JSON list of objects, or a string of one.
+fn listed(v: &Json) -> Option<Vec<Json>> {
+    let parsed;
+    let a = match v {
+        Json::Array(a) => a,
+        Json::String(s) => match serde_json::from_str(s) {
+            Ok(Json::Array(a)) => {
+                parsed = a;
+                &parsed
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    a.iter().all(Json::is_object).then(|| a.clone())
+}
+
+/// `m` as the conventions' message: its role (`role` if it says none), its content as a text
+/// part (if it has no `parts`), everything else it holds as it was.
+fn message(m: Json, role: &str) -> Json {
+    let mut o = match m {
+        Json::Object(o) => o,
+        other => Object::from_iter([("content".into(), other)]),
+    };
+    if !matches!(o.get("role"), Some(Json::String(_))) {
+        o.insert("role".into(), role.into());
+    }
+    if !o.contains_key("parts") {
+        let parts = match o.remove("content") {
+            None | Some(Json::Null) => vec![],
+            Some(c) => vec![serde_json::json!({ "type": "text", "content": c })],
+        };
+        o.insert("parts".into(), parts.into());
+    }
+    Json::Object(o)
+}
+
+impl Content {
+    fn to(&mut self, out: bool) -> &mut Vec<Json> {
+        match out {
+            true => &mut self.output,
+            false => &mut self.input,
+        }
+    }
+
+    /// Whether attribute `k` = `v` is message content: then it is taken.
+    fn attribute(&mut self, k: &str, v: &Json) -> bool {
+        let out = k == OUTPUT || k == "gen_ai.completion" || k.starts_with("gen_ai.completion.");
+        let role = if out { "assistant" } else { "user" };
+        match k {
+            INPUT | OUTPUT => {
+                let Some(list) = listed(v) else { return false };
+                let messages = list.into_iter().map(|m| message(m, role));
+                self.to(out).extend(messages);
+                true
+            }
+            "gen_ai.prompt" | "gen_ai.completion" => {
+                let Json::String(s) = v else { return false };
+                let messages = match listed(v) {
+                    Some(list) => list.into_iter().map(|m| message(m, role)).collect(),
+                    None => vec![message(s.as_str().into(), role)],
+                };
+                self.to(out).extend(messages);
+                true
+            }
+            _ => {
+                let rest = (k.strip_prefix("gen_ai.prompt."))
+                    .or_else(|| k.strip_prefix("gen_ai.completion."));
+                let Some((i, field)) = rest.and_then(|r| r.split_once('.')) else {
+                    return false;
+                };
+                let digits = !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit());
+                let Some(i) = digits.then(|| i.parse::<u64>().ok()).flatten() else {
+                    return false;
+                };
+                if field.is_empty() {
+                    return false;
+                }
+                let m = self.indexed.entry((out, i)).or_default();
+                m.insert(field.into(), v.clone());
+                true
+            }
+        }
+    }
+
+    /// The keys of `body` taken as message content, if an event (a span's, or a log record's)
+    /// named `name` holds any: the rest stays where it was sent (review of an earlier change). The
+    /// conventions' events: a message by its role and a reply (`gen_ai.choice`), each its
+    /// whole body; the older prompt and completion, and an operation's details, their lists.
+    fn event(&mut self, name: &str, body: &Object) -> Vec<String> {
+        let all = || body.keys().cloned().collect();
+        let role = match name {
+            "gen_ai.system.message" => "system",
+            "gen_ai.user.message" => "user",
+            "gen_ai.assistant.message" => "assistant",
+            "gen_ai.tool.message" => "tool",
+            "gen_ai.choice" => {
+                let mut o = body.clone();
+                let inner = match o.remove("message") {
+                    Some(m @ Json::Object(_)) => m,
+                    None => Json::Object(Object::new()),
+                    Some(_) => return vec![],
+                };
+                let mut m = message(inner, "assistant");
+                if let Json::Object(m) = &mut m {
+                    o.into_iter().for_each(|(k, v)| {
+                        m.entry(k).or_insert(v);
+                    });
+                }
+                self.output.push(m);
+                return all();
+            }
+            "gen_ai.content.prompt" | "gen_ai.content.completion" => {
+                let k = &name["gen_ai.content.".len()..];
+                let k = format!("gen_ai.{k}");
+                let taken = body.get(&k).is_some_and(|v| self.attribute(&k, v));
+                return if taken { vec![k] } else { vec![] };
+            }
+            "gen_ai.client.inference.operation.details" => {
+                let held: Vec<_> = [INPUT, OUTPUT]
+                    .into_iter()
+                    .filter_map(|k| Some((k, body.get(k)?)))
+                    .collect();
+                // (each list it holds taken, or none: a list of no known shape keeps the event)
+                if held.is_empty() || !held.iter().all(|(_, v)| listed(v).is_some()) {
+                    return vec![];
+                }
+                return (held.into_iter())
+                    .map(|(k, v)| {
+                        self.attribute(k, v);
+                        k.to_string()
+                    })
+                    .collect();
+            }
+            _ => return vec![],
+        };
+        if !body.get("content").is_some_and(|c| !c.is_null()) {
+            return vec![];
+        }
+        self.input.push(message(Json::Object(body.clone()), role));
+        all()
+    }
+
+    /// The messages: in, then out.
+    fn messages(mut self) -> (Vec<Json>, Vec<Json>) {
+        for ((out, _), m) in std::mem::take(&mut self.indexed) {
+            let role = if out { "assistant" } else { "user" };
+            self.to(out).push(message(Json::Object(m), role));
+        }
+        (self.input, self.output)
+    }
+}
+
+fn kv_json(kv: &[(String, Value)]) -> Vec<(String, Json)> {
+    kv.iter().map(|(k, v)| (k.clone(), value_json(v))).collect()
+}
+
+/// A record's attributes: its GenAI fields (`TYPED`) into `fields`, message content into
+/// `content`, the others given back.
+fn split(
+    kv: &[(String, Value)],
+    fields: &mut Object,
+    content: &mut Content,
+) -> Vec<(String, Json)> {
+    let mut rest = vec![];
+    for (k, v) in kv {
+        let field = TYPED.iter().find(|(a, _)| a == k).map(|(_, f)| *f);
+        let typed = match (field, v) {
+            (Some("inputTokens" | "outputTokens"), Value::Int(_)) => true,
+            (Some("inputTokens" | "outputTokens"), _) | (None, _) => false,
+            (Some(_), Value::Str(s)) => !s.is_empty(),
+            (Some(_), _) => false,
+        };
+        let j = value_json(v);
+        if let (true, Some(f)) = (typed, field) {
+            fields.insert(f.into(), j);
+        } else if !content.attribute(k, &j) {
+            rest.push((k.clone(), j));
+        }
+    }
+    rest
+}
+
+/// `kv` as an object, each attribute kept while `budget` holds it, the others counted in
+/// `dropped`.
+fn capped(kv: Vec<(String, Json)>, budget: &mut usize, dropped: &mut u64) -> Json {
+    let mut m = Object::new();
+    for (k, v) in kv {
+        let n = k.len() + v.to_string().len();
+        match budget.checked_sub(n) {
+            Some(left) => {
+                *budget = left;
+                m.insert(k, v);
+            }
+            None => *dropped += 1,
+        }
+    }
+    Json::Object(m)
+}
+
+fn object(kv: &[(String, Value)]) -> Json {
+    Json::Object(kv_json(kv).into_iter().collect())
+}
+
+const EVENT_CONTENT: &str = "gen_ai.event.content";
+
+/// An event's attributes less those taken as message content (`Content::event`): of what it
+/// holds, its attributes or (older instrumentations) the object of its `gen_ai.event.content`,
+/// a JSON string, that one attribute if any of the object is taken.
+fn event_rest(content: &mut Content, name: &str, kv: &[(String, Value)]) -> Vec<(String, Json)> {
+    let inner = kv.iter().rev().find_map(|(k, v)| match v {
+        Value::Str(s) if k == EVENT_CONTENT => serde_json::from_str(s).ok(),
+        _ => None,
+    });
+    let all = kv_json(kv);
+    let taken = match inner {
+        Some(Json::Object(o)) => match content.event(name, &o).is_empty() {
+            true => vec![],
+            false => vec![EVENT_CONTENT.to_string()],
+        },
+        _ => content.event(name, &all.iter().cloned().collect()),
+    };
+    all.into_iter()
+        .filter(|(k, _)| !taken.contains(k))
+        .collect()
+}
 
 /// The event a span is stored as.
 pub fn span_json(s: &Span) -> Json {
-    let map = |kv: &[(String, Value)]| -> serde_json::Map<_, _> {
-        kv.iter().map(|(k, v)| (k.clone(), value_json(v))).collect()
-    };
-    let (attributes, resource) = (map(&s.attributes), map(&s.resource));
-    serde_json::json!({
+    let (mut fields, mut content) = (Object::new(), Content::default());
+    let rest = split(&s.attributes, &mut fields, &mut content);
+    let events: Vec<(&Event, Vec<(String, Json)>)> = (s.events.iter())
+        .map(|e| (e, event_rest(&mut content, &e.name, &e.attributes)))
+        .collect();
+    let (input, output) = content.messages();
+    let (mut budget, mut dropped) = (MAX_ATTRIBUTES, u64::from(s.dropped_attributes));
+    let attributes = capped(rest, &mut budget, &mut dropped);
+    let events: Vec<Json> = (events.into_iter())
+        .map(|(e, rest)| {
+            serde_json::json!({
+                "timeUnixNano": e.time_ns.to_string(),
+                "name": e.name,
+                "attributes": capped(rest, &mut budget, &mut dropped),
+            })
+        })
+        .collect();
+    let links: Vec<Json> = (s.links.iter())
+        .map(|l| {
+            serde_json::json!({
+                "traceId": hex(&l.trace_id),
+                "spanId": hex(&l.span_id),
+                "attributes": capped(kv_json(&l.attributes), &mut budget, &mut dropped),
+            })
+        })
+        .collect();
+    let mut j = serde_json::json!({
         "version": SPAN_VERSION,
         "traceId": hex(&s.trace_id),
         "spanId": hex(&s.span_id),
@@ -584,17 +1155,81 @@ pub fn span_json(s: &Span) -> Json {
         "endTimeUnixNano": s.end_ns.to_string(),
         "status": { "code": s.status_code, "message": s.status_message },
         "attributes": attributes,
-        "resource": resource,
-    })
+        "droppedAttributesCount": dropped,
+        "events": events,
+        "droppedEventsCount": s.dropped_events,
+        "links": links,
+        "droppedLinksCount": s.dropped_links,
+        "inputMessages": input,
+        "outputMessages": output,
+        "resource": object(&s.resource),
+    });
+    j.as_object_mut().expect("an object").extend(fields);
+    j
 }
 
-/// A 200's body (`ExportTraceServiceResponse`): `rejected` spans not taken, and why.
-pub fn answer_body(protobuf: bool, rejected: u64, why: &str) -> Vec<u8> {
+/// The event a log record is stored as: its body is message content if its event (its
+/// `event_name`, or an `event.name` attribute) is one of the conventions' (`Content::event`),
+/// then taken into its messages and not kept again; what the body holds besides is kept as
+/// its body (review of an earlier change).
+pub fn log_json(l: &Log) -> Json {
+    let (mut fields, mut content) = (Object::new(), Content::default());
+    let rest = split(&l.attributes, &mut fields, &mut content);
+    let named = l.attributes.iter().rev().find_map(|(k, v)| match v {
+        Value::Str(n) if k == "event.name" => Some(n.as_str()),
+        _ => None,
+    });
+    let name = Some(l.event_name.as_str())
+        .filter(|n| !n.is_empty())
+        .or(named);
+    let mut body = value_json(&l.body);
+    let as_object = match &body {
+        Json::String(s) => serde_json::from_str(s).ok(),
+        b => Some(b.clone()),
+    };
+    let as_object = match as_object {
+        Some(Json::Object(o)) => Some(o),
+        _ => None,
+    };
+    if let (Some(name), Some(mut b)) = (name, as_object) {
+        let taken = content.event(name, &b);
+        if !taken.is_empty() {
+            b.retain(|k, _| !taken.contains(k));
+            body = if b.is_empty() { Json::Null } else { b.into() };
+        }
+    }
+    let (input, output) = content.messages();
+    let (mut budget, mut dropped) = (MAX_ATTRIBUTES, u64::from(l.dropped_attributes));
+    let attributes = capped(rest, &mut budget, &mut dropped);
+    let mut j = serde_json::json!({
+        "version": SPAN_VERSION,
+        "signal": "log",
+        "traceId": l.trace_id.map_or(String::new(), |t| hex(&t)),
+        "spanId": l.span_id.map_or(String::new(), |s| hex(&s)),
+        "timeUnixNano": l.time_ns.to_string(),
+        "observedTimeUnixNano": l.observed_ns.to_string(),
+        "severityNumber": l.severity_number,
+        "severityText": l.severity_text,
+        "eventName": name.unwrap_or(""),
+        "body": body,
+        "attributes": attributes,
+        "droppedAttributesCount": dropped,
+        "inputMessages": input,
+        "outputMessages": output,
+        "resource": object(&l.resource),
+    });
+    j.as_object_mut().expect("an object").extend(fields);
+    j
+}
+
+/// A 200's body (`Export{Trace,Logs}ServiceResponse`): `rejected` records not taken, and why
+/// (`rejected`: the count's name in OTLP/JSON, `Record::REJECTED`).
+pub fn answer_body(protobuf: bool, rejected: u64, why: &str, what: &str) -> Vec<u8> {
     match (protobuf, rejected) {
         (false, 0) => b"{}".to_vec(),
         (true, 0) => vec![],
         (false, _) => serde_json::to_vec(&serde_json::json!({
-            "partialSuccess": { "rejectedSpans": rejected.to_string(), "errorMessage": why },
+            "partialSuccess": { what: rejected.to_string(), "errorMessage": why },
         }))
         .expect("JSON"),
         (true, _) => {
@@ -609,12 +1244,6 @@ pub fn answer_body(protobuf: bool, rejected: u64, why: &str) -> Vec<u8> {
             out
         }
     }
-}
-
-/// A span's name in `Seen`: its stream, trace id and span id.
-pub fn digest(stream: &str, s: &Span) -> u64 {
-    let key = [stream.as_bytes(), &[0], &s.trace_id, &s.span_id].concat();
-    xxhash_rust::xxh3::xxh3_64(&key)
 }
 
 /// The spans this door stored lately, and those it is storing, by `digest`: an exporter's
@@ -712,9 +1341,10 @@ use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
 use std::sync::Arc;
 
-/// `POST /v1/traces` from `tenant`. A refusal is a `google.rpc.Status` for a protobuf request
-/// (its code, 1, and message, 2), the door's `{error, code}` for a JSON one.
-pub(crate) async fn traces(
+/// `POST /v1/traces` (`R`: `Span`) or `/v1/logs` (`Log`) from `tenant`. A refusal is a
+/// `google.rpc.Status` for a protobuf request (its code, 1, and message, 2), the door's
+/// `{error, code}` for a JSON one.
+pub(crate) async fn post<R: Record>(
     door: &Arc<Http>,
     tenant: Arc<Tenant>,
     req: hyper::Request<hyper::body::Incoming>,
@@ -733,11 +1363,11 @@ pub(crate) async fn traces(
             return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, why);
         }
     };
-    match ingest(door, tenant, req, protobuf).await {
+    match ingest::<R>(door, tenant, req, protobuf).await {
         Ok((rejected, why)) => Ok(answer(
             protobuf,
             StatusCode::OK,
-            answer_body(protobuf, rejected, &why),
+            answer_body(protobuf, rejected, &why, R::REJECTED),
         )),
         Err(r) if !protobuf => Err(r),
         Err(Refusal(status, body)) => {
@@ -787,8 +1417,8 @@ pub fn status_body(status: StatusCode, why: &str) -> Vec<u8> {
     out
 }
 
-/// The request's spans stored: how many were not taken, and why.
-async fn ingest(
+/// The request's records stored: how many were not taken, and why.
+async fn ingest<R: Record>(
     door: &Arc<Http>,
     tenant: Arc<Tenant>,
     req: hyper::Request<hyper::body::Incoming>,
@@ -841,12 +1471,12 @@ async fn ingest(
         },
     };
     let decoded = match protobuf {
-        true => decode_protobuf(body),
-        false => decode_json(body),
+        true => decode_protobuf::<R>(body),
+        false => decode_json::<R>(body),
     };
     let decoded = match decoded {
         Err(TOO_MANY) => {
-            let why = format!("a request of more than {MAX_SPANS} spans");
+            let why = format!("a request of more than {MAX_SPANS} records");
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, why);
         }
         d => d.map_err(bad)?,
@@ -857,25 +1487,25 @@ async fn ingest(
     let door = door.clone();
     let stored = tokio::spawn(async move {
         let _room = room;
-        store(&door, &tenant, decoded.spans, STORE_FOR).await
+        store(&door, &tenant, decoded.records, STORE_FOR).await
     });
-    let (mut rejected, mut why) = stored.await.expect("storing spans does not panic")?;
+    let (mut rejected, mut why) = stored.await.expect("storing records does not panic")?;
     if decoded.bad_ids > 0 {
         (rejected, why) = (rejected + decoded.bad_ids, BAD_ID.into());
     }
     Ok((rejected, why))
 }
 
-/// Each span appended to its stream as `tenant`'s (`Http::append_as`), but those stored
+/// Each record appended to its stream as `tenant`'s (`Http::append_as`), but those stored
 /// already or storing (`Spans`): how many no stream could take, and why. A refused append is
 /// the request's answer (429 and 503 are retried): what was stored before it is not again.
-/// Past `deadline`, between two spans, the rest is told to come back (503).
-// Limitation: a span an append, one after another; appends of a stream's spans in one batch if
-// exporters' requests take long
-async fn store(
+/// Past `deadline`, between two records, the rest is told to come back (503).
+// Limitation: a record an append, one after another; appends of a stream's records in one batch
+// if exporters' requests take long
+async fn store<R: Record>(
     door: &Http,
     tenant: &Tenant,
-    spans: Vec<Span>,
+    spans: Vec<R>,
     deadline: std::time::Duration,
 ) -> Result<(u64, String), Refusal> {
     let started = crate::clock::now();
@@ -883,7 +1513,7 @@ async fn store(
     let (mut rejected, mut why) = (0, String::new());
     for s in spans {
         if crate::clock::elapsed(started) >= deadline {
-            let why = "the request's spans took past their deadline: send it again for the rest";
+            let why = "the request's records took past their deadline: send it again for the rest";
             return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
         }
         let stream = match stream_of(prefix, &s) {
@@ -898,12 +1528,13 @@ async fn store(
         if !tenant.cfg.writes(&stream) {
             return refuse(StatusCode::FORBIDDEN, format!("forbidden: {stream}"));
         }
-        let key = digest(&stream, &s);
+        let body = serde_json::to_vec(&s.json()).expect("JSON");
+        let key = s.digest(&stream, &body);
         let begun = door.spans.lock().of(prefix).begin(key);
         let mut storing = match begun {
             Begin::Stored => continue,
             Begin::Storing => {
-                let why = "a span of this request is being stored by an earlier try: try again";
+                let why = "a record of this request is being stored by an earlier try: try again";
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
             }
             Begin::New => Storing {
@@ -913,7 +1544,6 @@ async fn store(
                 ok: false,
             },
         };
-        let body = serde_json::to_vec(&span_json(&s)).expect("JSON");
         // (in the request's room: its body's and what it inflates to, `Http::body`)
         door.append_as_held(tenant, &stream, body.into()).await?;
         storing.ok = true;
@@ -950,6 +1580,24 @@ mod proofs {
         }
     }
 
+    /// `maybe_id` (a log record's ids, which may be none, an earlier change E4) never panics, and takes
+    /// none for no bytes or all zeros (review of an earlier change), the bytes for exactly its length, and
+    /// refuses any other length.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn an_id_that_may_be_none_is_none_its_length_or_refused() {
+        let b: [u8; 17] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        match (maybe_id::<16>(&b[..n]), n) {
+            (Ok(None), 0) => {}
+            (Ok(None), 16) => assert!(b[..16].iter().all(|&x| x == 0)),
+            (Ok(Some(id)), 16) => assert!(id[..] == b[..16] && id.iter().any(|&x| x != 0)),
+            (Err(_), _) => assert!(n != 0 && n != 16),
+            _ => panic!("another answer"),
+        }
+    }
+
     /// `fields` never panics, and the values it gives take no more than the message's bytes
     /// between them: a length the network says is never taken past the end.
     #[kani::proof]
@@ -978,20 +1626,28 @@ mod props {
 
     /// The decoders as these tests read them: a span with a bad id is refused (where the
     /// route takes the others and names it in `partialSuccess`).
-    fn pb_spans(b: &[u8]) -> Result<Vec<Span>, Bad> {
+    fn pb_records<R: Record>(b: &[u8]) -> Result<Vec<R>, Bad> {
         let d = decode_protobuf(b)?;
         if d.bad_ids > 0 {
             return Err(BAD_ID);
         }
-        Ok(d.spans)
+        Ok(d.records)
     }
 
-    fn js_spans(b: &[u8]) -> Result<Vec<Span>, Bad> {
+    fn js_records<R: Record>(b: &[u8]) -> Result<Vec<R>, Bad> {
         let d = decode_json(b)?;
         if d.bad_ids > 0 {
             return Err(BAD_ID);
         }
-        Ok(d.spans)
+        Ok(d.records)
+    }
+
+    fn pb_spans(b: &[u8]) -> Result<Vec<Span>, Bad> {
+        pb_records(b)
+    }
+
+    fn js_spans(b: &[u8]) -> Result<Vec<Span>, Bad> {
+        js_records(b)
     }
 
     // ---- an exporter's encodings, for the tests ----
@@ -1075,6 +1731,39 @@ mod props {
         for (k, v) in &s.attributes {
             len(9, &pb_kv(k, v), &mut o);
         }
+        // (the dropped count said in parts: the span's, its first event's and its first link's)
+        let (span_dropped, event_dropped, link_dropped) = dropped_parts(s);
+        tag(10, 0, &mut o);
+        varint(span_dropped as u64, &mut o);
+        for (i, e) in s.events.iter().enumerate() {
+            let mut x = vec![];
+            tag(1, 1, &mut x);
+            x.extend_from_slice(&e.time_ns.to_le_bytes());
+            len(2, e.name.as_bytes(), &mut x);
+            len(5, b"x", &mut x); // (unknown: skipped)
+            (e.attributes.iter()).for_each(|(k, v)| len(3, &pb_kv(k, v), &mut x));
+            if i == 0 {
+                tag(4, 0, &mut x);
+                varint(event_dropped as u64, &mut x);
+            }
+            len(11, &x, &mut o);
+        }
+        for (i, l) in s.links.iter().enumerate() {
+            let mut x = vec![];
+            len(1, &l.trace_id, &mut x);
+            len(2, &l.span_id, &mut x);
+            len(3, b"k=v", &mut x); // (its trace state: not kept)
+            (l.attributes.iter()).for_each(|(k, v)| len(4, &pb_kv(k, v), &mut x));
+            if i == 0 {
+                tag(5, 0, &mut x);
+                varint(link_dropped as u64, &mut x);
+            }
+            len(13, &x, &mut o);
+        }
+        tag(12, 0, &mut o);
+        varint(s.dropped_events as u64, &mut o);
+        tag(14, 0, &mut o);
+        varint(s.dropped_links as u64, &mut o);
         let mut status = vec![];
         len(1, b"unknown", &mut status);
         len(2, s.status_message.as_bytes(), &mut status);
@@ -1086,15 +1775,32 @@ mod props {
         o
     }
 
+    /// A span's dropped count as an exporter may say it: some on its first event, some on its
+    /// first link, the rest on the span (the door adds them up).
+    fn dropped_parts(s: &Span) -> (u32, u32, u32) {
+        let d = s.dropped_attributes;
+        let e = if s.events.is_empty() { 0 } else { d / 3 };
+        let l = if s.links.is_empty() { 0 } else { d / 3 };
+        (d - e - l, e, l)
+    }
+
     /// The spans in `groups` resource spans of one scope spans each.
     fn protobuf(spans: &[Span], groups: usize) -> Vec<u8> {
+        let resources: Vec<_> = spans.iter().map(|s| &s.resource[..]).collect();
+        let records: Vec<_> = spans.iter().map(pb_span).collect();
+        pb_request(&records, &resources, groups)
+    }
+
+    /// Records encoded, with their resources, in `groups` resources of one scope each.
+    fn pb_request(records: &[Vec<u8>], resources: &[&[(String, Value)]], groups: usize) -> Vec<u8> {
         let mut out = vec![];
-        for part in spans.chunks(spans.len().div_ceil(groups).max(1)) {
+        let n = records.len().div_ceil(groups).max(1);
+        for (part, rs) in records.chunks(n).zip(resources.chunks(n)) {
             let mut scope = vec![];
             len(1, b"\x0a\x01s", &mut scope); // (a scope, named)
-            part.iter().for_each(|s| len(2, &pb_span(s), &mut scope));
+            part.iter().for_each(|s| len(2, s, &mut scope));
             let mut resource = vec![];
-            for (k, v) in part[0].resource.iter() {
+            for (k, v) in rs[0].iter() {
                 len(1, &pb_kv(k, v), &mut resource);
             }
             let mut rs = vec![];
@@ -1171,6 +1877,22 @@ mod props {
                     "attributes": attributes,
                     "status": { "code": s.status_code, "message": s.status_message },
                     "flags": 1,
+                    "droppedAttributesCount": dropped_parts(s).0,
+                    "droppedEventsCount": s.dropped_events,
+                    "droppedLinksCount": s.dropped_links,
+                    "events": s.events.iter().enumerate().map(|(i, e)| serde_json::json!({
+                        "timeUnixNano": n(e.time_ns, strings),
+                        "name": e.name,
+                        "attributes": e.attributes.iter().map(|(k, v)| js_kv(k, v, strings)).collect::<Vec<_>>(),
+                        "droppedAttributesCount": if i == 0 { dropped_parts(s).1 } else { 0 },
+                    })).collect::<Vec<_>>(),
+                    "links": s.links.iter().enumerate().map(|(i, l)| serde_json::json!({
+                        "traceId": hex(&l.trace_id),
+                        "spanId": hex(&l.span_id),
+                        "traceState": "k=v",
+                        "attributes": l.attributes.iter().map(|(k, v)| js_kv(k, v, strings)).collect::<Vec<_>>(),
+                        "droppedAttributesCount": if i == 0 { dropped_parts(s).2 } else { 0 },
+                    })).collect::<Vec<_>>(),
                 });
                 if let Some(p) = s.parent_span_id {
                     j["parentSpanId"] = hex(&p).into();
@@ -1205,10 +1927,35 @@ mod props {
     }
 
     fn key() -> impl Strategy<Value = String> {
+        let typed: Vec<&str> = TYPED.iter().map(|(a, _)| *a).collect();
         prop_oneof![
-            proptest::sample::select(&KEPT[..]).prop_map(String::from),
+            proptest::sample::select(typed).prop_map(String::from),
+            proptest::sample::select(&["gen_ai.input.messages", "gen_ai.prompt.0.content"][..])
+                .prop_map(String::from),
             "[a-z.]{1,12}",
         ]
+    }
+
+    fn attributes(most: usize) -> impl Strategy<Value = Vec<(String, Value)>> {
+        proptest::collection::vec((key(), value()), 0..most)
+    }
+
+    fn event() -> impl Strategy<Value = Event> {
+        (any::<u64>(), ".{0,8}", attributes(3)).prop_map(|(time_ns, name, attributes)| Event {
+            time_ns,
+            name,
+            attributes,
+        })
+    }
+
+    fn link() -> impl Strategy<Value = Link> {
+        (any::<[u8; 16]>(), any::<[u8; 8]>(), attributes(3)).prop_map(
+            |(trace_id, span_id, attributes)| Link {
+                trace_id,
+                span_id,
+                attributes,
+            },
+        )
     }
 
     fn span() -> impl Strategy<Value = Span> {
@@ -1226,10 +1973,26 @@ mod props {
                 0i32..3,
                 ".{0,8}",
             ),
-            proptest::collection::vec((key(), value()), 0..6),
+            (
+                attributes(6),
+                any::<u32>(),
+                proptest::collection::vec(event(), 0..3),
+                proptest::collection::vec(link(), 0..2),
+                any::<(u32, u32)>(),
+            ),
         )
             .prop_map(
-                |((t, s, p), (name, kind, a, b, code, msg), attributes)| Span {
+                |(
+                    (t, s, p),
+                    (name, kind, a, b, code, msg),
+                    (
+                        attributes,
+                        dropped_attributes,
+                        events,
+                        links,
+                        (dropped_events, dropped_links),
+                    ),
+                )| Span {
                     trace_id: t,
                     span_id: s,
                     parent_span_id: p,
@@ -1240,6 +2003,11 @@ mod props {
                     status_code: code,
                     status_message: msg,
                     attributes,
+                    dropped_attributes,
+                    events,
+                    dropped_events,
+                    links,
+                    dropped_links,
                     resource: Default::default(),
                 },
             )
@@ -1268,6 +2036,769 @@ mod props {
         }
     }
 
+    // ---- log records (an earlier change E4) ----
+
+    fn pb_log(l: &Log) -> Vec<u8> {
+        let mut o = vec![];
+        tag(1, 1, &mut o);
+        o.extend_from_slice(&l.time_ns.to_le_bytes());
+        tag(11, 1, &mut o);
+        o.extend_from_slice(&l.observed_ns.to_le_bytes());
+        tag(2, 0, &mut o);
+        varint(l.severity_number as i64 as u64, &mut o);
+        len(3, l.severity_text.as_bytes(), &mut o);
+        len(5, &pb_value(&l.body), &mut o);
+        l.attributes
+            .iter()
+            .for_each(|(k, v)| len(6, &pb_kv(k, v), &mut o));
+        tag(7, 0, &mut o);
+        varint(l.dropped_attributes as u64, &mut o);
+        tag(8, 5, &mut o); // flags (not kept)
+        o.extend_from_slice(&1u32.to_le_bytes());
+        if let Some(t) = l.trace_id {
+            len(9, &t, &mut o);
+        }
+        if let Some(s) = l.span_id {
+            len(10, &s, &mut o);
+        }
+        len(12, l.event_name.as_bytes(), &mut o);
+        o
+    }
+
+    fn pb_logs(logs: &[Log], groups: usize) -> Vec<u8> {
+        let resources: Vec<_> = logs.iter().map(|l| &l.resource[..]).collect();
+        let records: Vec<_> = logs.iter().map(pb_log).collect();
+        pb_request(&records, &resources, groups)
+    }
+
+    fn js_logs(logs: &[Log], strings: bool) -> Vec<u8> {
+        let resource: Vec<_> = (logs.first().map(|s| &s.resource[..]).unwrap_or_default())
+            .iter()
+            .map(|(k, v)| js_kv(k, v, strings))
+            .collect();
+        let records: Vec<_> = logs
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "timeUnixNano": n(l.time_ns, strings),
+                    "observedTimeUnixNano": n(l.observed_ns, strings),
+                    "severityNumber": l.severity_number,
+                    "severityText": l.severity_text,
+                    "body": js_value(&l.body, strings),
+                    "attributes": l.attributes.iter().map(|(k, v)| js_kv(k, v, strings)).collect::<Vec<_>>(),
+                    "droppedAttributesCount": l.dropped_attributes,
+                    "flags": 1,
+                    "traceId": l.trace_id.map_or(String::new(), |t| hex(&t)),
+                    "spanId": l.span_id.map_or(String::new(), |s| hex(&s)),
+                    "eventName": l.event_name,
+                })
+            })
+            .collect();
+        let req = serde_json::json!({ "resourceLogs": [{
+            "resource": { "attributes": resource },
+            "scopeLogs": [{ "scope": { "name": "s" }, "logRecords": records }],
+        }]});
+        serde_json::to_vec(&req).unwrap()
+    }
+
+    fn log() -> impl Strategy<Value = Log> {
+        (
+            (any::<u64>(), any::<u64>(), 0i32..25, ".{0,6}", ".{0,10}"),
+            (value(), attributes(4), any::<u32>()),
+            (any::<Option<[u8; 16]>>(), any::<Option<[u8; 8]>>()),
+        )
+            .prop_map(
+                |(
+                    (time_ns, observed_ns, severity_number, severity_text, event_name),
+                    (body, attributes, dropped_attributes),
+                    (trace_id, span_id),
+                )| Log {
+                    time_ns,
+                    observed_ns,
+                    severity_number,
+                    severity_text,
+                    event_name,
+                    body,
+                    attributes,
+                    dropped_attributes,
+                    trace_id,
+                    span_id,
+                    resource: Default::default(),
+                },
+            )
+    }
+
+    proptest! {
+        /// Why (E4): GenAI instrumentations write message content in log records, each with the
+        /// trace and span it was written in; a log record is the same record, with its ids,
+        /// body and every attribute, in either encoding, and a request cut short or damaged
+        /// stores none that was not sent.
+        #[test]
+        fn log_records_decode_the_same_from_json_and_protobuf(
+            logs in proptest::collection::vec(log(), 1..4),
+            resource in attributes(3),
+            groups in 1usize..3,
+            strings in any::<bool>(),
+            cut in any::<proptest::sample::Index>(),
+        ) {
+            let logs: Vec<Log> = logs.into_iter().map(|l| Log { resource: resource.clone().into(), ..l }).collect();
+            let pb = pb_logs(&logs, groups);
+            prop_assert_eq!(pb_records::<Log>(&pb), Ok(logs.clone()));
+            prop_assert_eq!(js_records::<Log>(&js_logs(&logs, strings)), Ok(logs.clone()));
+            if let Ok(got) = pb_records::<Log>(&pb[..cut.index(pb.len())]) {
+                prop_assert!(logs.starts_with(&got) && got.len() < logs.len());
+            }
+            let js = js_logs(&logs, strings);
+            prop_assert!(js_records::<Log>(&js[..cut.index(js.len())]).is_err());
+        }
+
+        /// Why: the bytes are the network's: no input panics the log records' decoders.
+        #[test]
+        fn any_bytes_are_log_records_or_refused(b in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let _ = pb_records::<Log>(&b);
+            let _ = js_records::<Log>(&b);
+        }
+    }
+
+    /// Why (E4): a log record's ids are what joins it to its span: a trace id of other than 16
+    /// bytes, or a span id of other than 8, is not taken (none at all is: a log record need not
+    /// be in a span), and a span's link of bad ids is the span's.
+    #[test]
+    fn a_log_record_or_link_of_bad_ids_is_not_taken() {
+        let mut o = vec![];
+        len(9, &[1; 15], &mut o);
+        let (mut scope, mut rs, mut req) = (vec![], vec![], vec![]);
+        len(2, &o, &mut scope);
+        len(2, &[], &mut scope); // (a record of no ids: taken)
+        len(2, &scope, &mut rs);
+        len(1, &rs, &mut req);
+        let d = decode_protobuf::<Log>(&req).unwrap();
+        assert_eq!((d.records.len(), d.bad_ids), (1, 1));
+        let r = serde_json::json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": [
+            { "traceId": "ab".repeat(16), "spanId": "cd".repeat(7) }, {},
+        ]}]}]});
+        let d = decode_json::<Log>(&serde_json::to_vec(&r).unwrap()).unwrap();
+        assert_eq!((d.records.len(), d.bad_ids), (1, 1));
+        let mut s = Span {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+            links: vec![Link::default()],
+            ..Span::default()
+        };
+        // (a trace id cut short; a good trace id with no span id)
+        for trace in [&[1; 15][..], &[1; 16]] {
+            let mut pb = pb_span(&s);
+            let mut link = vec![];
+            len(1, trace, &mut link);
+            len(13, &link, &mut pb);
+            let (mut scope, mut rs, mut req) = (vec![], vec![], vec![]);
+            len(2, &pb, &mut scope);
+            len(2, &scope, &mut rs);
+            len(1, &rs, &mut req);
+            let d = decode_protobuf::<Span>(&req).unwrap();
+            assert_eq!((d.records.len(), d.bad_ids), (0, 1));
+        }
+        s.links[0].trace_id = [3; 16];
+        assert_eq!(
+            pb_spans(&protobuf(std::slice::from_ref(&s), 1)),
+            Ok(vec![s])
+        );
+        let r = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [
+            { "traceId": "ab".repeat(16), "spanId": "cd".repeat(8), "links": [{ "traceId": "ab".repeat(16) }] },
+        ]}]}]});
+        let d = decode_json::<Span>(&serde_json::to_vec(&r).unwrap()).unwrap();
+        assert_eq!((d.records.len(), d.bad_ids), (0, 1));
+    }
+
+    proptest! {
+        /// Why (review of an earlier change): an event or a link is 2 bytes on the wire and far more
+        /// stored; a span of a million took the door to 1.6 GB. A span keeps `MAX_EVENTS`
+        /// events and as many links, in either encoding; those past it are dropped and
+        /// counted, with those its SDK said it dropped.
+        #[test]
+        fn a_span_s_events_and_links_past_their_bound_are_dropped_and_counted(
+            events in 0..300usize,
+            links in 0..300usize,
+            said in 0..9u32,
+            strings in any::<bool>(),
+        ) {
+            let link = Link { trace_id: [3; 16], span_id: [4; 8], ..Link::default() };
+            let spans = [Span {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+                events: vec![Event::default(); events],
+                links: vec![link; links],
+                dropped_events: said,
+                dropped_links: said,
+                ..Span::default()
+            }];
+            let kept = |n: usize| n.min(MAX_EVENTS);
+            let dropped = |n: usize| Some((n - kept(n)) as u64 + u64::from(said));
+            for got in [pb_spans(&protobuf(&spans, 1)), js_spans(&json(&spans, strings))] {
+                let got = got.unwrap();
+                prop_assert_eq!((got[0].events.len(), got[0].links.len()), (kept(events), kept(links)));
+                let j = span_json(&got[0]);
+                prop_assert_eq!(j["droppedEventsCount"].as_u64(), dropped(events));
+                prop_assert_eq!(j["droppedLinksCount"].as_u64(), dropped(links));
+            }
+        }
+    }
+
+    /// Why (review of an earlier change): a value is 2 bytes on the wire and ~100 decoded: a request of
+    /// `MAX_REQUEST` bytes of empty attributes took ~800 MB. A request of `MAX_VALUES` values
+    /// is taken; of one more, refused as too large, in either encoding.
+    #[test]
+    fn a_request_of_more_values_than_its_bound_is_refused() {
+        for (n, taken) in [(MAX_VALUES, true), (MAX_VALUES + 1, false)] {
+            // (an attribute of no value is one value: its key)
+            let s = Span {
+                attributes: vec![(String::new(), Value::Empty); n],
+                ..Span::default()
+            };
+            let want = if taken { Ok(1) } else { Err(TOO_LARGE) };
+            let spans = std::slice::from_ref(&s);
+            assert_eq!(pb_spans(&protobuf(spans, 1)).map(|s| s.len()), want);
+            assert_eq!(js_spans(&json(spans, false)).map(|s| s.len()), want);
+        }
+    }
+
+    /// Why (review of an earlier change): an all-zero trace or span id is OTLP's "none": a log record of
+    /// them is in no trace (no `traces/000…` stream), and a span of an all-zero parent is a
+    /// root, in either encoding.
+    #[test]
+    fn an_id_of_zeros_is_none() {
+        let mut o = vec![];
+        len(9, &[0; 16], &mut o);
+        len(10, &[0; 8], &mut o);
+        let (mut scope, mut rs, mut req) = (vec![], vec![], vec![]);
+        len(2, &o, &mut scope);
+        len(2, &scope, &mut rs);
+        len(1, &rs, &mut req);
+        let r = serde_json::json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": [
+            { "traceId": "0".repeat(32), "spanId": "0".repeat(16) },
+        ]}]}]});
+        for got in [
+            pb_records::<Log>(&req),
+            js_records::<Log>(&serde_json::to_vec(&r).unwrap()),
+        ] {
+            let l = &got.unwrap()[0];
+            assert_eq!((l.trace_id, l.span_id), (None, None));
+            assert_eq!(stream_of("acme", l), Err(NO_TRACE));
+        }
+        let mut s = Span {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+            parent_span_id: Some([0; 8]),
+            ..Span::default()
+        };
+        let spans = [s.clone()];
+        s.parent_span_id = None;
+        assert_eq!(pb_spans(&protobuf(&spans, 1)), Ok(vec![s.clone()]));
+        assert_eq!(js_spans(&json(&spans, false)), Ok(vec![s]));
+    }
+
+    // ---- message content, from every place it is sent (E4) ----
+
+    fn s(x: &str) -> Value {
+        Value::Str(x.into())
+    }
+
+    fn map(kv: &[(&str, Value)]) -> Value {
+        Value::Map(kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    }
+
+    /// Where a call's messages were sent: each source an instrumentation uses.
+    #[derive(Clone, Copy, Debug)]
+    enum Source {
+        /// `gen_ai.{input,output}.messages`, a JSON string (the semantic conventions' own).
+        Semconv,
+        /// The same, as an array of maps.
+        SemconvArray,
+        /// `gen_ai.{system,user,assistant,tool}.message` and `gen_ai.choice` span events.
+        Events,
+        /// A `gen_ai.client.inference.operation.details` span event.
+        Details,
+        /// `gen_ai.prompt` and `gen_ai.completion`, JSON strings (older conventions).
+        Legacy,
+        /// The same as plain text, no JSON: one message each.
+        LegacyText,
+        /// `gen_ai.content.prompt` and `gen_ai.content.completion` span events holding them.
+        ContentEvents,
+        /// The message and choice events with their content in a `gen_ai.event.content`
+        /// attribute, a JSON string.
+        EventContent,
+        /// `gen_ai.prompt.<i>.role`, `.content`, `gen_ai.completion.<i>.…` (OpenLLMetry).
+        Indexed,
+        /// Log records of the events' names (named in `event_name`, or in an `event.name`
+        /// attribute), their content in the body.
+        Logs,
+    }
+
+    /// What is sent for `input` (role, text) and `output` (text, finish reason) from `source`,
+    /// and the messages it is to be stored as: the conventions' `{role, parts}`, each text a
+    /// part, a reply's finish reason (and an event's index) beside.
+    fn sent(
+        source: Source,
+        input: &[(String, String)],
+        output: &[(String, String)],
+    ) -> (Span, Vec<Log>, Vec<Json>, Vec<Json>) {
+        use serde_json::json;
+        let part = |t: &str| json!([{ "type": "text", "content": t }]);
+        // (plain text is one message, of the side's role: no JSON, so none parses as a list)
+        let (text_in, text_out);
+        let (input, output) = match source {
+            Source::LegacyText => {
+                text_in = [("user".to_string(), format!("say: {}", input[0].1))];
+                text_out = [(format!("said: {}", output[0].0), String::new())];
+                (&text_in[..], &text_out[..])
+            }
+            _ => (input, output),
+        };
+        let want_in: Vec<Json> = input
+            .iter()
+            .map(|(r, t)| json!({ "role": r, "parts": part(t) }))
+            .collect();
+        let mut want_out: Vec<Json> = output
+            .iter()
+            .map(|(t, f)| match source {
+                Source::LegacyText => json!({ "role": "assistant", "parts": part(t) }),
+                _ => json!({ "role": "assistant", "parts": part(t), "finish_reason": f }),
+            })
+            .collect();
+        let mut span = Span {
+            trace_id: [7; 16],
+            span_id: [8; 8],
+            attributes: vec![("server.address".into(), s("api.example.com"))],
+            ..Span::default()
+        };
+        let mut logs = vec![];
+        let a = &mut span.attributes;
+        let semconv = |w: &[Json]| s(&Json::from(w.to_vec()).to_string());
+        let parts_value =
+            |t: &str| Value::Array(vec![map(&[("type", s("text")), ("content", s(t))])]);
+        match source {
+            Source::Semconv => {
+                a.push(("gen_ai.input.messages".into(), semconv(&want_in)));
+                a.push(("gen_ai.output.messages".into(), semconv(&want_out)));
+            }
+            Source::SemconvArray => {
+                let i = input
+                    .iter()
+                    .map(|(r, t)| map(&[("role", s(r)), ("parts", parts_value(t))]));
+                let o = output.iter().map(|(t, f)| {
+                    map(&[
+                        ("role", s("assistant")),
+                        ("parts", parts_value(t)),
+                        ("finish_reason", s(f)),
+                    ])
+                });
+                a.push(("gen_ai.input.messages".into(), Value::Array(i.collect())));
+                a.push(("gen_ai.output.messages".into(), Value::Array(o.collect())));
+            }
+            Source::LegacyText => {
+                a.push(("gen_ai.prompt".into(), s(&input[0].1)));
+                a.push(("gen_ai.completion".into(), s(&output[0].0)));
+            }
+            Source::ContentEvents => {
+                let i: Vec<Json> = (input.iter())
+                    .map(|(r, t)| json!({ "role": r, "content": t }))
+                    .collect();
+                let o: Vec<Json> = (output.iter())
+                    .map(|(t, f)| json!({ "role": "assistant", "content": t, "finish_reason": f }))
+                    .collect();
+                for (name, k, v) in [
+                    ("gen_ai.content.prompt", "gen_ai.prompt", i),
+                    ("gen_ai.content.completion", "gen_ai.completion", o),
+                ] {
+                    let attributes = vec![(k.to_string(), semconv(&v)), sibling()];
+                    let name = name.into();
+                    span.events.push(Event {
+                        time_ns: 1,
+                        name,
+                        attributes,
+                    });
+                }
+            }
+            Source::EventContent => {
+                let content = |j: Json| {
+                    vec![
+                        ("gen_ai.event.content".to_string(), s(&j.to_string())),
+                        sibling(),
+                    ]
+                };
+                for (r, t) in input {
+                    let attributes = content(json!({ "content": t }));
+                    let name = format!("gen_ai.{r}.message");
+                    span.events.push(Event {
+                        time_ns: 1,
+                        name,
+                        attributes,
+                    });
+                }
+                for (i, (t, f)) in output.iter().enumerate() {
+                    let body =
+                        json!({ "index": i, "finish_reason": f, "message": { "content": t } });
+                    let (attributes, name) = (content(body), "gen_ai.choice".into());
+                    span.events.push(Event {
+                        time_ns: 1,
+                        name,
+                        attributes,
+                    });
+                    want_out[i]["index"] = i.into();
+                }
+            }
+            Source::Events | Source::Logs => {
+                let ev: Vec<(String, Vec<(String, Value)>)> = (input.iter())
+                    .map(|(r, t)| {
+                        (
+                            format!("gen_ai.{r}.message"),
+                            vec![("content".to_string(), s(t))],
+                        )
+                    })
+                    .chain(output.iter().enumerate().map(|(i, (t, f))| {
+                        let message = map(&[("content", s(t))]);
+                        let kv = vec![
+                            ("index".to_string(), Value::Int(i as i64)),
+                            ("finish_reason".into(), s(f)),
+                            ("message".into(), message),
+                        ];
+                        ("gen_ai.choice".to_string(), kv)
+                    }))
+                    .collect();
+                for (i, w) in want_out.iter_mut().enumerate() {
+                    w["index"] = i.into();
+                }
+                for (i, (name, kv)) in ev.into_iter().enumerate() {
+                    match source {
+                        Source::Events => span.events.push(Event {
+                            time_ns: i as u64,
+                            name,
+                            attributes: kv,
+                        }),
+                        _ => {
+                            let mut l = Log {
+                                trace_id: Some(span.trace_id),
+                                span_id: Some(span.span_id),
+                                body: Value::Map(kv),
+                                ..Log::default()
+                            };
+                            match i % 2 {
+                                0 => l.event_name = name,
+                                _ => l.attributes.push(("event.name".into(), s(&name))),
+                            }
+                            logs.push(l);
+                        }
+                    }
+                }
+            }
+            Source::Details => {
+                let kv = vec![
+                    ("gen_ai.input.messages".to_string(), semconv(&want_in)),
+                    ("gen_ai.output.messages".into(), semconv(&want_out)),
+                    sibling(),
+                ];
+                let name = "gen_ai.client.inference.operation.details".into();
+                span.events.push(Event {
+                    time_ns: 1,
+                    name,
+                    attributes: kv,
+                });
+            }
+            Source::Legacy => {
+                let i: Vec<Json> = input
+                    .iter()
+                    .map(|(r, t)| json!({ "role": r, "content": t }))
+                    .collect();
+                let o: Vec<Json> = output
+                    .iter()
+                    .map(|(t, f)| json!({ "role": "assistant", "content": t, "finish_reason": f }))
+                    .collect();
+                a.push(("gen_ai.prompt".into(), semconv(&i)));
+                a.push(("gen_ai.completion".into(), semconv(&o)));
+            }
+            Source::Indexed => {
+                // (indices 0, 5, 10, …: taken in their order as numbers, not as text)
+                for (i, (r, t)) in input.iter().enumerate() {
+                    a.push((format!("gen_ai.prompt.{}.role", 5 * i), s(r)));
+                    a.push((format!("gen_ai.prompt.{}.content", 5 * i), s(t)));
+                }
+                for (i, (t, f)) in output.iter().enumerate() {
+                    a.push((format!("gen_ai.completion.{}.content", 5 * i), s(t)));
+                    a.push((format!("gen_ai.completion.{}.finish_reason", 5 * i), s(f)));
+                }
+            }
+        }
+        (span, logs, want_in, want_out)
+    }
+
+    /// What an event of content holds beside it (an operation's model, its instructions, …).
+    fn sibling() -> (String, Value) {
+        ("gen_ai.system_instructions".into(), s("be brief"))
+    }
+
+    fn source() -> impl Strategy<Value = Source> {
+        use Source::*;
+        proptest::sample::select(vec![
+            Semconv,
+            SemconvArray,
+            Events,
+            Details,
+            LegacyText,
+            ContentEvents,
+            EventContent,
+            Legacy,
+            Indexed,
+            Logs,
+        ])
+    }
+
+    proptest! {
+        /// Why (E4): instrumentations put a call's messages in different places (the
+        /// conventions' attributes, span events, log records, older attributes); a reader asks
+        /// for one list in and one out, whichever: each source, through either encoding, is
+        /// stored as the same messages, and its content is stored there alone (not again among
+        /// the attributes, events or body it came in); what it came with stays where it came:
+        /// each event, its time and its other attributes (review of an earlier change).
+        #[test]
+        fn messages_from_each_source_are_stored_as_one_list_in_and_one_out(
+            source in source(),
+            input in proptest::collection::vec((proptest::sample::select(vec!["system", "user", "assistant", "tool"]).prop_map(String::from), ".{0,10}"), 1..4),
+            output in proptest::collection::vec((".{0,10}", proptest::sample::select(vec!["stop", "length"]).prop_map(String::from)), 1..3),
+            strings in any::<bool>(),
+        ) {
+            let (span, logs, want_in, want_out) = sent(source, &input, &output);
+            let spans = [span];
+            for got in [pb_spans(&protobuf(&spans, 1)), js_spans(&json(&spans, strings))] {
+                let got = span_json(&got.unwrap()[0]);
+                let a = got["attributes"].as_object().unwrap();
+                prop_assert_eq!(a.keys().collect::<Vec<_>>(), ["server.address"], "{}", got);
+                let want_events: Vec<Json> = (spans[0].events.iter())
+                    .map(|e| {
+                        let (k, v) = sibling();
+                        let kept: Object = (e.attributes.iter())
+                            .filter(|a| a.0 == k)
+                            .map(|_| (k.clone(), value_json(&v)))
+                            .collect();
+                        let time = e.time_ns.to_string();
+                        serde_json::json!({ "timeUnixNano": time, "name": e.name, "attributes": kept })
+                    })
+                    .collect();
+                prop_assert_eq!(&got["events"], &Json::from(want_events));
+                if !matches!(source, Source::Logs) {
+                    prop_assert_eq!(&got["inputMessages"], &Json::from(want_in.clone()));
+                    prop_assert_eq!(&got["outputMessages"], &Json::from(want_out.clone()));
+                }
+            }
+            if let Source::Logs = source {
+                for got in [pb_records::<Log>(&pb_logs(&logs, 1)), js_records::<Log>(&js_logs(&logs, strings))] {
+                    let stored: Vec<Json> = got.unwrap().iter().map(log_json).collect();
+                    let all = |k: &str| stored.iter().flat_map(|l| l[k].as_array().unwrap().clone()).collect::<Vec<_>>();
+                    prop_assert_eq!(all("inputMessages"), want_in.clone());
+                    prop_assert_eq!(all("outputMessages"), want_out.clone());
+                    for l in &stored {
+                        prop_assert_eq!(&l["body"], &Json::Null, "{}", l);
+                        prop_assert_eq!(&l["spanId"], &Json::from(hex(&[8; 8])));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why (E4): content that is not of a shape the conventions give (a string that is no JSON
+    /// list, an event of another name, a body of no content) is not message content: it is
+    /// kept as it was sent, where it was sent.
+    #[test]
+    fn content_of_no_known_shape_is_kept_where_it_was_sent() {
+        let event = |name: &str, attributes: Vec<(String, Value)>| Event {
+            name: name.into(),
+            attributes,
+            ..Event::default()
+        };
+        let span = Span {
+            attributes: vec![
+                ("gen_ai.input.messages".into(), s("not json")),
+                ("gen_ai.output.messages".into(), Value::Int(3)),
+                ("gen_ai.prompt.x.content".into(), s("x")),
+                ("gen_ai.prompt.1".into(), s("y")),
+                ("gen_ai.prompt.1.".into(), s("z")),
+                ("gen_ai.prompt.+0.content".into(), s("w")), // (a number's sign is no index)
+                ("gen_ai.completion".into(), Value::Bool(true)),
+            ],
+            events: vec![
+                event("exception", vec![]),
+                event("gen_ai.choice", vec![("message".into(), s("x"))]),
+                // (a message of no content; operation details of no list, and of one that is
+                // no list beside one that is; a prompt event of no prompt)
+                event("gen_ai.user.message", vec![("role".into(), s("user"))]),
+                event("gen_ai.client.inference.operation.details", vec![]),
+                event(
+                    "gen_ai.client.inference.operation.details",
+                    vec![
+                        ("gen_ai.input.messages".into(), s(r#"[{"role":"user"}]"#)),
+                        ("gen_ai.output.messages".into(), s("x")),
+                    ],
+                ),
+                event("gen_ai.content.prompt", vec![]),
+                // (a message's `gen_ai.event.content` of no content: kept as it was sent)
+                event(
+                    "gen_ai.user.message",
+                    vec![(EVENT_CONTENT.into(), s(r#"{"role":"user"}"#))],
+                ),
+            ],
+            ..Span::default()
+        };
+        let got = span_json(&span);
+        assert_eq!(got["attributes"].as_object().unwrap().len(), 7, "{got}");
+        assert_eq!(got["events"].as_array().unwrap().len(), 7, "{got}");
+        assert_eq!(got["events"][4]["attributes"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            got["events"][6]["attributes"][EVENT_CONTENT],
+            r#"{"role":"user"}"#
+        );
+        assert_eq!(got["outputMessages"], serde_json::json!([]));
+        assert_eq!(got["inputMessages"], serde_json::json!([]));
+        // a reply of no message (content capture off): its finish reason, as a message of no parts
+        let span = Span {
+            events: vec![event(
+                "gen_ai.choice",
+                vec![("finish_reason".into(), s("stop"))],
+            )],
+            ..Span::default()
+        };
+        let want =
+            serde_json::json!([{ "role": "assistant", "parts": [], "finish_reason": "stop" }]);
+        assert_eq!(span_json(&span)["outputMessages"], want);
+        // content in an attribute that is not `gen_ai.event.content`: an attribute of the reply
+        let note = r#"{"message":{"content":"x"}}"#;
+        let span = Span {
+            events: vec![event("gen_ai.choice", vec![("app.note".into(), s(note))])],
+            ..Span::default()
+        };
+        let want = serde_json::json!([{ "role": "assistant", "parts": [], "app.note": note }]);
+        assert_eq!(span_json(&span)["outputMessages"], want);
+        // a log record's body that is no object: kept as its body
+        for body in [s("hello"), Value::Int(3), s("[1]")] {
+            let log = Log {
+                event_name: "gen_ai.choice".into(),
+                body: body.clone(),
+                ..Log::default()
+            };
+            let got = log_json(&log);
+            assert_eq!(
+                (got["body"].clone(), got["outputMessages"].clone()),
+                (value_json(&body), serde_json::json!([]))
+            );
+        }
+        // a log record's body of content and more: the more kept as its body (review of an earlier change)
+        let m = r#"[{"role":"user","parts":[{"type":"text","content":"hi"}]}]"#;
+        let log = Log {
+            event_name: "gen_ai.client.inference.operation.details".into(),
+            body: map(&[
+                ("gen_ai.input.messages", s(m)),
+                ("gen_ai.system_instructions", s("be brief")),
+            ]),
+            ..Log::default()
+        };
+        let got = log_json(&log);
+        let want_in: Json = serde_json::from_str(m).unwrap();
+        assert_eq!(
+            (got["body"].clone(), got["inputMessages"].clone()),
+            (
+                serde_json::json!({ "gen_ai.system_instructions": "be brief" }),
+                want_in
+            )
+        );
+        // a log record named by no event (a content event's name in another attribute): its
+        // body is kept as its body
+        let body = map(&[("message", map(&[("content", s("x"))]))]);
+        let log = Log {
+            attributes: vec![("app.note".into(), s("gen_ai.choice"))],
+            body: body.clone(),
+            ..Log::default()
+        };
+        let got = log_json(&log);
+        assert_eq!(
+            (got["body"].clone(), got["outputMessages"].clone()),
+            (value_json(&body), serde_json::json!([]))
+        );
+    }
+
+    /// Why (E4): the GenAI attributes an operator filters by are fields of their own (typed
+    /// columns once exported); every other attribute is kept, as is one of them of another
+    /// type than its field's (nothing sent is lost).
+    #[test]
+    fn the_genai_attributes_are_fields_of_their_own_and_every_other_attribute_is_kept() {
+        let span = Span {
+            attributes: vec![
+                ("gen_ai.conversation.id".into(), s("c-1")),
+                ("gen_ai.operation.name".into(), s("chat")),
+                ("gen_ai.provider.name".into(), s("openai")),
+                ("gen_ai.system".into(), s("openai")),
+                ("gen_ai.request.model".into(), s("")),
+                ("gen_ai.usage.input_tokens".into(), Value::Int(12)),
+                ("gen_ai.usage.output_tokens".into(), s("many")),
+                ("server.address".into(), s("api.example.com")),
+                ("gen_ai.request.temperature".into(), Value::Double(0.5)),
+            ],
+            ..Span::default()
+        };
+        let got = span_json(&span);
+        let want = serde_json::json!({
+            "conversationId": "c-1", "operationName": "chat", "providerName": "openai",
+            "system": "openai", "inputTokens": 12,
+        });
+        for (k, v) in want.as_object().unwrap() {
+            assert_eq!(&got[k], v, "{k}: {got}");
+        }
+        assert_eq!(got["requestModel"], Json::Null);
+        assert_eq!(got["outputTokens"], Json::Null);
+        assert_eq!(
+            got["attributes"],
+            serde_json::json!({
+                "gen_ai.request.model": "", "gen_ai.usage.output_tokens": "many",
+                "server.address": "api.example.com", "gen_ai.request.temperature": 0.5,
+            })
+        );
+    }
+
+    /// Why (E4): a span's attributes are kept whole up to `MAX_ATTRIBUTES` bytes (its own, its
+    /// events' and its links' together), so one span is never more than its content and that
+    /// much; past it an attribute is dropped and counted with those its SDK dropped.
+    #[test]
+    fn a_span_s_attributes_past_their_cap_are_dropped_and_counted() {
+        let big = |k: &str| (k.to_string(), s(&"x".repeat(MAX_ATTRIBUTES / 4)));
+        let span = Span {
+            attributes: vec![big("a"), big("b")],
+            dropped_attributes: 5,
+            events: vec![Event {
+                name: "e".into(),
+                attributes: vec![big("c")],
+                ..Event::default()
+            }],
+            links: vec![Link {
+                attributes: vec![big("d"), ("small".into(), Value::Int(1))],
+                ..Link::default()
+            }],
+            ..Span::default()
+        };
+        let got = span_json(&span);
+        assert_eq!(got["attributes"].as_object().unwrap().len(), 2);
+        assert_eq!(got["events"][0]["attributes"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            got["links"][0]["attributes"],
+            serde_json::json!({ "small": 1 })
+        );
+        assert_eq!(got["droppedAttributesCount"], 6);
+        // what fits is kept, to the byte
+        let at = |n: usize| Span {
+            attributes: vec![("k".into(), s(&"x".repeat(n)))],
+            ..Span::default()
+        };
+        let fits = MAX_ATTRIBUTES - 3; // (the key, and the value's quotes)
+        assert_eq!(span_json(&at(fits))["droppedAttributesCount"], 0);
+        assert_eq!(span_json(&at(fits + 1))["droppedAttributesCount"], 1);
+    }
+
     /// Why (review of an earlier change): a resource is stored with every span of its group, so one large
     /// resource on many spans would be many times the request, in memory and in the log: a
     /// request whose resources come to more than `MAX_RESOURCES` on their spans is refused, in
@@ -1286,6 +2817,7 @@ mod props {
             status_message: String::new(),
             attributes: vec![],
             resource: vec![("big".into(), Value::Str("x".repeat(64 << 10)))].into(),
+            ..Span::default()
         };
         for (n, ok) in [(512, true), (2048, false)] {
             let spans = vec![base.clone(); n];
@@ -1302,11 +2834,8 @@ mod props {
         }
     }
 
-    /// What the door keeps of `spans`: the attributes of `KEPT`.
-    fn kept(mut spans: Vec<Span>) -> Vec<Span> {
-        for s in &mut spans {
-            s.attributes.retain(|(k, _)| KEPT.contains(&k.as_str()));
-        }
+    /// What the door keeps of `spans`: all of each (an earlier change E4: every attribute, event and link).
+    fn kept(spans: Vec<Span>) -> Vec<Span> {
         spans
     }
 
@@ -1409,7 +2938,7 @@ mod props {
             status_code: 0,
             status_message: String::new(),
             attributes: vec![("gen_ai.input.messages".into(), deep)],
-            resource: Default::default(),
+            ..Span::default()
         };
         assert!(pb_spans(&protobuf(&[s.clone()], 1)).is_err());
         assert!(js_spans(&json(&[s.clone()], false)).is_err());
@@ -1440,15 +2969,15 @@ mod props {
         len(2, &ok, &mut scope);
         len(2, &scope, &mut rs);
         len(1, &rs, &mut req);
-        let d = decode_protobuf(&req).unwrap();
-        assert_eq!((d.spans.len(), d.bad_ids), (1, 1));
+        let d = decode_protobuf::<Span>(&req).unwrap();
+        assert_eq!((d.records.len(), d.bad_ids), (1, 1));
         let j = |t: &str, s: &str| {
             let r = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": [
                 { "traceId": t, "spanId": s },
                 { "traceId": "ab".repeat(16), "spanId": "cd".repeat(8) },
             ]}]}]});
-            let d = decode_json(&serde_json::to_vec(&r).unwrap()).unwrap();
-            (d.spans.len(), d.bad_ids)
+            let d = decode_json::<Span>(&serde_json::to_vec(&r).unwrap()).unwrap();
+            (d.records.len(), d.bad_ids)
         };
         assert_eq!(j(&"ab".repeat(16), &"cd".repeat(8)), (2, 0));
         assert_eq!(j(&"ab".repeat(15), &"cd".repeat(8)), (1, 1));
@@ -1483,17 +3012,23 @@ mod props {
             req
         };
         assert_eq!(
-            decode_protobuf(&req(MAX_SPANS)).unwrap().spans.len(),
+            decode_protobuf::<Span>(&req(MAX_SPANS))
+                .unwrap()
+                .records
+                .len(),
             MAX_SPANS
         );
-        assert_eq!(decode_protobuf(&req(MAX_SPANS + 1)), Err(TOO_MANY));
+        assert_eq!(decode_protobuf::<Span>(&req(MAX_SPANS + 1)), Err(TOO_MANY));
         let span = serde_json::json!({ "traceId": "ab".repeat(16), "spanId": "cd".repeat(8) });
         let req = |n: usize| {
             let r = serde_json::json!({ "resourceSpans": [{ "scopeSpans": [{ "spans": vec![span.clone(); n] }]}]});
             serde_json::to_vec(&r).unwrap()
         };
-        assert_eq!(decode_json(&req(MAX_SPANS)).unwrap().spans.len(), MAX_SPANS);
-        assert_eq!(decode_json(&req(MAX_SPANS + 1)), Err(TOO_MANY));
+        assert_eq!(
+            decode_json::<Span>(&req(MAX_SPANS)).unwrap().records.len(),
+            MAX_SPANS
+        );
+        assert_eq!(decode_json::<Span>(&req(MAX_SPANS + 1)), Err(TOO_MANY));
     }
 
     /// Why: a field of a known number in the wrong wire type is a sender that is not
@@ -1608,7 +3143,7 @@ mod props_route {
             status_code: 2,
             status_message: "boom".into(),
             attributes,
-            resource: Default::default(),
+            ..Span::default()
         }
     }
 
@@ -1653,14 +3188,19 @@ mod props_route {
         assert_eq!(c(Value::Str(String::new())), trace);
     }
 
-    /// Why: the stored span is what a reader of the conversation gets: its ids as hex, its
-    /// 64-bit times as strings (as OTLP/JSON writes them, exact in any language), its status
-    /// and the GenAI attributes as plain JSON values.
+    /// Why: the stored span is what a reader of the conversation gets (version 3, an earlier change E4):
+    /// its ids as hex, its 64-bit times as strings (as OTLP/JSON writes them, exact in any
+    /// language), its status, its GenAI fields, every other attribute, its events and links,
+    /// its messages, as plain JSON values.
     #[test]
-    fn a_span_is_stored_as_json_with_its_genai_attributes() {
-        let attributes = vec![
+    fn a_span_is_stored_as_json_with_all_it_was_sent() {
+        let mut attributes = vec![
             ("gen_ai.request.model".into(), Value::Str("gpt-5".into())),
             ("gen_ai.usage.input_tokens".into(), Value::Int(12)),
+            (
+                "server.address".into(),
+                Value::Str("api.example.com".into()),
+            ),
             (
                 "gen_ai.input.messages".into(),
                 Value::Array(vec![Value::Map(vec![
@@ -1672,24 +3212,86 @@ mod props_route {
                 ])]),
             ),
         ];
+        let mut s = span(std::mem::take(&mut attributes));
+        (s.dropped_attributes, s.dropped_events, s.dropped_links) = (2, 3, 4);
+        s.events = vec![Event {
+            time_ns: u64::MAX,
+            name: "exception".into(),
+            attributes: vec![("exception.type".into(), Value::Str("Boom".into()))],
+        }];
+        s.links = vec![Link {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+            attributes: vec![("why".into(), Value::Str("retry".into()))],
+        }];
         let want = serde_json::json!({
-            "version": 2, "resource": {},
+            "version": 3, "resource": {},
             "traceId": "ab".repeat(16), "spanId": "cd".repeat(8), "parentSpanId": "ef".repeat(8),
             "name": "chat gpt-5", "kind": 3,
             "startTimeUnixNano": u64::MAX.to_string(), "endTimeUnixNano": "2",
             "status": { "code": 2, "message": "boom" },
-            "attributes": {
-                "gen_ai.request.model": "gpt-5",
-                "gen_ai.usage.input_tokens": 12,
-                "gen_ai.input.messages": [
-                    { "role": "user", "raw": "AQI=", "t": 0.5, "ok": true, "none": null }
-                ],
-            },
+            "requestModel": "gpt-5", "inputTokens": 12,
+            "attributes": { "server.address": "api.example.com" },
+            "droppedAttributesCount": 2, "droppedEventsCount": 3, "droppedLinksCount": 4,
+            "events": [{ "timeUnixNano": u64::MAX.to_string(), "name": "exception", "attributes": { "exception.type": "Boom" } }],
+            "links": [{ "traceId": "01".repeat(16), "spanId": "02".repeat(8), "attributes": { "why": "retry" } }],
+            "inputMessages": [
+                { "role": "user", "parts": [], "raw": "AQI=", "t": 0.5, "ok": true, "none": null }
+            ],
+            "outputMessages": [],
         });
-        assert_eq!(span_json(&span(attributes)), want);
+        assert_eq!(span_json(&s), want);
         let mut root = span(vec![]);
         root.parent_span_id = None;
         assert_eq!(span_json(&root)["parentSpanId"], "");
+    }
+
+    /// Why (E4): a log record is stored in its trace's stream (the SDKs put the conversation
+    /// on its span, not on it: review of an earlier change), or its conversation's if it names one itself,
+    /// with the ids that join it to its span, its time, severity, event name, body and
+    /// attributes, its resource's attributes, as `log_json` writes them; one of no trace and
+    /// no conversation has no stream of a trace to go to, and is named among those not taken.
+    #[test]
+    fn a_log_record_is_stored_in_its_trace_s_stream_with_its_ids() {
+        let mut l = Log {
+            time_ns: u64::MAX,
+            observed_ns: 3,
+            severity_number: 9,
+            severity_text: "INFO".into(),
+            event_name: "app.started".into(),
+            body: Value::Str("hello".into()),
+            attributes: vec![("k".into(), Value::Int(1))],
+            dropped_attributes: 1,
+            trace_id: Some([0xab; 16]),
+            span_id: Some([0xcd; 8]),
+            resource: vec![("service.name".into(), Value::Str("api".into()))].into(),
+        };
+        let trace = format!("acme/traces/{}", "ab".repeat(16));
+        assert_eq!(stream_of("acme/", &l), Ok(trace));
+        let want = serde_json::json!({
+            "version": 3, "signal": "log",
+            "traceId": "ab".repeat(16), "spanId": "cd".repeat(8),
+            "timeUnixNano": u64::MAX.to_string(), "observedTimeUnixNano": "3",
+            "severityNumber": 9, "severityText": "INFO", "eventName": "app.started",
+            "body": "hello", "attributes": { "k": 1 }, "droppedAttributesCount": 1,
+            "inputMessages": [], "outputMessages": [],
+            "resource": { "service.name": "api" },
+        });
+        assert_eq!(log_json(&l), want);
+        l.attributes
+            .push(("gen_ai.conversation.id".into(), Value::Str("c-1".into())));
+        assert_eq!(stream_of("acme/", &l), Ok("acme/c-1".into()));
+        assert_eq!(log_json(&l)["conversationId"], "c-1");
+        l.attributes.clear();
+        (l.trace_id, l.span_id) = (None, None);
+        assert_eq!(stream_of("acme/", &l), Err(NO_TRACE));
+        assert_eq!(
+            (
+                log_json(&l)["traceId"].clone(),
+                log_json(&l)["spanId"].clone()
+            ),
+            ("".into(), "".into())
+        );
     }
 
     /// Why: the exporter reads the answer in its request's encoding: `{}` or nothing when
@@ -1697,19 +3299,28 @@ mod props_route {
     /// (`ExportTracePartialSuccess`: rejected_spans 1, error_message 2).
     #[test]
     fn the_answer_says_in_the_request_s_encoding_how_many_spans_were_not_taken() {
-        assert_eq!(answer_body(false, 0, ""), b"{}");
-        assert_eq!(answer_body(true, 0, ""), b"");
-        let j: serde_json::Value = serde_json::from_slice(&answer_body(false, 3, "why")).unwrap();
+        let rs = Span::REJECTED;
+        assert_eq!(answer_body(false, 0, "", rs), b"{}");
+        assert_eq!(answer_body(true, 0, "", rs), b"");
+        let j: serde_json::Value =
+            serde_json::from_slice(&answer_body(false, 3, "why", rs)).unwrap();
         assert_eq!(
             j,
             serde_json::json!({ "partialSuccess": { "rejectedSpans": "3", "errorMessage": "why" } })
         );
+        // (a log request's: `ExportLogsPartialSuccess`, the same field numbers)
+        let j: serde_json::Value =
+            serde_json::from_slice(&answer_body(false, 3, "why", Log::REJECTED)).unwrap();
         assert_eq!(
-            answer_body(true, 3, "why"),
+            j,
+            serde_json::json!({ "partialSuccess": { "rejectedLogRecords": "3", "errorMessage": "why" } })
+        );
+        assert_eq!(
+            answer_body(true, 3, "why", rs),
             [0x0a, 7, 0x08, 3, 0x12, 3, b'w', b'h', b'y']
         );
         let long = "x".repeat(200);
-        let pb = answer_body(true, 300, &long);
+        let pb = answer_body(true, 300, &long, rs);
         assert_eq!(&pb[..7], [0x0a, 206, 1, 0x08, 0xac, 2, 0x12]);
     }
 
@@ -1984,7 +3595,7 @@ mod model {
         drop(full);
         // a retry while its first try is storing: told to come back, and the span is stored
         // by that first try alone
-        let key = digest("acme/c-1", &e);
+        let key = e.digest("acme/c-1", &[]);
         assert_eq!(door.spans.lock().of("acme/").begin(key), Begin::New);
         let (status, _) = post(at, "acme", PB, &protobuf(std::slice::from_ref(&e))).await;
         assert_eq!(status, 503);
@@ -2085,6 +3696,71 @@ mod model {
     /// room to inflate into was taken after the body's, holding it: an exporter holding its
     /// body's room waited for the other's to inflate, and that one for it (an earlier change's review).
     /// Taken in the one admission at the body's first part, the second waits holding nothing.
+    /// Why (E4): an exporter's log records fill the stream of their trace (or the conversation
+    /// they name), each once however often it is sent; one of no trace and no
+    /// conversation is named in `partialSuccess` (`rejectedLogRecords`) and the others are
+    /// stored. Against one node over loopback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exporter_s_log_records_fill_their_streams_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = icecore_node::test_util::reserve();
+        let mut node = one_node(dir.path());
+        node.listen_tcp = Some(node_at);
+        let node = Node::open(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let (_door, at): (Arc<Http>, _) = door_to(node_at, |_| {}).await;
+        let logs = serde_json::json!({ "resourceLogs": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "api" } }] },
+            "scopeLogs": [{ "logRecords": [
+                { "traceId": "01".repeat(16), "spanId": "02".repeat(8), "eventName": "gen_ai.user.message",
+                  "body": { "kvlistValue": { "values": [{ "key": "content", "value": { "stringValue": "hi" } }] } },
+                  "attributes": [{ "key": "gen_ai.conversation.id", "value": { "stringValue": "c-1" } }] },
+                { "traceId": "01".repeat(16), "spanId": "03".repeat(8), "severityText": "WARN",
+                  "body": { "stringValue": "slow" } },
+                { "body": { "stringValue": "of no trace" } },
+            ]}],
+        }]});
+        let body = serde_json::to_vec(&logs).unwrap();
+        let head = "POST /v1/logs HTTP/1.1\r\nauthorization: Bearer acme\r\ncontent-type: application/json";
+        let trace = format!("acme/traces/{}", "01".repeat(16));
+        for _ in 0..2 {
+            // (the second: an exporter whose answer was lost)
+            let (status, said) = ask(at, head, &body, None).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&said));
+            let said: serde_json::Value = serde_json::from_slice(&said).unwrap();
+            assert_eq!(said["partialSuccess"]["rejectedLogRecords"], "1", "{said}");
+            let c = events(at, "acme/c-1").await;
+            assert_eq!(c.len(), 1, "{c:?}");
+            assert_eq!(
+                (c[0]["signal"].as_str(), c[0]["spanId"].as_str()),
+                (Some("log"), Some("0202020202020202"))
+            );
+            assert_eq!(c[0]["inputMessages"][0]["parts"][0]["content"], "hi");
+            assert_eq!(c[0]["resource"]["service.name"], "api");
+            let t = events(at, &trace).await;
+            assert_eq!(t.len(), 1, "{t:?}");
+            assert_eq!(
+                (t[0]["severityText"].as_str(), t[0]["body"].as_str()),
+                (Some("WARN"), Some("slow"))
+            );
+        }
+        // in protobuf: what an SDK sends (`ExportLogsServiceRequest`), its answer protobuf
+        let mut rec = vec![0x4a, 16];
+        rec.extend_from_slice(&[4; 16]);
+        rec.extend_from_slice(&[0x2a, 7, 0x0a, 5]);
+        rec.extend_from_slice(b"hello");
+        let mut scope = vec![0x12, rec.len() as u8];
+        scope.extend_from_slice(&rec);
+        let mut rs = vec![0x12, scope.len() as u8];
+        rs.extend_from_slice(&scope);
+        let mut req = vec![0x0a, rs.len() as u8];
+        req.extend_from_slice(&rs);
+        let head = "POST /v1/logs HTTP/1.1\r\nauthorization: Bearer acme\r\ncontent-type: application/x-protobuf";
+        assert_eq!(ask(at, head, &req, None).await, (200, vec![]));
+        let t = events(at, &format!("acme/traces/{}", "04".repeat(16))).await;
+        assert_eq!((t.len(), t[0]["body"].as_str()), (1, Some("hello")));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_gzip_exports_that_fit_one_at_a_time_are_both_stored() {
         let dir = tempfile::tempdir().unwrap();

@@ -4,7 +4,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use icecore_client::Event;
-use icecore_client::extents::Readers;
+use icecore_wire::extents::Readers;
 use icecore_node::proto::LogId;
 
 fuzz_target!(|data: &[u8]| {

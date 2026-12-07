@@ -3,7 +3,7 @@
 //! check), and what it decodes `frame` takes, at the length it decoded.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use icecore_client::extents::{Decoder, Encoder, Extents, frame, header};
+use icecore_wire::extents::{Decoder, Encoder, Extents, frame, header};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&split, data)) = data.split_first() else {

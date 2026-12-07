@@ -150,6 +150,9 @@ pub enum Kind {
     String,
     Long,
     Double,
+    /// A JSON object's members, each value as text (a string as it is, any other as its JSON,
+    /// null as null): Parquet's `MAP<string, string>`.
+    Map,
 }
 
 /// A promoted column's value.
@@ -158,6 +161,7 @@ pub enum Val {
     Str(String),
     Long(i64),
     Double(f64),
+    Map(Vec<(String, Option<String>)>),
 }
 
 impl Val {
@@ -184,11 +188,33 @@ impl Source {
             Source::DedupKey => String::from_utf8_lossy(key).into_owned().into(),
             Source::Json(p) => doc?.pointer(p)?.clone(),
             #[cfg(feature = "agents")]
-            Source::Otlp(a) => doc?.get("attributes")?.get(a)?.clone(),
+            Source::Otlp(a) => {
+                let doc = doc?;
+                let field = || Some(OTLP_FIELDS.iter().find(|(k, _)| k == a)?.1);
+                (doc.get("attributes").and_then(|x| x.get(a)))
+                    .or_else(|| doc.get(field()?))?
+                    .clone()
+            }
         };
         (!v.is_null()).then_some(v)
     }
 }
+
+/// The GenAI attributes a span the OTLP door stored as version 3 holds as fields of their own,
+/// by its attribute's key (the gateway's `otlp::TYPED`, and the messages, `otlp::Content`): a
+/// `Source::Otlp` takes them by the key, as of a span of version 1 or 2.
+#[cfg(feature = "agents")]
+const OTLP_FIELDS: [(&str, &str); 9] = [
+    ("gen_ai.conversation.id", "conversationId"),
+    ("gen_ai.operation.name", "operationName"),
+    ("gen_ai.provider.name", "providerName"),
+    ("gen_ai.system", "system"),
+    ("gen_ai.request.model", "requestModel"),
+    ("gen_ai.usage.input_tokens", "inputTokens"),
+    ("gen_ai.usage.output_tokens", "outputTokens"),
+    ("gen_ai.input.messages", "inputMessages"),
+    ("gen_ai.output.messages", "outputMessages"),
+];
 
 /// Whether a stored event is a trace-codec event's first chunk, as the gateway writes each
 /// event of a stream not raw: a whole or first chunk's tag, the codec's version, its `back` (a
@@ -219,14 +245,23 @@ impl Kind {
                 .as_f64()
                 .or_else(|| parsed().parse().ok())
                 .map(Val::Double),
+            Kind::Map => Some(Val::Map(
+                (v.as_object()?.iter())
+                    .map(|(k, v)| (k.clone(), (!v.is_null()).then(|| text(v))))
+                    .collect(),
+            )),
         }
     }
 
-    fn delta(self) -> &'static str {
+    /// Its type as Delta's schema says it.
+    fn delta(self) -> serde_json::Value {
         match self {
-            Kind::String => "string",
-            Kind::Long => "long",
-            Kind::Double => "double",
+            Kind::String => "string".into(),
+            Kind::Long => "long".into(),
+            Kind::Double => "double".into(),
+            Kind::Map => serde_json::json!({
+                "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+            }),
         }
     }
 }
@@ -301,6 +336,11 @@ impl ExportConfig {
                 from: json(p),
                 kind,
             };
+            let otlp = |name: &str, a: &str, kind| Column {
+                name: name.into(),
+                from: Source::Otlp(a.into()),
+                kind,
+            };
             self.columns = vec![
                 col("trace_id", "/traceId", Kind::String),
                 col("span_id", "/spanId", Kind::String),
@@ -311,8 +351,32 @@ impl ExportConfig {
                 col("end_time_unix_nano", "/endTimeUnixNano", Kind::Long),
                 col("status_code", "/status/code", Kind::Long),
                 col("status_message", "/status/message", Kind::String),
-                col("span_attributes", "/attributes", Kind::String),
-                col("resource_attributes", "/resource", Kind::String),
+                col("span_attributes", "/attributes", Kind::Map),
+                col("resource_attributes", "/resource", Kind::Map),
+                otlp("conversation_id", "gen_ai.conversation.id", Kind::String),
+                otlp("operation_name", "gen_ai.operation.name", Kind::String),
+                otlp("provider_name", "gen_ai.provider.name", Kind::String),
+                otlp("gen_ai_system", "gen_ai.system", Kind::String),
+                otlp("request_model", "gen_ai.request.model", Kind::String),
+                otlp("input_tokens", "gen_ai.usage.input_tokens", Kind::Long),
+                otlp("output_tokens", "gen_ai.usage.output_tokens", Kind::Long),
+                otlp("input_messages", "gen_ai.input.messages", Kind::String),
+                otlp("output_messages", "gen_ai.output.messages", Kind::String),
+                col("events", "/events", Kind::String),
+                col("links", "/links", Kind::String),
+                col(
+                    "dropped_attributes_count",
+                    "/droppedAttributesCount",
+                    Kind::Long,
+                ),
+                col("dropped_events_count", "/droppedEventsCount", Kind::Long),
+                col("dropped_links_count", "/droppedLinksCount", Kind::Long),
+                // (a log record's, `"signal": "log"`: its time, severity, event and body)
+                col("signal", "/signal", Kind::String),
+                col("time_unix_nano", "/timeUnixNano", Kind::Long),
+                col("severity_text", "/severityText", Kind::String),
+                col("event_name", "/eventName", Kind::String),
+                col("body", "/body", Kind::String),
             ];
         }
         Ok(())
@@ -702,12 +766,47 @@ const ENVELOPE: [(&str, &str); 8] = [
 impl ExportConfig {
     /// The table's schema, as Delta says it: the envelope, the promoted columns, then the
     /// partitions (strings).
+    /// Refuses a table partitioned or typed otherwise than this export's: they are fixed.
+    fn fits(&self, table: &Table) -> Result<()> {
+        // (an `otel_traces` table of E3's, its attributes strings: by name, with what to do;
+        // review of an earlier change)
+        #[cfg(feature = "agents")]
+        {
+            let e3 = |s: &str| {
+                let s: serde_json::Value = serde_json::from_str(s).unwrap_or_default();
+                (s["fields"].as_array().into_iter().flatten())
+                    .any(|f| f["name"] == "span_attributes" && f["type"] == "string")
+            };
+            ensure!(
+                !(self.kind == ExportKind::OtelTraces && table.schema.as_deref().is_some_and(e3)),
+                "the Delta table at {} is an otel_traces table made before E4 (its attributes \
+                 strings, no messages): a table's columns are fixed, so export to a new url",
+                self.url
+            );
+        }
+        ensure!(
+            table.layout == Some(self.layout())
+                && table.schema.as_deref() == Some(&self.schema_string()),
+            "the Delta table at {} is partitioned or typed otherwise than export's hour, key and \
+             columns say: they are fixed for a table",
+            self.url
+        );
+        Ok(())
+    }
+
     fn schema_string(&self) -> String {
-        let field = |name: &str, t: &str| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
-        let mut fields: Vec<serde_json::Value> =
-            ENVELOPE.iter().map(|(n, t)| field(n, t)).collect();
+        let field = |name: &str, t: serde_json::Value| serde_json::json!({"name": name, "type": t, "nullable": true, "metadata": {}});
+        let mut fields: Vec<serde_json::Value> = ENVELOPE
+            .iter()
+            .map(|(n, t)| field(n, (*t).into()))
+            .collect();
         fields.extend(self.columns.iter().map(|c| field(&c.name, c.kind.delta())));
-        fields.extend(self.layout().columns().iter().map(|c| field(c, "string")));
+        fields.extend(
+            self.layout()
+                .columns()
+                .iter()
+                .map(|c| field(c, "string".into())),
+        );
         serde_json::json!({"type": "struct", "fields": fields}).to_string()
     }
 }
@@ -1165,13 +1264,7 @@ impl Exporter {
             .await?;
             table.apply(&bytes)?;
         }
-        ensure!(
-            table.layout == Some(self.cfg.layout())
-                && table.schema.as_deref() == Some(&self.cfg.schema_string()),
-            "the Delta table at {} is partitioned or typed otherwise than export's hour, key and \
-             columns say: they are fixed for a table",
-            self.cfg.url
-        );
+        self.cfg.fits(&table)?;
         Ok(table)
     }
 
@@ -1700,6 +1793,15 @@ fn schema(cols: &[Column]) -> String {
             Kind::String => "BYTE_ARRAY",
             Kind::Long => "INT64",
             Kind::Double => "DOUBLE",
+            Kind::Map => {
+                s.push_str(&format!(
+                    "    OPTIONAL group {} (MAP) {{\n      REPEATED group key_value {{\n        \
+                     REQUIRED BYTE_ARRAY key (UTF8);\n        OPTIONAL BYTE_ARRAY value (UTF8);\n      \
+                     }}\n    }}\n",
+                    c.name
+                ));
+                continue;
+            }
         };
         let utf8 = if c.kind == Kind::String {
             " (UTF8)"
@@ -1741,6 +1843,14 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
     let long = |c: &mut SerializedColumnWriter<'_>, v: Vec<i64>, d: Option<&[i16]>| {
         c.typed::<Int64Type>().write_batch(&v, d, None).map(drop)
     };
+    // (each leaf after the envelope's: its promoted column, and which of a map's two it is)
+    let leaves: Vec<(usize, bool)> = (cols.iter().enumerate())
+        .flat_map(|(i, c)| {
+            [(i, false)]
+                .into_iter()
+                .chain((c.kind == Kind::Map).then_some((i, true)))
+        })
+        .collect();
     let mut n = 0;
     while let Some(mut col) = g.next_column()? {
         let c = &mut col;
@@ -1753,18 +1863,20 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
             5 => long(c, longs(|r| r.accept_ms), None)?,
             6 => text(c, bytes(|r| &r.key), None)?,
             7 => text(c, bytes(|r| &r.payload), None)?,
-            i => {
+            leaf => {
                 // (a promoted column: its values where a row has one, and each row's level)
-                let vals = rows.iter().map(|r| r.cols.get(i - 8).cloned().flatten());
+                let (i, values) = leaves[leaf - 8];
+                let vals = rows.iter().map(|r| r.cols.get(i).cloned().flatten());
                 let defs: Vec<i16> = vals.clone().map(|v| i16::from(v.is_some())).collect();
-                let (vals, d) = (vals.flatten(), Some(&defs[..]));
-                match cols[i - 8].kind {
-                    Kind::String => text(c, vals.filter_map(Val::text).collect(), d)?,
-                    Kind::Long => long(c, vals.filter_map(Val::long).collect(), d)?,
+                let d = Some(&defs[..]);
+                match cols[i].kind {
+                    Kind::String => text(c, vals.flatten().filter_map(Val::text).collect(), d)?,
+                    Kind::Long => long(c, vals.flatten().filter_map(Val::long).collect(), d)?,
                     Kind::Double => {
-                        let v: Vec<f64> = vals.filter_map(Val::double).collect();
+                        let v: Vec<f64> = vals.flatten().filter_map(Val::double).collect();
                         c.typed::<DoubleType>().write_batch(&v, d, None)?;
                     }
+                    Kind::Map => map_leaf(c, vals, values)?,
                 }
             }
         };
@@ -1773,6 +1885,42 @@ pub fn write_rows(rows: &[Row], cols: &[Column]) -> Result<Vec<u8>> {
     }
     g.close()?;
     Ok(w.into_inner()?)
+}
+
+/// A map column's leaf, its keys' or its `values`': a row's members repeat (level 1 after its
+/// first), defined to 0 for a null map, 1 an empty one, 2 a key (or a null value), 3 a value.
+fn map_leaf(
+    c: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    vals: impl Iterator<Item = Option<Val>>,
+    values: bool,
+) -> Result<()> {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    let (mut out, mut defs, mut reps) = (Vec::<ByteArray>::new(), vec![], vec![]);
+    for v in vals {
+        let m = match v {
+            Some(Val::Map(m)) => Some(m),
+            _ => None,
+        };
+        match m.as_deref() {
+            None | Some([]) => {
+                defs.push(i16::from(m.is_some()));
+                reps.push(0);
+            }
+            Some(m) => {
+                for (j, (k, v)) in m.iter().enumerate() {
+                    reps.push(i16::from(j > 0));
+                    match (values, v) {
+                        (false, _) => (out.push(k.as_bytes().into()), defs.push(2)),
+                        (true, Some(v)) => (out.push(v.as_bytes().into()), defs.push(3)),
+                        (true, None) => ((), defs.push(2)),
+                    };
+                }
+            }
+        }
+    }
+    c.typed::<ByteArrayType>()
+        .write_batch(&out, Some(&defs), Some(&reps))?;
+    Ok(())
 }
 
 /// The rows of a Parquet file this module wrote (`write_rows`), or why it is none.
@@ -1800,6 +1948,17 @@ pub fn rows_of(bytes: Bytes) -> Result<Vec<Row>> {
                     Field::Str(s) => Some(Val::Str(s.clone())),
                     Field::Long(l) => Some(Val::Long(*l)),
                     Field::Double(d) => Some(Val::Double(*d)),
+                    Field::MapInternal(m) => Some(Val::Map(
+                        (m.entries().iter())
+                            .map(|(k, v)| {
+                                let text = |f: &Field| match f {
+                                    Field::Str(s) => Some(s.clone()),
+                                    _ => None,
+                                };
+                                (text(k).unwrap_or_default(), text(v))
+                            })
+                            .collect(),
+                    )),
                     _ => None,
                 })
                 .collect(),
@@ -1966,6 +2125,68 @@ mod props {
             hash: None,
         });
         c
+    }
+
+    /// Why (E4): an operator's `kind: map` column (on every build) is typed in the
+    /// table's schema as Delta's `map<string, string>` of nullable values, so a reader of the
+    /// table takes it as one; the table it makes is one this export fits.
+    #[test]
+    fn a_map_column_is_typed_as_delta_s_map() {
+        let mut o = config(&Layout {
+            key: None,
+            hour: false,
+        });
+        o.columns = vec![Column {
+            name: "m".into(),
+            from: Source::DedupKey,
+            kind: Kind::Map,
+        }];
+        let schema: serde_json::Value = serde_json::from_str(&o.schema_string()).unwrap();
+        let m = (schema["fields"].as_array().unwrap().iter())
+            .find(|f| f["name"] == "m")
+            .unwrap();
+        let want = serde_json::json!({
+            "type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": true,
+        });
+        assert_eq!(m["type"], want);
+        let table = Table {
+            layout: Some(o.layout()),
+            schema: Some(o.schema_string()),
+            ..Table::default()
+        };
+        assert!(o.fits(&table).is_ok());
+    }
+
+    /// Why (review of an earlier change): an `otel_traces` table made before E4 (its attributes strings, no
+    /// messages) is typed otherwise than this export writes, and its columns are fixed: it is
+    /// refused by what it is and what to do (export to a new url), not as any other mismatch.
+    #[cfg(feature = "agents")]
+    #[test]
+    fn an_otel_traces_table_made_before_e4_is_refused_by_name() {
+        let mut o = config(&Layout {
+            key: None,
+            hour: false,
+        });
+        o.kind = ExportKind::OtelTraces;
+        o.preset().unwrap();
+        let mut table = Table {
+            layout: Some(o.layout()),
+            schema: Some(o.schema_string()),
+            ..Table::default()
+        };
+        assert!(o.fits(&table).is_ok());
+        let mut e3 = o.clone();
+        (e3.columns.iter_mut())
+            .filter(|c| c.name.ends_with("_attributes"))
+            .for_each(|c| c.kind = Kind::String);
+        table.schema = Some(e3.schema_string());
+        let e = format!("{:#}", o.fits(&table).unwrap_err());
+        assert!(e.contains("before E4") && e.contains("new url"), "{e}");
+        for other in ["{}", "not json"] {
+            table.schema = Some(other.into());
+            let e = format!("{:#}", o.fits(&table).unwrap_err());
+            assert!(e.contains("typed otherwise"), "{e}");
+        }
     }
 
     fn add() -> impl Strategy<Value = (Part, u64, u64, u64)> {
@@ -2140,12 +2361,13 @@ mod props {
         /// Why: a file holds the envelope as read; any rows come back as written, and a file
         /// cut short is refused.
         #[test]
-        fn a_parquet_file_round_trips_and_a_cut_one_is_refused(rows in prop::collection::vec((".{0,6}", "[a-z]{0,4}", any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 0..40), (prop::option::of(".{0,4}"), prop::option::of(any::<i64>()), prop::option::of(-1e9f64..1e9))), 1..20), cut in any::<prop::sample::Index>()) {
-            let cols: Vec<Column> = [("s", Kind::String), ("l", Kind::Long), ("d", Kind::Double)]
+        fn a_parquet_file_round_trips_and_a_cut_one_is_refused(rows in prop::collection::vec((".{0,6}", "[a-z]{0,4}", any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 0..40), (prop::option::of(".{0,4}"), prop::option::of(any::<i64>()), prop::option::of(-1e9f64..1e9), prop::option::of(prop::collection::vec((".{0,4}", prop::option::of(".{0,4}")), 0..4)))), 1..20), cut in any::<prop::sample::Index>()) {
+            // (and a map column, E4's attributes: null, empty, or members whose values may be null)
+            let cols: Vec<Column> = [("s", Kind::String), ("l", Kind::Long), ("d", Kind::Double), ("m", Kind::Map)]
                 .map(|(n, kind)| Column { name: n.into(), from: Source::DedupKey, kind }).to_vec();
-            let rows: Vec<Row> = rows.into_iter().map(|(stream, writer, epoch, seq, event_time_us, accept_ms, key, payload, (s, l, d))| Row {
+            let rows: Vec<Row> = rows.into_iter().map(|(stream, writer, epoch, seq, event_time_us, accept_ms, key, payload, (s, l, d, m))| Row {
                 stream, writer, epoch, seq, event_time_us, accept_ms, key, payload,
-                cols: vec![s.map(Val::Str), l.map(Val::Long), d.map(Val::Double)],
+                cols: vec![s.map(Val::Str), l.map(Val::Long), d.map(Val::Double), m.map(Val::Map)],
             }).collect();
             let file = write_rows(&rows, &cols).unwrap();
             prop_assert_eq!(rows_of(Bytes::from(file.clone())).unwrap(), rows);
@@ -2200,6 +2422,11 @@ mod props {
             prop_assert_eq!(Kind::Long.of(&doc["n"]), Some(Val::Long(n)), "a number in a string");
             prop_assert_eq!(Kind::Long.of(&doc["s"]), None);
             prop_assert_eq!(Kind::String.of(&doc["p"]), Some(Val::Str(doc["p"].to_string())));
+            // (a map column: an object's members, each value as text, null as null; E4)
+            let m = serde_json::json!({"a": sym, "b": n, "c": null, "d": {"e": 1}});
+            let want = vec![("a".into(), Some(sym.clone())), ("b".into(), Some(n.to_string())), ("c".into(), None), ("d".into(), Some(r#"{"e":1}"#.into()))];
+            prop_assert_eq!(Kind::Map.of(&m), Some(Val::Map(want)));
+            prop_assert_eq!(Kind::Map.of(&doc["s"]), None);
             let k = KeyConfig { name: "k".into(), from: Source::Json("/s".into()), hash: None };
             prop_assert_eq!(k.value(b"", Some(&doc)), Some(sym));
         }
@@ -2213,6 +2440,15 @@ mod props {
         let take = |a: &str| Source::Otlp(a.into()).take(b"", Some(&doc));
         assert_eq!(take("service.name"), Some("api".into()));
         assert_eq!(take("none"), None);
+        // (a span stored as version 3 holds the GenAI ones as fields of their own: taken by
+        // their attribute's key all the same, E4)
+        let v3 = serde_json::json!({"attributes": {"x": 1}, "requestModel": "gpt-5", "inputMessages": [], "inputTokens": 7});
+        let take = |a: &str| Source::Otlp(a.into()).take(b"", Some(&v3));
+        assert_eq!(take("gen_ai.request.model"), Some("gpt-5".into()));
+        assert_eq!(take("gen_ai.usage.input_tokens"), Some(7.into()));
+        assert_eq!(take("gen_ai.input.messages"), Some(serde_json::json!([])));
+        assert_eq!(take("requestModel"), None);
+        assert_eq!(take("x"), Some(1.into()));
     }
 
     /// Why (E2): names a column cannot take are refused at the start, and a table made with
@@ -3628,10 +3864,32 @@ mod model_export {
             }
             s.to_string().into_bytes()
         };
+        // (E4: a span stored as version 3, all it was sent, and a log record beside it)
+        let v3 = serde_json::json!({
+            "version": 3, "traceId": format!("{:032x}", 4), "spanId": format!("{:016x}", 4),
+            "parentSpanId": "", "name": "chat", "kind": 3,
+            "startTimeUnixNano": "400", "endTimeUnixNano": "405", "status": { "code": 0, "message": "" },
+            "conversationId": "c-1", "requestModel": "gpt-5", "inputTokens": 12,
+            "attributes": { "server.address": "api.example.com", "retries": 2 },
+            "droppedAttributesCount": 1, "droppedEventsCount": 2, "droppedLinksCount": 3,
+            "events": [{ "timeUnixNano": "401", "name": "exception", "attributes": {} }],
+            "links": [{ "traceId": format!("{:032x}", 1), "spanId": format!("{:016x}", 1), "attributes": {} }],
+            "inputMessages": [{ "role": "user", "parts": [{ "type": "text", "content": "hi" }] }],
+            "outputMessages": [],
+            "resource": { "service.name": "api" },
+        });
+        let record = serde_json::json!({
+            "version": 3, "signal": "log", "traceId": format!("{:032x}", 4), "spanId": format!("{:016x}", 4),
+            "timeUnixNano": "402", "observedTimeUnixNano": "403", "severityNumber": 9, "severityText": "INFO",
+            "eventName": "", "body": "slow", "attributes": {}, "droppedAttributesCount": 0,
+            "inputMessages": [], "outputMessages": [], "resource": { "service.name": "api" },
+        });
         let events = [
             span(1, 300, Some("api")),
             span(2, 100, Some("api")),
             span(3, 200, None),
+            v3.to_string().into_bytes(),
+            record.to_string().into_bytes(),
         ];
         let mut enc = Encoder::new(Extents::default());
         let stored: Vec<Vec<u8>> = (events.iter().enumerate())
@@ -3671,8 +3929,68 @@ mod model_export {
             (None, id(3), Some(Val::Long(200))),
             (Some("api".into()), id(1), Some(Val::Long(300))),
             (Some("api".into()), id(2), Some(Val::Long(100))),
+            (Some("api".into()), id(4), None),
+            (Some("api".into()), id(4), Some(Val::Long(400))),
         ];
         assert_eq!(got, want);
+        // (E4: every attribute a map, the GenAI ones typed, events, links and messages; a span
+        // of version 2 has its GenAI attributes typed too, from its attributes)
+        let of = |i: u8, at: Option<i64>, name: &str| {
+            let (_, r) = (rows.iter())
+                .find(|(_, r)| {
+                    r.cols[trace] == id(i) && r.cols[start].clone().and_then(Val::long) == at
+                })
+                .unwrap();
+            r.cols[col(name)].clone()
+        };
+        let s = |v: &str| Some(Val::Str(v.into()));
+        let map = |kv: &[(&str, &str)]| {
+            Some(Val::Map(
+                kv.iter()
+                    .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+                    .collect(),
+            ))
+        };
+        assert_eq!(
+            of(4, Some(400), "span_attributes"),
+            map(&[("retries", "2"), ("server.address", "api.example.com")])
+        );
+        assert_eq!(
+            of(4, Some(400), "resource_attributes"),
+            map(&[("service.name", "api")])
+        );
+        assert_eq!(of(4, Some(400), "conversation_id"), s("c-1"));
+        assert_eq!(of(4, Some(400), "request_model"), s("gpt-5"));
+        assert_eq!(of(4, Some(400), "input_tokens"), Some(Val::Long(12)));
+        assert_eq!(of(4, Some(400), "output_tokens"), None);
+        assert_eq!(
+            of(4, Some(400), "dropped_attributes_count"),
+            Some(Val::Long(1))
+        );
+        assert_eq!(
+            (
+                of(4, Some(400), "dropped_events_count"),
+                of(4, Some(400), "dropped_links_count")
+            ),
+            (Some(Val::Long(2)), Some(Val::Long(3)))
+        );
+        assert_eq!(
+            of(4, Some(400), "input_messages"),
+            s(&v3["inputMessages"].to_string())
+        );
+        assert_eq!(of(4, Some(400), "events"), s(&v3["events"].to_string()));
+        assert_eq!(of(4, Some(400), "links"), s(&v3["links"].to_string()));
+        assert_eq!(of(4, Some(400), "signal"), None);
+        assert_eq!(of(4, None, "signal"), s("log"));
+        assert_eq!(of(4, None, "body"), s("slow"));
+        assert_eq!(of(4, None, "time_unix_nano"), Some(Val::Long(402)));
+        assert_eq!(of(4, None, "severity_text"), s("INFO"));
+        assert_eq!(of(1, Some(300), "gen_ai_system"), s("x"));
+        assert_eq!(
+            of(1, Some(300), "span_attributes"),
+            map(&[("gen_ai.system", "x")])
+        );
+        assert_eq!(of(3, Some(200), "resource_attributes"), None);
         // (each file: sorted by start, a Bloom filter on trace_id)
         for f in walk(table.path())
             .into_iter()

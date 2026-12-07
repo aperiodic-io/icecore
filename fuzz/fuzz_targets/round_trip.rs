@@ -2,7 +2,7 @@
 //! come back from the decoder byte for byte.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use icecore_client::extents::{Decoder, Encoder, Extents, header};
+use icecore_wire::extents::{Decoder, Encoder, Extents, header};
 
 fuzz_target!(|data: &[u8]| {
     let [reset, arena, data @ ..] = data else {

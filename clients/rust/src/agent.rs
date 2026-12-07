@@ -15,7 +15,7 @@
 
 use crate::cursor::{cursor_from_wire, cursor_to_wire, now_ms};
 use crate::proto::WireCursor;
-use crate::{Client, Consumer, Cursor, Producer, Start};
+use crate::{Client, Consumer, Cursor, Error, Producer, Start};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 
@@ -63,7 +63,11 @@ impl Message {
         frame(head, &self.body)
     }
 
-    pub fn decode(payload: &[u8]) -> Result<Message> {
+    pub fn decode(payload: &[u8]) -> crate::Result<Message> {
+        Self::decode_(payload).map_err(Error)
+    }
+
+    fn decode_(payload: &[u8]) -> Result<Message> {
         let (head, body) = unframe(payload)?;
         let (id, reply_to) = serde_json::from_slice(head)?;
         Ok(Message { id, reply_to, body })
@@ -83,7 +87,11 @@ impl Checkpoint {
         frame(head, &self.state)
     }
 
-    pub fn decode(payload: &[u8]) -> Result<Checkpoint> {
+    pub fn decode(payload: &[u8]) -> crate::Result<Checkpoint> {
+        Self::decode_(payload).map_err(Error)
+    }
+
+    fn decode_(payload: &[u8]) -> Result<Checkpoint> {
         let (head, state) = unframe(payload)?;
         let (stream, wire): (String, WireCursor) = serde_json::from_slice(head)?;
         let cursor = cursor_from_wire(wire, &stream);
@@ -97,7 +105,7 @@ impl Checkpoint {
 
 impl Client {
     /// Agent `id`'s mailbox, from where its group (`id`) committed, else its start.
-    pub async fn mailbox(&self, tenant: &str, id: &str) -> Result<Consumer> {
+    pub async fn mailbox(&self, tenant: &str, id: &str) -> crate::Result<Consumer> {
         let start = Start::Committed {
             or: Box::new(Start::Beginning),
         };
@@ -106,21 +114,25 @@ impl Client {
 
     /// The newest checkpoint under `key` on the compacted `stream`, if any.
     // Limitation: reads every key of the stream; a keyed read if checkpoint streams grow large
-    pub async fn restore(&self, stream: &str, key: &str) -> Result<Option<Checkpoint>> {
-        newest(self.latest(stream).await?, key)
+    pub async fn restore(&self, stream: &str, key: &str) -> crate::Result<Option<Checkpoint>> {
+        self.restore_(stream, key).await.map_err(Error)
+    }
+
+    async fn restore_(&self, stream: &str, key: &str) -> Result<Option<Checkpoint>> {
+        newest(self.latest_(stream).await?, key)
     }
 }
 
 /// `key`'s checkpoint among a compacted stream's newest values.
 fn newest(latest: Vec<(Vec<u8>, Bytes)>, key: &str) -> Result<Option<Checkpoint>> {
     let found = latest.into_iter().find(|(k, _)| k == key.as_bytes());
-    found.map(|(_, v)| Checkpoint::decode(&v)).transpose()
+    found.map(|(_, v)| Checkpoint::decode_(&v)).transpose()
 }
 
 /// The reply with correlation id `id` among `events`, if one is.
 fn matching(events: &[crate::Event], id: &str) -> Result<Option<Message>> {
     for e in events {
-        let m = Message::decode(&e.payload).with_context(|| e.stream.clone())?;
+        let m = Message::decode_(&e.payload).with_context(|| e.stream.clone())?;
         if m.id == id {
             return Ok(Some(m));
         }
@@ -144,9 +156,13 @@ impl Consumer {
     /// Reads on to the reply with correlation id `id`, passing over the events before it: one
     /// reply stream per requester, a request at a time (else decode and match yourself).
     // Limitation: polls every 50 ms; follow with `Client::tail` if reply latency matters
-    pub async fn reply(&mut self, id: &str) -> Result<Message> {
+    pub async fn reply(&mut self, id: &str) -> crate::Result<Message> {
+        self.reply_(id).await.map_err(Error)
+    }
+
+    async fn reply_(&mut self, id: &str) -> Result<Message> {
         loop {
-            let events = self.poll(crate::MAX_BATCH_BYTES as u32).await?;
+            let events = self.poll_(crate::MAX_BATCH_BYTES as u32).await?;
             if let Some(m) = matching(&events, id)? {
                 return Ok(m);
             }

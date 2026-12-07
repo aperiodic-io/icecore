@@ -12,6 +12,7 @@
 //! The image is `ICECORE_TESTKIT_IMAGE`, else [`IMAGE`]. Every container is labelled
 //! `icecore-testkit=<cluster>` and removed when the [`Cluster`] is dropped.
 
+use crate::Error;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -20,7 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the icecore commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-2d08000daa9e98821234348778a45fb893570a6a";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-40419f3078578aa5a21f9b3e678adff991d58c00";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;
@@ -160,7 +161,7 @@ fn free_port() -> Result<u16> {
 
 /// A node of the Community edition, which runs alone, refused the cluster asked of it: what it
 /// said (`peers (2 given) needs the Enterprise edition: ...`). [`Cluster::new`] fails with it
-/// (`anyhow::Error::downcast_ref`), and a test of what several nodes do skips, saying so.
+/// (`Error::downcast_ref`), and a test of what several nodes do skips, saying so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsEnterprise(pub String);
 
@@ -213,7 +214,11 @@ fn id(pid: u32, t: u64, n: u64) -> String {
 
 impl Cluster {
     /// A cluster as `o` says, the nodes of `o.up` started and answering.
-    pub fn new(o: Options) -> Result<Cluster> {
+    pub fn new(o: Options) -> crate::Result<Cluster> {
+        Self::new_(o).map_err(Error)
+    }
+
+    fn new_(o: Options) -> Result<Cluster> {
         ensure!(o.nodes >= 1, "a cluster has a node at least");
         let id = unique();
         let image = std::env::var("ICECORE_TESTKIT_IMAGE").unwrap_or_else(|_| IMAGE.into());
@@ -262,7 +267,7 @@ impl Cluster {
             c.launch(i)?;
         }
         for &i in &up {
-            c.wait(i)?;
+            c.wait_(i)?;
         }
         Ok(c)
     }
@@ -303,7 +308,11 @@ impl Cluster {
     }
 
     /// Waits until node `i` serves (`/health` 200), 60 s at most.
-    pub fn wait(&self, i: usize) -> Result<()> {
+    pub fn wait(&self, i: usize) -> crate::Result<()> {
+        self.wait_(i).map_err(Error)
+    }
+
+    fn wait_(&self, i: usize) -> Result<()> {
         let at = self.metrics_at(i);
         let until = crate::clock::now() + Duration::from_secs(60);
         let mut last = String::new();
@@ -332,23 +341,31 @@ impl Cluster {
     }
 
     /// Starts node `i` (one not started yet, or stopped) and waits until it serves.
-    pub fn start(&mut self, i: usize) -> Result<()> {
+    pub fn start(&mut self, i: usize) -> crate::Result<()> {
+        self.start_(i).map_err(Error)
+    }
+
+    fn start_(&mut self, i: usize) -> Result<()> {
         self.launch(i)?;
-        self.wait(i)
+        self.wait_(i)
     }
 
     /// Stops node `i` (SIGTERM, then SIGKILL after 10 s); its data stays for its next start.
-    pub fn stop(&self, i: usize) -> Result<()> {
-        docker(&["stop", &self.names[i]]).map(drop)
+    pub fn stop(&self, i: usize) -> crate::Result<()> {
+        docker(&["stop", &self.names[i]]).map(drop).map_err(Error)
     }
 
     /// Kills node `i` at once (SIGKILL); its data stays for its next start.
-    pub fn kill(&self, i: usize) -> Result<()> {
-        docker(&["kill", &self.names[i]]).map(drop)
+    pub fn kill(&self, i: usize) -> crate::Result<()> {
+        docker(&["kill", &self.names[i]]).map(drop).map_err(Error)
     }
 
     /// Node `i`'s metrics, as Prometheus scrapes them (`/metrics`).
-    pub fn metrics(&self, i: usize) -> Result<String> {
+    pub fn metrics(&self, i: usize) -> crate::Result<String> {
+        self.metrics_(i).map_err(Error)
+    }
+
+    fn metrics_(&self, i: usize) -> Result<String> {
         let mut s = TcpStream::connect(self.metrics_at(i))?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.write_all(b"GET /metrics HTTP/1.0\r\nHost: node\r\n\r\n")?;
@@ -360,8 +377,12 @@ impl Cluster {
 
     /// The value of the metric line that starts with `series ` (its name and labels) on node
     /// `i`, summed over the lines with that start.
-    pub fn metric(&self, i: usize, series: &str) -> Result<f64> {
-        let m = self.metrics(i)?;
+    pub fn metric(&self, i: usize, series: &str) -> crate::Result<f64> {
+        self.metric_(i, series).map_err(Error)
+    }
+
+    fn metric_(&self, i: usize, series: &str) -> Result<f64> {
+        let m = self.metrics_(i)?;
         let head = format!("{series} ");
         let vals: Vec<f64> = m
             .lines()

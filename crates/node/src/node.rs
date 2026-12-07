@@ -86,6 +86,10 @@ pub struct NodeConfig {
     pub rpc_timeout_ms: u64,
     #[serde(default = "repair_ms")]
     pub repair_interval_ms: u64,
+    /// SIGTERM drains the node (`LocalNode::drain`, `sigterm`): it exits once drained, or this
+    /// long after the signal, whichever is first (a second SIGTERM: at once).
+    #[serde(default = "drain_ms")]
+    pub drain_timeout_ms: u64,
     /// Segment file size of the node's log (header page included).
     #[serde(default = "segment_size")]
     pub segment_size: u64,
@@ -361,6 +365,7 @@ impl NodeConfig {
             target_copies: copies(),
             rpc_timeout_ms: rpc_ms(),
             repair_interval_ms: repair_ms(),
+            drain_timeout_ms: drain_ms(),
             segment_size: segment_size(),
             retention_bytes: None,
             retention_ms: None,
@@ -1051,6 +1056,10 @@ fn repair_ms() -> u64 {
     1000
 }
 
+fn drain_ms() -> u64 {
+    10_000
+}
+
 /// What a stream (its config key: its name, or its class) ingested and served, for `/metrics`.
 #[derive(Default)]
 pub struct StreamCounts {
@@ -1300,6 +1309,8 @@ pub struct LocalNode {
     /// them. And whether it has (a connection's task cut short then takes its writes with it).
     pub listeners: parking_lot::Mutex<Vec<tokio::task::AbortHandle>>,
     pub stopped: Arc<AtomicBool>,
+    /// Whether the node drains (`drain`): its listeners and connections take no more.
+    pub draining: tokio::sync::watch::Sender<bool>,
     pub inflight: Semaphore,
     /// The requests held in memory, in bytes: clients', and peers' (`NodeConfig::inflight_bytes`
     /// each: a peer's replicate never waits behind the clients' appends that wait for it).
@@ -2589,6 +2600,7 @@ impl LocalNode {
             crowded: AtomicBool::new(false),
             listeners: Default::default(),
             stopped: Default::default(),
+            draining: Default::default(),
             inflight: Semaphore::new(16_384),
 
             dedup: parking_lot::Mutex::new(dedup),
@@ -4462,6 +4474,22 @@ impl LocalNode {
         }
     }
 
+    /// SIGTERM's drain (`sigterm`): the node takes no connection and no request more, and
+    /// answers those it took, each connection closing once what it took is answered and
+    /// written; then its log is synced (what write caching acknowledged is on its disk too).
+    /// Returns once every listener and connection ended, with the sync's error, a storage
+    /// fault (exit 70). The caller's deadline (`drain_timeout_ms`) bounds it: a client that
+    /// takes no answer holds its connection.
+    pub async fn drain(&self) -> Result<()> {
+        self.draining.send_replace(true);
+        // Limitation: polls the listeners every 10 ms; a JoinSet of them if a drain's end
+        // must be known sooner
+        while !self.listeners.lock().iter().all(|l| l.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.wal.sync().await.map(drop)
+    }
+
     /// Starts the node's listeners; `metrics`: the metrics port's, if it is open already.
     pub async fn listen(self: &Arc<Self>, metrics: Option<std::net::TcpListener>) -> Result<()> {
         // with the listeners: what they serve is what brings streams into RAM
@@ -4491,8 +4519,13 @@ impl LocalNode {
                 // (its requests' tasks go with it: `shutdown`)
                 let mut conns = tokio::task::JoinSet::new();
                 let room = Arc::new(Semaphore::new(METRICS_CONNS));
+                let mut draining = node.draining.subscribe();
                 loop {
-                    let (s, _) = retried(|| l.accept()).await;
+                    let (s, _) = tokio::select! {
+                        biased;
+                        _ = draining.wait_for(|d| *d) => break,
+                        s = retried(|| l.accept()) => s,
+                    };
                     while conns.try_join_next().is_some() {}
                     // (past the bound a connection is closed at once: the port takes no token)
                     let Ok(permit) = room.clone().try_acquire_owned() else {
@@ -4511,6 +4544,9 @@ impl LocalNode {
                         drop(permit);
                     });
                 }
+                // (drained: the port closes, and the task ends with its connections)
+                drop(l);
+                while conns.join_next().await.is_some() {}
             });
             self.listeners.lock().push(task.abort_handle());
         }
@@ -4529,8 +4565,13 @@ impl LocalNode {
                 let _ext = ext;
                 // (its connections' tasks go with it: `shutdown`)
                 let mut conns = tokio::task::JoinSet::new();
+                let mut draining = node.draining.subscribe();
                 loop {
-                    let (s, _) = retried(|| l.accept()).await;
+                    let (s, _) = tokio::select! {
+                        biased;
+                        _ = draining.wait_for(|d| *d) => break,
+                        s = retried(|| l.accept()) => s,
+                    };
                     while conns.try_join_next().is_some() {}
                     let _ = s.set_nodelay(true);
                     let (node, tls) = (node.clone(), tls.clone());
@@ -4548,6 +4589,9 @@ impl LocalNode {
                         }
                     });
                 }
+                // (drained: the port closes, and the task ends with its connections)
+                drop(l);
+                while conns.join_next().await.is_some() {}
             });
             self.listeners.lock().push(task.abort_handle());
         }
@@ -4617,10 +4661,16 @@ impl LocalNode {
         // the feeds of several streams open on this connection, by req_id: a change of one's set
         // is sent on its req_id (`Kind::SubscribeMany`)
         let mut many: HashMap<u64, mpsc::Sender<Frame>> = HashMap::new();
+        let mut draining = self.draining.subscribe();
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
-            // next frame is not read until then)
-            let (f, body) = match read_frame_admitted(&mut r, &mut buf, admitted).await {
+            // next frame is not read until then; a drain takes none after it began)
+            let read = tokio::select! {
+                biased;
+                _ = draining.wait_for(|d| *d) => break,
+                read = read_frame_admitted(&mut r, &mut buf, admitted) => read,
+            };
+            let (f, body) = match read {
                 Ok(Some(f)) => f,
                 _ => break,
             };
@@ -4708,6 +4758,19 @@ impl LocalNode {
                 let _ = tx.send(untimed_answer(resp, timed), &mut room).await;
                 drop(permit);
             });
+        }
+        // a drain closes the connection once what it took is answered and written: the writer
+        // ends with the last sender, the requests' (its feeds end here)
+        if *draining.borrow() {
+            drop((tx, many));
+            feeding.shutdown().await;
+            let _ = writer.await;
+            // (and what the client sent since is read and let go, a second at most, its end
+            // of the socket closed by now: a socket closed with bytes unread is reset, and the
+            // answers it has not yet sent go with it)
+            let mut sink = tokio::io::sink();
+            let rest = tokio::io::copy(&mut r, &mut sink);
+            let _ = tokio::time::timeout(Duration::from_secs(1), rest).await;
         }
     }
 }
@@ -11993,6 +12056,9 @@ mod props_damage {
         let d = tempfile::tempdir().unwrap();
         let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
         (c.target_copies, c.tail_cache_bytes, c.feed_wake_batch_ms) = (1, 0, 1_000);
+        // (1 MiB segments: `damage` reads its segment whole, and at the default 1 GiB that took
+        // ~0.8 s of the 1 s linger, so under load the feed read batch 0 intact first)
+        c.segment_size = 1 << 20;
         let node = Node::open(c).await.unwrap();
         let (feed, rx, _changes) = live(&node, 8).await;
         let other = LogId {
@@ -15687,17 +15753,18 @@ mod props {
         );
     }
 
-    /// Why: an operator who leaves a node's timings out gets a peer a second to answer and a
-    /// repair pass every second.
+    /// Why: an operator who leaves a node's timings out gets a peer a second to answer, a
+    /// repair pass every second, and 10 s for a drain (a supervisor's grace is longer).
     #[test]
     fn a_config_without_its_timings_waits_a_second_for_a_peer_and_between_repairs() {
         let c = NodeConfig::single(0, "a", "unused".into(), "tok".into());
         let mut v = serde_json::to_value(&c).unwrap();
-        for field in ["rpc_timeout_ms", "repair_interval_ms"] {
+        for field in ["rpc_timeout_ms", "repair_interval_ms", "drain_timeout_ms"] {
             assert!(v.as_object_mut().unwrap().remove(field).is_some());
         }
         let c: NodeConfig = serde_json::from_value(v).unwrap();
         assert_eq!((c.rpc_timeout_ms, c.repair_interval_ms), (1000, 1000));
+        assert_eq!(c.drain_timeout_ms, 10_000);
     }
 
     proptest! {
@@ -17265,5 +17332,222 @@ mod props_inflight {
         assert!(Ack::decode(f.body).unwrap().is_success());
         let _ = until((0, 0)).await;
         assert_eq!(node.admitted_bytes(), (0, 0), "all of it is given back");
+    }
+}
+
+/// The drain (SIGTERM: `LocalNode::drain`) against its rule: every request a connection took
+/// before the node drains is answered, and written, before the connection closes; the node
+/// takes no connection after; and the drain ends once its connections have.
+#[cfg(test)]
+mod model_drain {
+    use super::*;
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 6, ..ProptestConfig::default() })]
+
+        /// Why: SIGTERM failed every request in flight (`_exit(0)`, the pre-release audit's
+        /// P1): a client then retried what may have been stored, or gave up on it.
+        #[test]
+        fn every_request_taken_before_a_drain_is_answered_before_its_connection_closes(
+            taken in 1u64..5,
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+            c.target_copies = 1;
+            let (free, addr) = crate::test_util::reserve();
+            c.listen_tcp = Some(addr);
+            let hold = Arc::new(std::sync::Mutex::new(()));
+            c.storage_failpoints.hold_data_sync = Some(hold.clone());
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let node = Node::start(c).await.unwrap();
+                drop(free);
+                let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (mut cr, mut cw) = s.into_split();
+                let mut buf = BytesMut::new();
+                let mut send = async |f: Frame| {
+                    let mut out = BytesMut::new();
+                    f.encode_into(&mut out);
+                    tokio::io::AsyncWriteExt::write_all(&mut cw, &out).await.unwrap();
+                };
+                let hello = Hello {
+                    token: "tok".into(),
+                    node_id: None,
+                    incarnation: None,
+                    protocol: None,
+                };
+                send(Frame::new(Kind::Hello, 1, serde_json::to_vec(&hello).unwrap().into()))
+                    .await;
+                crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap().unwrap();
+                // (the appends wait in the log's sync, held on a thread of its own)
+                let (go, gone) = std::sync::mpsc::channel::<()>();
+                let (held, holding) = std::sync::mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _g = hold.lock().unwrap();
+                    held.send(()).unwrap();
+                    let _ = gone.recv();
+                });
+                holding.recv().unwrap();
+                let log = LogId {
+                    stream: "s".into(),
+                    writer: "w".into(),
+                    epoch: 1,
+                };
+                let mut want = 0;
+                for seq in 0..taken {
+                    let b = Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
+                    let body = encode_append(1, &b);
+                    want += 13 + body.len();
+                    send(Frame::new(Kind::Append, 10 + seq, body)).await;
+                }
+                for _ in 0..2000 {
+                    if node.admitted_bytes().0 == want {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                prop_assert_eq!(node.admitted_bytes().0, want, "taken, all of them");
+                let drained = tokio::spawn({
+                    let node = node.clone();
+                    async move { node.drain().await }
+                });
+                // (a connection after the drain began is refused: the listener is gone)
+                let mut refused = false;
+                for _ in 0..100 {
+                    if tokio::net::TcpStream::connect(addr).await.is_err() {
+                        refused = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                prop_assert!(refused, "a connection was taken while the node drained");
+                prop_assert!(!drained.is_finished(), "drained with requests in flight");
+                // (a request sent once the drain began is not taken: never answered)
+                let late = Batch::encode(&log, taken, &[(taken, &b"x"[..])]).unwrap();
+                send(Frame::new(Kind::Append, 10 + taken, encode_append(1, &late))).await;
+                go.send(()).unwrap();
+                holder.join().unwrap();
+                let mut answered = std::collections::BTreeSet::new();
+                for _ in 0..taken {
+                    let f = crate::rpc::read_frame(&mut cr, &mut buf).await.unwrap().unwrap();
+                    prop_assert!(Ack::decode(f.body).unwrap().is_success());
+                    answered.insert(f.req_id);
+                }
+                prop_assert_eq!(answered, (10..10 + taken).collect::<std::collections::BTreeSet<_>>());
+                // (and the connection ends there, at the end of a frame: not reset)
+                let after = crate::rpc::read_frame(&mut cr, &mut buf).await;
+                prop_assert!(matches!(after, Ok(None)), "{:?}", after);
+                let ended = tokio::time::timeout(Duration::from_secs(10), drained).await;
+                prop_assert!(ended.is_ok(), "the drain did not end with its connections");
+                Ok(())
+            })?;
+        }
+    }
+
+    /// Why: a socket closed with bytes it has not read is reset, and the reset throws away
+    /// what it had not yet sent: a client that sent a frame once the drain began, and reads
+    /// its answer only after (its socket's window smaller than the answer), lost the end of an
+    /// answer the node wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_reads_its_answer_after_the_drain_gets_it_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        c.target_copies = 1;
+        let (free, addr) = crate::test_util::reserve();
+        let (free_metrics, metrics) = crate::test_util::reserve();
+        (c.listen_tcp, c.listen_metrics) = (Some(addr), Some(metrics));
+        let node = Node::start(c).await.unwrap();
+        drop((free, free_metrics));
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        // (an answer larger than the client's window, smaller than the node's buffer)
+        let b = Batch::encode(&log, 0, &[(0, &[7; 12 << 10][..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(4 << 10).unwrap();
+        let (mut cr, mut cw) = s.connect(addr).await.unwrap().into_split();
+        let mut send = async |f: Frame| {
+            let mut out = BytesMut::new();
+            f.encode_into(&mut out);
+            tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
+                .await
+                .unwrap();
+        };
+        let hello = Hello {
+            token: "tok".into(),
+            node_id: None,
+            incarnation: None,
+            protocol: None,
+        };
+        send(Frame::new(
+            Kind::Hello,
+            1,
+            serde_json::to_vec(&hello).unwrap().into(),
+        ))
+        .await;
+        let mut buf = BytesMut::new();
+        crate::rpc::read_frame(&mut cr, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        let read = Control::ReadCursor {
+            stream: "s".into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let read = || Bytes::from(serde_json::to_vec(&read).unwrap());
+        send(Frame::new(Kind::Control, 2, read())).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let drained = tokio::spawn({
+            let node = node.clone();
+            async move { node.drain().await }
+        });
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // (a frame once the drain began: not taken)
+        send(Frame::new(Kind::Control, 3, read())).await;
+        let synced = tokio::time::timeout(Duration::from_secs(10), drained)
+            .await
+            .expect("drained")
+            .unwrap();
+        assert!(synced.is_ok(), "{synced:?}");
+        // (the metrics port closes with the rest)
+        assert!(tokio::net::TcpStream::connect(metrics).await.is_err());
+        let f = crate::rpc::read_frame(&mut cr, &mut buf).await;
+        let f = f.expect("the answer, whole").expect("an answer");
+        assert_eq!((f.kind, f.req_id), (Kind::Batches, 2));
+        let after = crate::rpc::read_frame(&mut cr, &mut buf).await;
+        assert!(matches!(after, Ok(None)), "{after:?}");
+    }
+
+    /// Why: the drain's last step syncs the log, so that what write caching acknowledged is on
+    /// the node's disk too; a sync that fails is a storage fault (the node exits 70 and
+    /// recovers), not a clean stop.
+    #[tokio::test]
+    async fn a_drain_whose_log_does_not_sync_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        c.target_copies = 1;
+        c.storage_failpoints.fail_data_sync_after = Some(0);
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(!node.append(1, b).await.is_success(), "its sync failed");
+        assert!(node.drain().await.is_err());
     }
 }

@@ -457,7 +457,7 @@ async fn the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acke
         .map(|i| format!("raw.trades.{i}"))
         .filter(|s| xxhash_rust::xxh3::xxh3_64(s.as_bytes()) % 4 == 2)
         .find(|s| {
-            let its = icecore_client::placement::nodes_of(s, &nodes, 3);
+            let its = icecore_wire::placement::nodes_of(s, &nodes, 3);
             its.contains(&0) && its.contains(&1)
         })
         .unwrap();
@@ -520,7 +520,7 @@ mod props_nodes {
         (0..)
             .map(|i| format!("raw.trades.{i}"))
             .find(|s| {
-                let mut its = icecore_client::placement::nodes_of(s, &nodes, 3);
+                let mut its = icecore_wire::placement::nodes_of(s, &nodes, 3);
                 let first = its[0];
                 its.sort();
                 first == want[0]

@@ -723,6 +723,7 @@ dependencies = [
  "crc32c",
  "icecore-client",
  "icecore-node",
+ "icecore-wire",
  "libfuzzer-sys",
  "serde",
  "serde_json",

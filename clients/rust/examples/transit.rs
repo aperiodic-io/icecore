@@ -8,7 +8,7 @@
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use icecore_client::extents::{Encoder, Extents};
+use icecore_wire::extents::{Encoder, Extents};
 use std::collections::HashMap;
 use std::io::Write;
 

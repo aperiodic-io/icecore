@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 icecore-node = { path = "../node" }
 icecore-wire = { path = "../wire" }
-icecore-client = { path = "../../clients/rust" }
+icecore-client = { path = "../../clients/rust", features = ["wire"] }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"

@@ -145,19 +145,9 @@ fn main() -> Result<()> {
         Cmd::Serve { .. } => tokio::runtime::Builder::new_current_thread(),
         _ => tokio::runtime::Builder::new_current_thread(),
     };
-    b.enable_all().build()?.block_on(run(cli.cmd))
-}
-
-/// The supervisor's stop, SIGTERM: everything acknowledged is on disk, so the process ends at
-/// once, in the handler (as the Enterprise node's).
-#[allow(unsafe_code)]
-fn exit_on_sigterm() {
-    extern "C" fn exit(_: libc::c_int) {
-        // SAFETY: `_exit` is async-signal-safe.
-        unsafe { libc::_exit(0) }
-    }
-    // SAFETY: the handler calls `_exit` and nothing else.
-    unsafe { libc::signal(libc::SIGTERM, exit as *const () as libc::sighandler_t) };
+    // (before the runtime starts a thread: each takes SIGTERM's mask)
+    let stop = matches!(cli.cmd, Cmd::Serve { .. }).then(icecore_node::sigterm::watch);
+    b.enable_all().build()?.block_on(run(cli.cmd, stop))
 }
 
 /// No transparent huge pages for this process, whatever the host's setting: on a host set to
@@ -190,14 +180,28 @@ fn large_blocks_back_at_once() {
     }
 }
 
-async fn run(cmd: Cmd) -> Result<()> {
+async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> {
     match cmd {
         Cmd::Serve { config, .. } => {
             let bytes = std::fs::read(&config).context("read config")?;
             let cfg = NodeConfig::parse(&bytes, false).context("read config")?;
-            exit_on_sigterm();
-            LocalNode::start(cfg).await?.until_fault().await;
-            std::process::exit(70) // a storage fault: restart and recover
+            // SIGTERM: at once until the node serves, then a drain (`sigterm`)
+            let deadline = std::time::Duration::from_millis(cfg.drain_timeout_ms);
+            let node = LocalNode::start(cfg).await?;
+            let stop = stop
+                .expect("watched")
+                .serving(deadline, node.wal.fatal.clone());
+            tokio::select! {
+                _ = node.until_fault() => std::process::exit(70), // a storage fault: restart and recover
+                _ = stop => {
+                    if let Err(e) = node.drain().await {
+                        tracing::error!("the drain's sync failed: {e:#}");
+                        std::process::exit(70)
+                    }
+                    tracing::info!("drained: exiting");
+                    std::process::exit(0)
+                }
+            }
         }
         Cmd::Init {
             nodes,

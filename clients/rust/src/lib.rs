@@ -28,19 +28,14 @@ pub mod owned;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use icecore_wire::chunks;
-pub use icecore_wire::client as mesh;
-pub use icecore_wire::control;
-pub use icecore_wire::cursor;
+// (the wire crate's modules, the crate's own: its API re-exports only the items below)
 #[cfg(feature = "agents")]
-pub use icecore_wire::extents;
-pub use icecore_wire::placement;
-pub use icecore_wire::proto;
-pub use icecore_wire::rpc;
-pub use icecore_wire::transport;
+use icecore_wire::extents;
+use icecore_wire::{chunks, client as mesh, cursor, proto, rpc, transport};
 
-pub use proto::LogId;
-pub use transport::Addr;
+#[cfg(feature = "agents")]
+pub use extents::Extents;
+pub use proto::{BatchCodec, LogId, Refused};
 
 #[cfg(feature = "agents")]
 use crate::chunks::{ABORT, tagged};
@@ -49,8 +44,8 @@ pub use crate::chunks::{CHUNK_BYTES, MAX_EVENT_BYTES};
 
 use crate::cursor::{FOLDED, cursor_from_wire, cursor_to_wire, position};
 use crate::mesh::MeshClient;
-use crate::proto::{Batch, BatchCodec, Control, ControlResp, Kind};
-use anyhow::{Context, Result, bail};
+use crate::proto::{Batch, Control, ControlResp, Kind};
+use anyhow::{Context, bail};
 use bytes::{Buf, Bytes};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -58,6 +53,75 @@ use std::sync::Arc;
 pub use crate::clock::epoch_nanos;
 pub use crate::cursor::{Cursor, now_ms};
 pub use crate::proto::Event;
+
+/// What a call of the SDK failed with: a message and its causes (`{:#}` prints them all, and
+/// `source` walks them). A node's refusal of an owner is `refused`; an error a caller passed
+/// through the SDK (a fork's `charge`) comes back as itself (`downcast_ref`).
+pub struct Error(anyhow::Error);
+
+/// The SDK's result.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// The caller's own error, to return through the SDK (a fork's `charge`).
+    pub fn new(e: impl std::error::Error + Send + Sync + 'static) -> Error {
+        Error(e.into())
+    }
+
+    /// The error of type `E` this one is, or is caused by (one the caller passed through).
+    pub fn downcast_ref<E>(&self) -> Option<&E>
+    where
+        E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+    {
+        self.0.downcast_ref()
+    }
+
+    /// `downcast_ref`, by value: this error back if it is no `E`.
+    pub fn downcast<E>(self) -> Result<E, Error>
+    where
+        E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static,
+    {
+        self.0.downcast().map_err(Error)
+    }
+
+    /// A node's refusal of an owner (`owned::Owner`, `Client::own`): fenced by a newer one, or
+    /// the stream deleted below its epoch.
+    pub fn refused(&self) -> Option<&Refused> {
+        self.downcast_ref()
+    }
+
+    /// A node refused an append (`Producer::sync`, `flush`): its batch is not stored, none of
+    /// it, and the producer goes on in a new epoch of its writer without sending it again.
+    /// Its events are lost unless the caller sends them again. Any other error of an append
+    /// leaves its outcome unknown, and the producer sends the batch again at its next `flush`.
+    pub fn append_refused(&self) -> bool {
+        self.downcast_ref::<mesh::Refused>().is_some()
+    }
+
+    /// Why a fork was refused (`owned::fork`, `Client::fork`).
+    #[cfg(feature = "agents")]
+    pub fn fork_refused(&self) -> Option<&owned::ForkRefused> {
+        self.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 /// Batches a producer keeps waiting for their acks (the protocol POCs: pipelining 1.8x).
 pub const MAX_IN_FLIGHT: usize = 8;
@@ -94,7 +158,7 @@ const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 /// append is taken there and not passed on, and a stream's producers still meet one dedup
 /// index. Nodes that do not say (an older version, where every node holds every stream):
 /// the node a hash of the name gives, of no known id.
-fn home(its: Result<Vec<(usize, u32)>>, hashed: usize) -> (usize, u32) {
+fn home(its: anyhow::Result<Vec<(usize, u32)>>, hashed: usize) -> (usize, u32) {
     (its.ok().and_then(|its| its.first().copied())).unwrap_or((hashed, u32::MAX))
 }
 
@@ -154,7 +218,7 @@ pub type LatestOrder = (u64, String, u64, u64);
 
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
 /// or all `n` the client has if the cluster's nodes do not say which they are.
-fn readers(its: Result<Vec<(usize, u32)>>, n: usize, last: usize) -> Vec<usize> {
+fn readers(its: anyhow::Result<Vec<(usize, u32)>>, n: usize, last: usize) -> Vec<usize> {
     let its = its.map(|its| its.into_iter().map(|n| n.0).collect());
     let mut its: Vec<usize> = its.unwrap_or_else(|_| (0..n).collect());
     let at = its.iter().position(|&i| i == last).unwrap_or(0);
@@ -182,15 +246,21 @@ pub enum Start {
 
 /// Trusts the CA certificates in a PEM file for every `tls://` node this process connects to:
 /// call it before `Client::connect` to a cluster that serves TLS.
-pub use crate::transport::trust as trust_ca;
+pub fn trust_ca(ca: &std::path::Path) -> Result<()> {
+    crate::transport::trust(ca).map_err(Error)
+}
 
 impl Client {
     /// `nodes`: `tcp://host:port` of every node, or `tls://host:port` (see `trust_ca`).
     pub fn connect(nodes: &[impl AsRef<str>], token: &str) -> Result<Client> {
+        Self::connect_(nodes, token).map_err(Error)
+    }
+
+    fn connect_(nodes: &[impl AsRef<str>], token: &str) -> anyhow::Result<Client> {
         let addrs = nodes
             .iter()
             .map(|a| a.as_ref().parse())
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Client {
             mc: MeshClient::new(addrs, token.into())?,
         })
@@ -205,7 +275,15 @@ impl Client {
         token: &str,
         rpc_timeout: std::time::Duration,
     ) -> Result<Client> {
-        let mut client = Self::connect(nodes, token)?;
+        Self::connect_with_timeout_(nodes, token, rpc_timeout).map_err(Error)
+    }
+
+    fn connect_with_timeout_(
+        nodes: &[impl AsRef<str>],
+        token: &str,
+        rpc_timeout: std::time::Duration,
+    ) -> anyhow::Result<Client> {
+        let mut client = Self::connect_(nodes, token)?;
         let mc = Arc::get_mut(&mut client.mc).context("a client just made is shared")?;
         mc.rpc_timeout = rpc_timeout;
         Ok(client)
@@ -214,6 +292,10 @@ impl Client {
     /// How long an append is tried on the nodes in turn before it fails with its outcome
     /// unknown, where `connect` gives it 30 s (a gateway answers its own client sooner).
     pub fn set_append_deadline(&mut self, deadline: std::time::Duration) -> Result<()> {
+        self.set_append_deadline_(deadline).map_err(Error)
+    }
+
+    fn set_append_deadline_(&mut self, deadline: std::time::Duration) -> anyhow::Result<()> {
         let mc = Arc::get_mut(&mut self.mc).context("a client in use is shared")?;
         mc.append_deadline = deadline;
         Ok(())
@@ -223,6 +305,10 @@ impl Client {
     /// gives 8: the appends waiting for it meanwhile go together in the next. 0 sends each
     /// alone, as a node of a version before it is sent them.
     pub fn set_append_window(&mut self, window: usize) -> Result<()> {
+        self.set_append_window_(window).map_err(Error)
+    }
+
+    fn set_append_window_(&mut self, window: usize) -> anyhow::Result<()> {
         let mc = Arc::get_mut(&mut self.mc).context("a client in use is shared")?;
         mc.append_window = window;
         Ok(())
@@ -234,7 +320,7 @@ impl Client {
     }
 
     /// A control request to the first node that answers, from `start` round-robin.
-    async fn control(&self, start: usize, c: &Control) -> Result<(usize, ControlResp)> {
+    async fn control(&self, start: usize, c: &Control) -> anyhow::Result<(usize, ControlResp)> {
         let n = self.mc.node_count();
         let mut last = None;
         for i in 0..n {
@@ -249,6 +335,8 @@ impl Client {
 
     /// The cluster as this client reaches it, for a request the SDK has no call for (a
     /// gateway asks the nodes what a tenant's key opens).
+    /// (feature `wire`: icecore-wire's API, under its own version and errors, not this crate's)
+    #[cfg(feature = "wire")]
     pub fn mesh(&self) -> &Arc<MeshClient> {
         &self.mc
     }
@@ -295,6 +383,10 @@ impl Client {
     }
 
     pub async fn consumer(&self, stream: &str, group: &str, start: Start) -> Result<Consumer> {
+        self.consumer_(stream, group, start).await.map_err(Error)
+    }
+
+    async fn consumer_(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Consumer> {
         let cursor = self.resolve(stream, group, start).await?;
         let mut c = self.consumer_at(stream, cursor);
         c.group = Some(group.into());
@@ -324,14 +416,14 @@ impl Client {
         }
     }
 
-    async fn resolve(&self, stream: &str, group: &str, start: Start) -> Result<Cursor> {
+    async fn resolve(&self, stream: &str, group: &str, start: Start) -> anyhow::Result<Cursor> {
         let at = |time_ms| Control::CursorAt {
             stream: stream.into(),
             time_ms,
         };
         let c = match start {
             Start::Beginning => return Ok(Cursor::new()),
-            Start::End => return self.end(stream).await,
+            Start::End => return self.end_(stream).await,
             Start::Time(t) => at(t),
             Start::Committed { or } => {
                 let q = Control::Position {
@@ -356,6 +448,10 @@ impl Client {
     /// has made durable (the archiver, until its upload is acknowledged) commits the cursor it
     /// kept for the durable part instead of its consumer's.
     pub async fn commit(&self, group: &str, stream: &str, cursor: &Cursor) -> Result<()> {
+        self.commit_(group, stream, cursor).await.map_err(Error)
+    }
+
+    async fn commit_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
         let c = Control::Commit {
             group: group.into(),
             stream: stream.into(),
@@ -373,6 +469,10 @@ impl Client {
     /// (2 of 3 nodes, 3 of 4). A node that lost its disk can make the end short until repair:
     /// a reader starting there then reads a few acked events again (crates/models/src/mesh_b.rs, EndCoversAcked).
     pub async fn end(&self, stream: &str) -> Result<Cursor> {
+        self.end_(stream).await.map_err(Error)
+    }
+
+    async fn end_(&self, stream: &str) -> anyhow::Result<Cursor> {
         // the stream's nodes are asked themselves: a node that does not hold the stream passes
         // the question on, and two such answers can be one node's end (the End model in crates/models/src/mesh_b.rs).
         // Nodes of a version that does not say where a stream is: an error, not a guess
@@ -407,7 +507,7 @@ impl Client {
 
     /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
     /// stream's nodes. An error if one does not answer, or is of a version before it.
-    async fn ends(&self, stream: &str) -> Result<Vec<Ends>> {
+    async fn ends(&self, stream: &str) -> anyhow::Result<Vec<Ends>> {
         let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
         let q = Control::Ends {
             stream: stream.into(),
@@ -463,7 +563,7 @@ impl Client {
         let c = Control::Delete {
             stream: stream.into(),
         };
-        self.delete_with(stream, c).await
+        self.delete_with(stream, c).await.map_err(Error)
     }
 
     /// `delete` by the stream's owner of `epoch` (`Control::DeleteOwned`): refused, deleting
@@ -473,11 +573,11 @@ impl Client {
             stream: stream.into(),
             epoch,
         };
-        self.delete_with(stream, c).await
+        self.delete_with(stream, c).await.map_err(Error)
     }
 
     /// `delete`'s request `c`, sent to one node and no more.
-    async fn delete_with(&self, stream: &str, c: Control) -> Result<u64> {
+    async fn delete_with(&self, stream: &str, c: Control) -> anyhow::Result<u64> {
         let node = self.preferred(stream);
         // (asked of the next node: the delete's own may be the one that fails it)
         let before = self.floor_at(node + 1, stream).await.ok();
@@ -505,11 +605,13 @@ impl Client {
     /// The epoch `stream` is deleted below, as its nodes have it (0: never deleted): above
     /// what it was before a delete whose outcome was unknown, that delete took effect.
     pub async fn deleted_below(&self, stream: &str) -> Result<u64> {
-        self.floor_at(self.preferred(stream), stream).await
+        self.floor_at(self.preferred(stream), stream)
+            .await
+            .map_err(Error)
     }
 
     /// `deleted_below`, asked of node `start` first.
-    async fn floor_at(&self, start: usize, stream: &str) -> Result<u64> {
+    async fn floor_at(&self, start: usize, stream: &str) -> anyhow::Result<u64> {
         let c = Control::Floor {
             stream: stream.into(),
         };
@@ -521,7 +623,9 @@ impl Client {
     /// nanoseconds: above every owner before it, as a producer's epoch is.
     pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
         let epoch = crate::clock::epoch_nanos();
-        owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
+        owned::Owner::takeover_(self.mc.clone(), stream, epoch)
+            .await
+            .map_err(Error)
     }
 
     /// Forks owned stream `from` at `at` to a new owned stream `to` (`owned::fork`), taking
@@ -537,7 +641,7 @@ impl Client {
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
     /// a stream created or deleted meanwhile may or may not be named.
     pub async fn streams(&self, prefix: &str) -> Result<Vec<String>> {
-        self.mc.streams(prefix, 0).await
+        self.mc.streams(prefix, 0).await.map_err(Error)
     }
 
     /// What the streams with `prefix` hold on each node (`MeshClient::stored`): the usage
@@ -554,6 +658,17 @@ impl Client {
         after: &str,
         limit: u32,
     ) -> Result<(Vec<String>, bool)> {
+        self.streams_page_(prefix, after, limit)
+            .await
+            .map_err(Error)
+    }
+
+    async fn streams_page_(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<String>, bool)> {
         let q = Control::Streams {
             prefix: prefix.into(),
             after: after.into(),
@@ -574,7 +689,9 @@ impl Client {
     /// consumer's does: a cursor of `FOLD_AT` logs or more is folded first (`fold`, by what
     /// the stream's nodes say), so a feed opened again from where one ended goes on past any
     /// number of starts. A fold the nodes cannot answer leaves the cursor as it is.
-    pub async fn tail(&self, stream: &str, cursor: &Cursor) -> Result<crate::mesh::Tail> {
+    /// (feature `wire`: icecore-wire's feed, and its errors)
+    #[cfg(feature = "wire")]
+    pub async fn tail(&self, stream: &str, cursor: &Cursor) -> anyhow::Result<crate::mesh::Tail> {
         let mut cursor = std::borrow::Cow::Borrowed(cursor);
         if cursor.len() >= FOLD_AT
             && let Ok(answers) = self.ends(stream).await
@@ -603,8 +720,10 @@ impl Client {
     /// position: one opened again starts from its new node's now, so it can miss what was
     /// written while none was open, and can give again a batch the last one gave, one that
     /// landed on its new node after it opened (repair bringing a copy there late). Tell such a
-    /// batch by its `BatchId`; read with a consumer for every event once.
-    pub async fn subscribe_many(&self, streams: &[String]) -> Result<crate::mesh::Many> {
+    /// batch by its `BatchId`; read with a consumer for every event once. (feature `wire`:
+    /// icecore-wire's feed, and its errors)
+    #[cfg(any(test, feature = "wire"))]
+    pub async fn subscribe_many(&self, streams: &[String]) -> anyhow::Result<crate::mesh::Many> {
         let n = self.mc.node_count();
         let first = streams.first().map_or(0, |s| self.preferred(s));
         let mut last = None;
@@ -630,6 +749,17 @@ impl Client {
         epoch: u64,
         seq: u64,
     ) -> Result<Option<Bytes>> {
+        self.event_(stream, writer, epoch, seq).await.map_err(Error)
+    }
+
+    #[cfg(feature = "agents")]
+    async fn event_(
+        &self,
+        stream: &str,
+        writer: &str,
+        epoch: u64,
+        seq: u64,
+    ) -> anyhow::Result<Option<Bytes>> {
         let log = LogId {
             stream: stream.into(),
             writer: writer.into(),
@@ -663,7 +793,11 @@ impl Client {
     /// key's newest by the order its node answers with it (crates/models/src/latest.rs, rules
     /// `quorum` and `ordered`). One node's answer missed a put the other two acknowledged.
     pub async fn latest(&self, stream: &str) -> Result<Vec<(Vec<u8>, Bytes)>> {
-        let (entries, ..) = self.latest_ordered(stream).await?;
+        self.latest_(stream).await.map_err(Error)
+    }
+
+    async fn latest_(&self, stream: &str) -> anyhow::Result<Vec<(Vec<u8>, Bytes)>> {
+        let (entries, ..) = self.latest_ordered_(stream).await?;
         Ok(entries
             .into_iter()
             .map(|(k, v)| (k, Bytes::from(v)))
@@ -673,6 +807,10 @@ impl Client {
     /// `latest`, with each value's order (`ControlResp::Latest`'s): what a door that is one
     /// node to its clients answers them (the gateway's frames door).
     pub async fn latest_ordered(&self, stream: &str) -> Result<LatestAnswer> {
+        self.latest_ordered_(stream).await.map_err(Error)
+    }
+
+    async fn latest_ordered_(&self, stream: &str) -> anyhow::Result<LatestAnswer> {
         let start = self.preferred(stream);
         let nodes = readers(
             self.mc.nodes_of(stream, start).await,
@@ -737,7 +875,7 @@ pub struct Producer {
     moved: Arc<std::sync::atomic::AtomicBool>,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
-    in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, Result<()>)>,
+    in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, anyhow::Result<()>)>,
     flying: std::collections::HashSet<u64>,
     /// Batches whose outcome is unknown (their deadline passed), with their dedup ids: sent
     /// again as they are, in order, before anything newer (a cursor reads a writer log
@@ -958,9 +1096,15 @@ impl Producer {
         self.in_flight.len()
     }
 
-    /// Waits until every batch sent so far is acknowledged (durable on `copies` nodes).
+    /// Waits until every batch sent so far is acknowledged (durable on `copies` nodes). An
+    /// error that is `Error::append_refused` stored none of its batch, which is not sent
+    /// again: send its events again, or they are lost.
     pub async fn sync(&mut self) -> Result<()> {
-        self.flush().await?;
+        self.sync_().await.map_err(Error)
+    }
+
+    async fn sync_(&mut self) -> anyhow::Result<()> {
+        self.flush_().await?;
         while let Some(r) = self.in_flight.join_next().await {
             self.acked(r?)?;
         }
@@ -974,7 +1118,7 @@ impl Producer {
     /// producer goes on in a new epoch of its writer from sequence 0.
     // Limitation: batches of the old epoch in flight when one is refused stay past its gap; a
     // refusal of an SDK batch is the stream's (a token, a class), and refuses those too
-    fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, Result<()>)) -> Result<()> {
+    fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, anyhow::Result<()>)) -> anyhow::Result<()> {
         for id in &ids {
             self.flying.remove(id);
         }
@@ -998,11 +1142,16 @@ impl Producer {
 
     /// Sends the buffered events as one batch, keeping up to `MAX_IN_FLIGHT` batches waiting
     /// for their acks (it waits for the oldest beyond that); `sync` waits for all of them. A
-    /// failed append is retried with the same bytes, which is idempotent.
+    /// failed append is retried with the same bytes, which is idempotent, but for one a node
+    /// refused (`Error::append_refused`): nothing of it is stored or sent again.
     ///
     /// A chunked producer sends what is buffered as batches of about `MAX_BATCH_BYTES` (one
     /// event's chunks fill several), in order; the others send it as one batch, as before.
     pub async fn flush(&mut self) -> Result<()> {
+        self.flush_().await.map_err(Error)
+    }
+
+    async fn flush_(&mut self) -> anyhow::Result<()> {
         if let Some(e) = self.refused.take() {
             return Err(e);
         }
@@ -1628,6 +1777,10 @@ impl Consumer {
     /// repair), it returns an error saying it "waits", delivering nothing: transient, poll again
     /// after a moment.
     pub async fn poll(&mut self, max_bytes: u32) -> Result<Vec<Event>> {
+        self.poll_(max_bytes).await.map_err(Error)
+    }
+
+    async fn poll_(&mut self, max_bytes: u32) -> anyhow::Result<Vec<Event>> {
         // a batch can hold no event for this reader (dedup dropped them all, or the cursor is
         // past them): read on, so an empty poll still means caught up
         if let Some(e) = self.refused.take() {
@@ -1644,12 +1797,12 @@ impl Consumer {
     /// An event this poll's reads refused (one it cannot decode or put together), said by
     /// the next poll: for a reader that hands its events on with its position (the HTTP
     /// door), and must say the refusal instead of a position past it.
-    pub fn take_refused(&mut self) -> Option<anyhow::Error> {
-        self.refused.take()
+    pub fn take_refused(&mut self) -> Option<Error> {
+        self.refused.take().map(Error)
     }
 
     /// One read: None when no node had a batch past the cursor.
-    async fn poll_batches(&mut self, max_bytes: u32) -> Result<Option<Vec<Event>>> {
+    async fn poll_batches(&mut self, max_bytes: u32) -> anyhow::Result<Option<Vec<Event>>> {
         // a cursor that names a log per writer start is folded before a node refuses it, and
         // one that was kept that long (a group's, a checkpoint's) before it is read from
         let now = crate::clock::now();
@@ -1766,7 +1919,11 @@ impl Consumer {
     }
 
     /// The events of a read's batches; `times`: when the node took each (`TimedBatches`).
-    fn take(&mut self, mut body: Bytes, times: Option<&[u64]>) -> Result<Option<Vec<Event>>> {
+    fn take(
+        &mut self,
+        mut body: Bytes,
+        times: Option<&[u64]>,
+    ) -> anyhow::Result<Option<Vec<Event>>> {
         if body.remaining() < 4 {
             return Ok(None);
         }
@@ -1869,11 +2026,17 @@ impl Consumer {
 
     /// Stores the position as the group's (after the caller has made what it read durable).
     pub async fn commit(&self) -> Result<()> {
+        self.commit_().await.map_err(Error)
+    }
+
+    async fn commit_(&self) -> anyhow::Result<()> {
         let group = self
             .group
             .as_deref()
             .context("a consumer_at has no group to commit to")?;
-        self.client.commit(group, &self.stream, self.cursor()).await
+        self.client
+            .commit_(group, &self.stream, self.cursor())
+            .await
     }
 }
 
@@ -1890,11 +2053,155 @@ mod props {
     #[test]
     fn the_append_window_is_set_on_a_client_not_yet_shared() {
         let mut c = Client::connect(&["tcp://127.0.0.1:1"], "t").unwrap();
-        assert_eq!(c.mesh().append_window, 8);
+        assert_eq!(c.mc.append_window, 8);
         c.set_append_window(0).unwrap();
-        assert_eq!(c.mesh().append_window, 0);
+        assert_eq!(c.mc.append_window, 0);
         let _shared = c.mc.clone();
         assert!(c.set_append_window(2).is_err());
+    }
+
+    /// Why: the SDK fails with its own error type, so its API names no error crate a caller
+    /// would have to match: a `std::error::Error` that keeps its causes (`{:#}`, `source`),
+    /// says a node's refusal of an owner as one (`refused`), and gives back an error the
+    /// caller passed through it (a fork's `charge`).
+    #[test]
+    fn an_error_is_the_sdks_own_and_keeps_what_it_carries() {
+        let e: Error = Client::connect(&["nowhere"], "t")
+            .err()
+            .expect("no address");
+        assert!(!(&e as &dyn std::error::Error).to_string().is_empty());
+        let ca = std::path::Path::new("/no/such/ca.pem");
+        assert!(format!("{:#}", trust_ca(ca).unwrap_err()).contains("/no/such/ca.pem"));
+        let r = Error(anyhow::Error::new(Refused::Fenced(7)).context("2 of the 3 nodes needed"));
+        assert_eq!(r.refused(), Some(&Refused::Fenced(7)));
+        assert_eq!(r.to_string(), "2 of the 3 nodes needed");
+        let fenced = Refused::Fenced(7).to_string();
+        assert_eq!(
+            format!("{r:#}"),
+            format!("2 of the 3 nodes needed: {fenced}")
+        );
+        let source = std::error::Error::source(&r).map(|s| s.to_string());
+        assert_eq!(source, Some(fenced));
+        assert!(format!("{r:?}").contains("Caused by"));
+        let theirs = Error::new(std::io::Error::other("quota"));
+        assert_eq!(theirs.refused(), None);
+        assert!(theirs.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(
+            theirs.downcast::<std::io::Error>().unwrap().to_string(),
+            "quota"
+        );
+        assert!(
+            Error::new(std::io::Error::other("x"))
+                .downcast::<Refused>()
+                .is_err()
+        );
+        #[cfg(feature = "agents")]
+        {
+            let f = Error(owned::ForkRefused::BeyondEnd(3).into());
+            assert_eq!(f.fork_refused(), Some(&owned::ForkRefused::BeyondEnd(3)));
+            assert_eq!(r.fork_refused(), None);
+        }
+    }
+
+    /// Why: a refused append stored none of its batch, and the producer goes on in a new
+    /// epoch without sending it again: `sync` (and `flush`) must say so as such
+    /// (`Error::append_refused`), or the caller takes it for an outcome unknown that the
+    /// producer retries, and its events are lost silently.
+    #[tokio::test]
+    async fn a_refused_append_is_said_as_refused_by_sync() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        let ack = proto::Ack {
+            status: proto::AckStatus::Rejected,
+            copies: 0,
+            nodes: 0,
+            crc: 0,
+        };
+        p.in_flight
+            .spawn(async move { (vec![], Bytes::new(), Err(mesh::Refused(ack).into())) });
+        let e = p.sync().await.unwrap_err();
+        assert!(e.append_refused(), "{e:#}");
+        assert!(p.unsent.is_empty(), "nothing of it is sent again");
+        let unknown = anyhow::anyhow!("outcome unknown");
+        p.in_flight
+            .spawn(async move { (vec![], Bytes::new(), Err(unknown)) });
+        let e = p.sync().await.unwrap_err();
+        assert!(!e.append_refused() && e.refused().is_none(), "{e:#}");
+    }
+
+    /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
+    /// with nothing committed starts where it is told: the stream's end as its nodes say it
+    /// (`Client::end`, `Start::End`). A scripted node of one copy, which keeps what it is
+    /// committed.
+    #[tokio::test]
+    async fn a_group_resumes_where_it_committed_and_else_at_the_end() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let ended: proto::WireCursor = vec![("w".into(), 7, 42)];
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("tcp://{}", l.local_addr().unwrap());
+        let end = ended.clone();
+        tokio::spawn(async move {
+            let mut kept = None;
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let r = match f.kind {
+                        Kind::Hello => crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                        _ => serde_json::to_vec(&match serde_json::from_slice(&f.body).unwrap() {
+                            Control::Nodes { .. } => ControlResp::Nodes {
+                                nodes: vec![Member {
+                                    id: 0,
+                                    domain: "".into(),
+                                    addr: "".into(),
+                                }],
+                                dedup: None,
+                            },
+                            Control::CursorAt { .. } => ControlResp::Cursor {
+                                cursor: Some(end.clone()),
+                            },
+                            Control::Commit { cursor, .. } => {
+                                kept = Some(cursor);
+                                ControlResp::Committed
+                            }
+                            Control::Position { .. } => ControlResp::Cursor {
+                                cursor: kept.clone(),
+                            },
+                            c => panic!("{c:?}"),
+                        })
+                        .unwrap(),
+                    };
+                    let kind = if f.kind == Kind::Hello {
+                        Kind::Ack
+                    } else {
+                        Kind::ControlResp
+                    };
+                    let mut b = bytes::BytesMut::new();
+                    Frame::new(kind, f.req_id, r.into()).encode_into(&mut b);
+                    c.write_all(&b).await.unwrap();
+                }
+            }
+        });
+        let client = Client::connect(&[node], "t").unwrap();
+        let at_end = cursor_from_wire(ended, "s");
+        assert_eq!(client.end("s").await.unwrap(), at_end);
+        let or_end = || Start::Committed {
+            or: Box::new(Start::End),
+        };
+        let fresh = client.consumer("s", "g", or_end()).await.unwrap();
+        assert_eq!(fresh.cursor(), &at_end);
+        let mut mine = Cursor::new();
+        mine.insert(
+            LogId {
+                stream: "s".into(),
+                writer: "v".into(),
+                epoch: 3,
+            },
+            5,
+        );
+        client.commit("g", "s", &mine).await.unwrap();
+        let resumed = client.consumer("s", "g", or_end()).await.unwrap();
+        assert_eq!(resumed.cursor(), &mine);
     }
 
     /// Why: a feed of several streams opens as a tail does (`Client::subscribe_many`): on the
@@ -2001,13 +2308,15 @@ mod props {
                                     Control::Floor { .. } => r(ControlResp::Deleted {
                                         epoch: floor.load(Ordering::Relaxed),
                                     }),
-                                    Control::Delete { .. } => match answer {
-                                        Some(epoch) => r(ControlResp::Deleted { epoch }),
-                                        None => {
-                                            floor.store(raised, Ordering::Relaxed);
-                                            continue;
+                                    Control::Delete { .. } | Control::DeleteOwned { .. } => {
+                                        match answer {
+                                            Some(epoch) => r(ControlResp::Deleted { epoch }),
+                                            None => {
+                                                floor.store(raised, Ordering::Relaxed);
+                                                continue;
+                                            }
                                         }
-                                    },
+                                    }
                                     c => panic!("{c:?}"),
                                 },
                             };
@@ -2041,6 +2350,11 @@ mod props {
         // answered: its answer
         let c = sdk(delete_nodes(Some(5), 2, 3, 3).await);
         assert_eq!(c.delete(&s).await.unwrap(), 5);
+        assert_eq!(
+            c.delete_owned(&s, 9).await.unwrap(),
+            5,
+            "an owner's, the same"
+        );
         assert_eq!(c.deleted_below(&s).await.unwrap(), 2, "the stream's node's");
         // not answered, the floor risen at the next node: done
         let c = sdk(delete_nodes(None, 2, 3, 7).await);
@@ -2418,6 +2732,28 @@ mod props {
         let got = c.take(body.into(), None).unwrap().unwrap();
         assert!(c.refused.is_none());
         (got, c.cursor().get(&p.log).copied())
+    }
+
+    /// Why: an event a chunked reader cannot read (one without its chunk tag) is said, never
+    /// passed over: `take_refused` hands it, once, to a reader that passes events on with its
+    /// position (the HTTP door), which must say it rather than a position past it.
+    #[test]
+    fn an_event_a_reader_cannot_read_is_said_once() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::encode(&log, 0, &[(1, b"")]).unwrap();
+        let mut body = (b.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&b);
+        let mut c = client.consumer_at("s", Default::default());
+        c.set_chunked(true);
+        c.take(body.into(), None).unwrap();
+        let e = c.take_refused().expect("said");
+        assert!(format!("{e}").contains("without a chunk tag"), "{e}");
+        assert!(c.take_refused().is_none());
     }
 
     /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
@@ -3728,6 +4064,8 @@ mod props_latest {
         let (a, b) = (latest_node(held()).await, latest_node(held()).await);
         for nodes in [[&behind, &a, &b], [&a, &behind, &b], [&a, &b, &behind]] {
             let client = Client::connect(&nodes, "tok").unwrap();
+            let (entries, ..) = client.latest_ordered("state").await.unwrap();
+            assert_eq!(entries, [(vec![1], vec![2]), (vec![2], vec![9])]);
             let got = client.latest("state").await.unwrap();
             let want = vec![
                 (vec![1], Bytes::from_static(&[2])),

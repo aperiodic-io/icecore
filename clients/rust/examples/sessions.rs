@@ -12,9 +12,9 @@
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
 use icecore_client::Client;
-use icecore_client::extents::Extents;
-use icecore_client::mesh::MeshClient;
-use icecore_client::proto::{Control, ControlResp};
+use icecore_wire::client::MeshClient;
+use icecore_wire::extents::Extents;
+use icecore_wire::proto::{Control, ControlResp};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.90"
+documentation = "https://docs.rs/icecore-codec"
+keywords = ["compression", "zstd", "trace"]
+categories = ["compression", "encoding"]
 version.workspace = true
 
 # (an rlib for its tests; `clients/codec/build.sh` builds the cdylib with `cargo rustc

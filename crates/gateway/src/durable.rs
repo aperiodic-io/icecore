@@ -523,7 +523,7 @@ fn from_refusal(Refusal(status, body): Refusal) -> Response<Body> {
 }
 
 /// A fault of the nodes': 503 (the owner's refusals are answered by what they are).
-fn failed(e: &anyhow::Error) -> Response<Body> {
+fn failed(e: &dyn std::fmt::Display) -> Response<Body> {
     refused(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}"), &[])
 }
 
@@ -1020,12 +1020,13 @@ async fn fork(
     // each batch the copy appends: admitted, given room, and metered as an append (as
     // `Http::fork_as` charges it)
     let charge = |bytes: u64, events: u64| async move {
-        http.admit(tenant, stream, bytes).await?;
-        let room = http.room(bytes as usize).await?;
+        let refused = icecore_client::Error::new;
+        http.admit(tenant, stream, bytes).await.map_err(refused)?;
+        let room = http.room(bytes as usize).await.map_err(refused)?;
         tenant.meter(Use::AppendedEvents, events);
         tenant.meter(Use::AppendedBytes, bytes);
         tenant.meter(Use::AppendedWireBytes, bytes);
-        Ok::<_, anyhow::Error>(room)
+        Ok(room)
     };
     let epoch = icecore_client::epoch_nanos();
     icecore_client::owned::fork(&http.client, &src, at, stream, epoch, charge)
@@ -1057,7 +1058,7 @@ async fn fork(
 /// What a fork `owned::fork` refused is answered: the door's refusal (quota, rate, room) as
 /// it is, an offset past the source's end 400, a source not owned 404, a stream in the way
 /// 409, anything else a failure.
-fn fork_refused(e: anyhow::Error) -> Response<Body> {
+fn fork_refused(e: icecore_client::Error) -> Response<Body> {
     let e = match e.downcast::<Refusal>() {
         Ok(r) => return from_refusal(r),
         Err(e) => e,
@@ -1672,14 +1673,16 @@ mod props {
     /// stream in the way 409, and anything else 503 (ask again).
     #[test]
     fn a_fork_s_refusals_are_answered_as_they_mean() {
-        let of = |e: anyhow::Error| fork_refused(e).status().as_u16();
+        use icecore_client::Error;
+        let of = |e: Error| fork_refused(e).status().as_u16();
         let rate = Refusal(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({}));
-        assert_eq!(of(rate.into()), 429);
-        assert_eq!(of(ForkRefused::BeyondEnd(3).into()), 400);
-        assert_eq!(of(ForkRefused::NotOwned.into()), 404);
-        assert_eq!(of(ForkRefused::Conflict.into()), 409);
-        assert_eq!(of(ForkRefused::Exists.into()), 409);
-        assert_eq!(of(anyhow::anyhow!("the nodes did not answer")), 503);
+        assert_eq!(of(Error::new(rate)), 429);
+        assert_eq!(of(Error::new(ForkRefused::BeyondEnd(3))), 400);
+        assert_eq!(of(Error::new(ForkRefused::NotOwned)), 404);
+        assert_eq!(of(Error::new(ForkRefused::Conflict)), 409);
+        assert_eq!(of(Error::new(ForkRefused::Exists)), 409);
+        let other = std::io::Error::other("the nodes did not answer");
+        assert_eq!(of(Error::new(other)), 503);
     }
 
     /// Why: a client may name the start of a stream as the reference server writes it (all

@@ -121,6 +121,7 @@ conventions built on owned streams):
 | Part | Tool | Why this tool | Where |
 |---|---|---|---|
 | E3: the `otel_traces` export kind (the gateway's stored spans, now with their resource and `version: 2`, partitioned by `service_name` and the hour, sorted by start, a Bloom filter on `trace_id`), and the events the gateway stores encoded exported decoded | proptest, model test, acceptance | `spans_export_as_an_otel_traces_table` stores its spans encoded, as the gateway does, and a class without `extents` is refused; `otlp::props::a_span_s_resource_reaches_its_stored_event` (gateway). `a_class_without_extents_exports_the_events_the_gateway_stored_encoded` and `props::an_encoded_event_says_so_and_a_plain_one_does_not`: a log is decoded when its events carry the codec's head, whatever its class. `features/export-cluster.feature`: OTLP spans queried by DuckDB by trace id and service; the gateway scenario reads the events back as sent. Not verified: the OTLP scenario's SDK and DuckDB run in CI only (a stand-in OTLP/JSON exporter showed the table's rows and partitions locally) | `export::model_export`, `otlp::props`, `features/export-cluster.feature` |
+| E4: all of a trace in the gateway. `POST /v1/traces` keeps every span attribute, its events and links (the nine GenAI attributes `KEPT` were the only ones), and `POST /v1/logs` takes OTLP log records (protobuf or JSON, gzip), each in its trace's stream (its conversation's if it names one itself, as the SDKs do not), joined to its span by its trace and span ids (an all-zero id is none). A span keeps `MAX_EVENTS` events and as many links, the rest dropped and counted (`droppedEventsCount`, `droppedLinksCount`), and a request decodes to `MAX_VALUES` values at most (an earlier change's review). A stored record is version 3 (`span_json`, `log_json`; versions 1 and 2 still read): the GenAI attributes of `TYPED` as fields, every other attribute within `MAX_ATTRIBUTES` (a span's own, its events' and links' together; past it dropped and counted in `droppedAttributesCount`), message content from every source (`Content`: `gen_ai.{input,output}.messages` as a string or an array, the message, choice and operation-details events of a span or a log record, `gen_ai.prompt`/`gen_ai.completion` and their indexed form) as one list in and one out, stored there alone, what it came with kept where it came (an event of content with its time and other attributes, a log body's other keys); the resource one copy per request group within `MAX_RESOURCES` (an earlier change's review). The `otel_traces` table's columns carry it: `span_attributes` and `resource_attributes` as Parquet maps (`Kind::Map`), the GenAI fields typed (by `Source::Otlp`, from a version-3 field or a version-1/2 attribute), messages, events and links as JSON, a log record's signal, time, severity, event and body | proptest (round-trips), model test at the code, Kani, acceptance | `otlp::props::json_and_protobuf_decode_to_the_same_spans` (every attribute, event and link, either encoding), `log_records_decode_the_same_from_json_and_protobuf` (and a cut request refused or whole), `messages_from_each_source_are_stored_as_one_list_in_and_one_out` (seven sources, each through both encodings: the same messages, the content not kept again where it came from), `content_of_no_known_shape_is_kept_where_it_was_sent`, `the_genai_attributes_are_fields_of_their_own_and_every_other_attribute_is_kept`, `a_span_s_attributes_past_their_cap_are_dropped_and_counted` (to the byte), `a_log_record_or_link_of_bad_ids_is_not_taken`, `a_span_s_events_and_links_past_their_bound_are_dropped_and_counted` (to 300 of each, either encoding), `a_request_of_more_values_than_its_bound_is_refused` (at the bound and one past), `an_id_of_zeros_is_none`; `otlp::proofs::an_id_that_may_be_none_is_none_its_length_or_refused` (Kani: every length to 17 bytes, all zeros none); `otlp::model::an_exporter_s_log_records_fill_their_streams_once` (door and node: a lost answer's retry stores none twice, a record of no trace in `partialSuccess`); `export::props::a_parquet_file_round_trips_and_a_cut_one_is_refused` (with a map column: null, empty, null values), `a_span_s_attribute_is_taken_by_its_key` (version 3's fields), `spans_export_as_an_otel_traces_table` (versions 1, 2 and 3 and a log record in one table), `an_otel_traces_table_made_before_e4_is_refused_by_name`. `features/otlp.feature`: the Python SDK's span with more attributes, an event and a link, and its log record (no conversation of its own, as the SDK writes it), through a network that loses every second answer, each once, the span in the conversation's stream and the log record in its trace's, found by the span's id; `features/export-cluster.feature`: the same read by DuckDB from the `otel_traces` table (map, typed, JSON columns) | A call's messages are its span's and its log records' (joined by `spanId`): a log record is its own event, as spans and log records are exported apart. A log record of no trace and no conversation is not stored. Not verified: the whole decoder under Kani (as before: the parts every byte goes through are proved, `varint`, `fields`, `maybe_id`); an E3 table (`span_attributes` a string) is refused by name, not migrated; OTLP/JSON is parsed whole before `MAX_VALUES` counts it (serde_json's tree). Review of an earlier change found events and links unbounded (a span of a million took 1.6 GB), no bound on a request's decoded values, the content events' other attributes and times dropped with their content, the promise of a log record beside its span that the SDKs do not keep (the scenario's script had given it the conversation), an all-zero id taken for a trace, and an E3 table refused as any mismatch: each has its test above, all failing first but the scenario's (the routing was already the trace's: the promise and the script were wrong). The log records' decoders were written with their tests, which passed at once; the route's model test failed first (no stored log record) | `otlp::props`, `otlp::props_route`, `otlp::proofs`, `otlp::model`, `export::props`, `export::model_export`, `features/otlp.feature`, `features/export-cluster.feature` |
 | The HTTP door's check of a stranger's encoded event (`extents::check`) | Kani | Every byte pattern of up to 16 bytes and any sequence: it never panics, ends, and takes only an event of this version of at least its smallest form | `#[cfg(kani)] mod proofs` in `clients/codec/src/lib.rs` |
 | A2A tasks over streams: a message makes one task, a write is decided on the task as read and lands at the sequence number the read ended at, the inbox after the task (modelled before it is built) | `icecore-models` (`A2aTasks`), proptest, model tests | A client's retries, crashes between the two writes, a worker and a cancel deciding on the same read: interleavings | `private:crates/models/src/a2a.rs`; `a2a::props`, `a2a::model` in `crates/gateway/src/a2a.rs` |
 | The OTLP door's protobuf decoder of an exporter's spans (`otlp::decode_protobuf`) | Kani, proptest | Every byte pattern: of up to 10 bytes, `varint` reads what a reference reads; of up to 8, `fields` never panics and takes no byte past the message. Every byte the decoder reads goes through these two; what it makes of them, and longer inputs, are the props below | `#[cfg(kani)] mod proofs` in `crates/gateway/src/otlp.rs` |
@@ -2077,20 +2078,25 @@ than the clock, `PCAP` holding all the tier gate keeps (the Tiered model's).
 
 ## OTLP ingest of GenAI traces: `otlp::props`, `props_route`, `model`, `private:crates/models/src/otlp.rs`
 
-`POST /v1/traces` (`crates/gateway/src/otlp.rs`, IDEAS #9) decodes an exporter's
-spans, stores each as one event of its conversation's stream (or its trace's) through
-`Http::append_as`, and remembers the spans it stored so that a retry stores none twice.
+`POST /v1/traces` and `POST /v1/logs` (`crates/gateway/src/otlp.rs`, IDEAS #9, an earlier change E4) decode
+an exporter's spans and log records, store each as one event of its conversation's stream (or
+its trace's) through `Http::append_as`, and remember the records they stored so that a retry
+stores none twice (a log record, which has no id, by its stream and stored bytes). The retry
+protocol is the spans' (`OtlpRetry`, below): a log record is another record to it.
 
 | Property | Check | Bound |
 |---|---|---|
-| JSON and protobuf decode to the same spans, the GenAI attributes of `KEPT` and no others (ids hex or bytes, 64-bit numbers as strings or numbers, values nested 3 deep) | `otlp::props::json_and_protobuf_decode_to_the_same_spans` (an encoder of each, written from the `.proto`s) | 256 cases |
+| JSON and protobuf decode to the same spans, every attribute, event and link (ids hex or bytes, 64-bit numbers as strings or numbers, values nested 3 deep), and to the same log records (an earlier change E4) | `otlp::props::json_and_protobuf_decode_to_the_same_spans`, `log_records_decode_the_same_from_json_and_protobuf` (an encoder of each, written from the `.proto`s) | 256 cases |
+| What is stored of a span or a log record (version 3): the GenAI fields typed, every other attribute within `MAX_ATTRIBUTES`, the messages from each of seven sources as one list in and one out, stored there alone, what they came with kept where it came (an earlier change's review) | `otlp::props::messages_from_each_source_...`, `the_genai_attributes_...`, `a_span_s_attributes_past_their_cap_...`, `content_of_no_known_shape_...`, `props_route::a_span_is_stored_as_json_with_all_it_was_sent`, `a_log_record_is_stored_in_its_trace_s_stream_with_its_ids` | 256 cases; by example |
+| A span keeps `MAX_EVENTS` events and as many links, the rest dropped and counted with its SDK's counts; a request of more than `MAX_VALUES` values is refused (413), of `MAX_VALUES` taken; an all-zero id is none (an earlier change's review) | `otlp::props::a_span_s_events_and_links_past_their_bound_...`, `a_request_of_more_values_than_its_bound_is_refused`, `an_id_of_zeros_is_none` | 256 cases to 300 each; by example |
 | A request cut anywhere is refused, or (protobuf, cut between resource spans) holds only whole spans that were sent; JSON cut anywhere is refused | `otlp::props::a_cut_request_is_refused_...` | 256 cases |
 | Any bytes, and a byte changed anywhere in a request, never panic either decoder; a known field of the wrong wire type, a group, field 0 or past 2^29 - 1, a varint past 64 bits, values nested past `MAX_DEPTH` (arrays and maps), more than `MAX_SPANS` spans are refused; a span whose ids are of the wrong length, not hex or signed is not taken and the others are | `otlp::props` | 256 cases; by example |
-| `varint` reads what a reference reads; `fields` never panics and takes no byte past the message | Kani, `otlp::proofs` | every pattern of up to 10 and 8 bytes |
+| `varint` reads what a reference reads; `fields` never panics and takes no byte past the message; `maybe_id` (a log record's ids) is none, its length, or refused | Kani, `otlp::proofs` | every pattern of up to 10, 8 and 17 bytes |
 | Where a span goes (a conversation id of `[A-Za-z0-9._~-]` alone, else not taken), what is stored of it, the answer in the request's encoding (`{}`, nothing, or `partialSuccess`), gzip of any number of members within its bound | `otlp::props_route` | by example; 256 cases (gzip) |
 | The door's memory of spans is a window of the latest each tenant stored, against a list of every span stored; one tenant's spans push none of another's out | `otlp::props_route::the_door_s_memory_of_spans_...`, `..._do_not_push_another_s_out_...` | 256 runs of 60 steps; by example |
 | Through the door and one node over loopback: spans fill their streams once after a lost answer, a 503 to retry, and a retry while the first try stores; bad data 400 (a `google.rpc.Status` for a protobuf request), encodings it does not speak 415, a token that does not write 403, a body past the bound (said or inflated) 413, a chunked body taken; a span no stream takes is `partialSuccess` and the others are stored. A compressed request is held among the door's requests in flight as what it may inflate to, all of a request's room until its spans are stored, and the store stops at its deadline between two spans, 503 for the rest | `otlp::model` | one run each |
-| The OpenTelemetry Python SDK's exporter (protobuf, gzip) through a network that loses every fourth answer (at least one lost, asserted), the node the gateway writes to first killed mid-way: each span once, with its GenAI attributes and no others; the same once the node is back | `features/otlp.feature` | 200 spans |
+| The OpenTelemetry Python SDK's exporter (protobuf, gzip) through a network that loses every fourth answer (at least one lost, asserted), the node the gateway writes to first killed mid-way: each span once, with its GenAI fields, every other attribute and its messages; the same once the node is back. A span with more attributes, an event and a link, and a log record of its reply, through a network that loses every second answer: each once, the log record (no conversation of its own) in its trace's stream, found by its span's id, its reply as a message out | `features/otlp.feature` | 200 spans; one call |
+| Through the door and one node: log records fill their conversation's or trace's stream once after a lost answer; one of no trace is `partialSuccess` (`rejectedLogRecords`) | `otlp::model::an_exporter_s_log_records_fill_their_streams_once` | one run |
 
 The protocol is `private:crates/models/src/otlp.rs` (`OtlpRetry`): an exporter's tries, lost answers
 and give-ups against `Seen`. `MC_otlp` keeps `StoredOnce` and `AckedIsStored`; each rule off
@@ -3233,6 +3239,22 @@ lists.
 | Deadline | `MC_archive_no_deadline` | Sound | a node goes by its look after its heartbeat went stale, while another took over and pruned |
 | TornNamed | `archive/MC_archive_torn_unnamed` | Listed | a restore leaves an object cut short (its size not its name's) out of the log's names: the newest chunk cut short lowers where the log ends, the only one hides the log, and a strict restore says it restored all (finding 7) |
 | Bound | `MC_archive_no_bound` (under Caching) | Synced | under write caching a pass puts a batch written after its sync: the archive holds what a crash before the deferred fsync takes back from the node |
+| Settle | `MC_archive_leave_unsettled` | NoResurrect | a node that drains (SIGTERM, Leave) removes its heartbeat with a put still in flight: the next node takes over at once and prunes or removes, and the late put lands under it |
+
+Leave (added before the code: the config with Settle off ran with no violation, 173,539,880
+states, until Leave was a step): a node that drains stops and removes its heartbeat, so the
+next node of the list takes over at its next Beat rather than at Expire. It is Crash with the
+heartbeat gone; with Settle (the node leaves only once no put of its is in flight) every
+invariant holds, `MC_archive` with Leave at 18,391,176 states (65 s), `MC_archive_caching` at
+30,256,656; the PR configs all pass (`icecore-models -- pr`, 514 cases). At the code,
+`Archive::leave` takes the lock each pass holds for its whole length (`Archive::pass`), so
+the pass in flight ends first and none begins after, then removes the heartbeat and clears the
+look the export goes by (`archive::model::a_node_that_drains_hands_its_streams_on_at_the_next_look`,
+failed first: the drain did not wait for the pass); `features/drain.feature` has the archiver
+sent SIGTERM under a 60 s takeover bound and another node taking over within 20 s. The export
+needs no rule of its own: in `ExportTakeover` the lease is not a safety rule (any node may
+export at any time), and a drain only moves it sooner. A call that timed out may still land
+after the node left, as after any lapse: the Deadline rule's assumption, unchanged.
 
 `MC_archive_per_pass` (`\* expect: Fresh`) keeps the trace of a node that puts by a
 look that no longer holds (another came, and waits for it): the overlap of a takeover,
@@ -4143,6 +4165,57 @@ Community node for want of something the edition boundary promises.
 Enterprise crates alone (`private:crates/cluster` but its scenarios, its `Cargo.toml` and
 `src/history.rs`, which the steps use); the Community
 build's unit tests still run, as a change there can break them (`community` in its self-check).
+
+## A node's drain on SIGTERM: `node::model_drain`, the cluster's `node::model_drain`, `Archive`'s Leave
+
+SIGTERM drains a node: it takes no connection and no request more, answers each request
+it took before that request's connection closes, hands its streams' archive and export on, and
+exits 0, `drain_timeout_ms` (10 s) after the signal at the latest; a second SIGTERM, and the
+first while the node recovers, end it at once (icecore-node's `sigterm`). What is checked:
+
+- `node::model_drain::every_request_taken_before_a_drain_is_answered_before_its_connection_closes`
+  (proptest, 1 to 4 appends held in the log's fsync when the drain begins): a connection after
+  the drain began is refused, the drain does not end while they are held, each is answered
+  acknowledged, a frame sent after the drain began is not taken, and the connection ends at the
+  end of a frame (the node reads and lets go what the client sent since, so the socket is not
+  reset with answers unsent). It failed first on the stub drain (a connection was taken).
+- `node::model_drain::a_drain_whose_log_does_not_sync_says_so` (failed first: the drain logged
+  the failed sync and said it had drained): the drain's last step syncs the log, and a sync that
+  fails is a storage fault, `run` says false and the process exits 70, as at any other fault;
+  the metrics port closes with the rest (`a_client_that_reads_its_answer_after_the_drain_gets_it_whole`).
+- The cluster's `node::model_drain::a_node_told_to_stop_drains_and_its_run_says_so`: `Node::run`
+  drains on `stop` and says so (true), where a storage fault says false
+  (`a_node_run_returns_once_its_storage_faults`, now checking false). A heartbeat the store
+  will not remove is left to lapse, and the drain goes on
+  (`archive::model::a_node_whose_heartbeat_is_not_removed_still_drains`).
+- The archive's handover: the Archive model's Leave and Settle, above, and
+  `archive::model::a_node_that_drains_hands_its_streams_on_at_the_next_look`.
+- `features/drain.feature` on real processes: a client's 3000 appends back to back with SIGTERM
+  sent after 200 acknowledgements (every answer an acknowledgement, the connection closed at a
+  frame's end, the other two nodes holding exactly what was acknowledged: none lost, none stored
+  and left unanswered); the archiver sent SIGTERM under a 60 s takeover bound, taken over within
+  20 s; a client that reads no answer holding the drain until a 3 s deadline and no longer; and
+  a second SIGTERM; the control plane's leader held in its drain past the lease, a tenant's key
+  still taken through each other node (failed first: refused, the followers' copies lapsed); and
+  a deferred fsync that fails during a drain held to its deadline, the node exiting 70 (failed
+  first: 0). `features/stop.feature` and the SIGTERM-in-recovery scenario still hold.
+- The control plane (an earlier change's review): a draining node's peers no longer reach it (its inbound
+  connections close) while its own heartbeats go on, so a leader that drained kept its
+  followers from both reaching it and electing another, and a lease later every node refused
+  every tenant's key. `Consensus::leave` hands the leadership to another voter (`handoff`),
+  waits a quarter of a lease at most for another to lead, and stops the node's part
+  (`props_control::a_leader_that_drains_hands_the_control_plane_on`, failed first: a command
+  through a follower unanswered, "peer marked down"; it is answered within half a lease, and
+  each follower's copy stays confirmed).
+
+Not verified: the signal thread itself (`sigterm.rs`, process setup outside the gate: the
+acceptance scenarios alone); a connection that has not sent its hello (or finished its TLS
+handshake) holds the drain up to its 5 s bound, inside the deadline; a node holds no owned
+stream's owner (its clients and the gateway do), so it has none to hand on: an owner's requests
+in flight are answered as any other's. The control plane's hand-off is not modelled in
+`private:crates/models`: it is the library's own leader transfer (openraft's `transfer_leader`), with
+the election timer as the fallback, as `clear_local`'s hand-off; the signal thread's exit
+status at the deadline (70 on a storage fault) is checked by the acceptance scenario alone.
 
 ## Not verified, and why
 
