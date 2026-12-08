@@ -21,7 +21,7 @@ fn meta(i: u64) -> Meta {
         key: format!("log-{}", i % 3).into_bytes(),
         first_seq: i,
         count: 1,
-        tag: i as u32,
+        tag: i,
         time_ms: 1_000 + i,
         accept_ms: 1_000 + i,
     }
@@ -1378,7 +1378,7 @@ fn interior_damage_far_from_the_end_of_a_large_segment_fails_closed() {
     ));
 }
 
-/// Rewrites an index file's body (header, then 40-byte entries by LSN) under a fixed CRC.
+/// Rewrites an index file's body (header, then its entries by LSN) under a fixed CRC.
 fn rewrite_index(path: &Path, f: impl FnOnce(&mut Vec<u8>)) {
     let b = std::fs::read(path).unwrap();
     let mut body = b[..b.len() - 4].to_vec();
@@ -1398,9 +1398,10 @@ fn an_index_pointing_at_the_wrong_record_is_caught_on_read() {
     let idx = segment_files(d.path())[0].with_extension("idx");
     // swap the offsets of records 0 and 1
     rewrite_index(&idx, |b| {
-        let (x, y) = (b[40..48].to_vec(), b[80..88].to_vec());
+        // (entries of 52 bytes, an index of version 4's, after its 40-byte header)
+        let (x, y) = (b[40..48].to_vec(), b[92..100].to_vec());
         b[40..48].copy_from_slice(&y);
-        b[80..88].copy_from_slice(&x);
+        b[92..100].copy_from_slice(&x);
     });
     let log = Log::open(cfg(d.path(), 64 * KB)).unwrap();
     assert_eq!(
@@ -2292,7 +2293,7 @@ mod props_caching_crash {
                 torn[80] ^= 0xff;
                 patch(&active, x, &torn);
                 let bound = Log::unsynced_bound(&c());
-                let last = x + bound - record::HEADER as u64 + past;
+                let last = x + bound - record::HEADER.next_multiple_of(8) as u64 + past;
                 let at = [(x + 1024, lsn + 1), (last, lsn + 2)];
                 for &(at, l) in &at[usize::from(!between)..] {
                     let mut r = vec![];
@@ -2481,7 +2482,8 @@ fn under_write_caching_the_unsynced_bound_is_exact_to_the_last_record_written() 
         patch(&active, x, &torn);
         let bound = Log::unsynced_bound(&c());
         let first = x + 1024;
-        let second = x + bound - record::HEADER as u64 + past;
+        // (records start 8-byte aligned)
+        let second = x + bound - record::HEADER.next_multiple_of(8) as u64 + past;
         for (at, l) in [(first, lsn + 1), (second, lsn + 2)] {
             let mut r = vec![];
             record::encode(&mut r, generation, at, l, &meta(l), &[2; 100]);
@@ -2736,7 +2738,7 @@ mod model {
                                 key: format!("k{k}").into_bytes(),
                                 first_seq: u64::MAX - i,
                                 count: 1,
-                                tag: i as u32,
+                                tag: i,
                                 time_ms: m.time,
                                 accept_ms: m.time,
                             };
@@ -3581,7 +3583,7 @@ mod props_by_key_from {
                     key: format!("k{k}").into_bytes(),
                     first_seq,
                     count,
-                    tag: count,
+                    tag: count as u64,
                     time_ms: first_seq,
                     accept_ms: first_seq,
                 };
@@ -3633,7 +3635,7 @@ mod props_by_key_from {
                 key: b"edge".to_vec(),
                 first_seq,
                 count,
-                tag: count,
+                tag: count as u64,
                 time_ms: first_seq,
                 accept_ms: first_seq,
             };

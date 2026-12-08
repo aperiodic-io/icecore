@@ -11,9 +11,10 @@
 //! (`effective_window_s` reports it).
 //!
 //! An id is its 64-bit digest and nothing else: two ids whose digests are equal within the
-//! window are one (a new id collides with probability about n / 2^64 against n kept), and the
-//! seed is the stream's name, so the digest is not adversary-resistant: a producer that chooses
-//! ids can drop another's event (site/docs platform/guarantees.md, Non-guarantees).
+//! window are one (a new id collides with probability about n / 2^64 against n kept). The seed
+//! is the stream's name hashed by the node's secret (`secret`), so no producer can craft
+//! two ids of one digest. Two nodes' digests of one id differ: a chance collision may drop an
+//! event on one node and not on another (n / 2^64), and a digest means nothing off its node.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -60,6 +61,15 @@ pub struct Streams {
     k: usize,
     max_entries: usize,
     by_stream: std::collections::HashMap<String, Dedup>,
+    /// `dedup_max_total_entries`: the ids every stream keeps, at most (`capped`).
+    max_total: usize,
+    /// What they keep (`len`), kept as they change: a sum over the streams per check would
+    /// be a walk of every stream per batch.
+    total: usize,
+    /// The second a squeeze last found nothing older to take, and the passes it made: past
+    /// the cap within one second nothing more can go, so it does not walk every id again.
+    squeezed_s: Option<u64>,
+    squeezes: u64,
 }
 
 impl Streams {
@@ -69,7 +79,17 @@ impl Streams {
             k,
             max_entries,
             by_stream: Default::default(),
+            max_total: usize::MAX,
+            total: 0,
+            squeezed_s: None,
+            squeezes: 0,
         }
+    }
+
+    /// At most `max_total` ids across the streams: past it every stream's oldest quarter goes.
+    pub fn capped(mut self, max_total: usize) -> Streams {
+        self.max_total = max_total;
+        self
     }
 
     fn of(&mut self, stream: &str) -> &mut Dedup {
@@ -83,17 +103,54 @@ impl Streams {
     }
 
     pub fn check(&mut self, stream: &str, digests: &[u64], now_s: u64, dup: &mut Vec<bool>) {
-        self.of(stream).check(digests, now_s, dup)
+        self.counted(stream, now_s, |d| d.check(digests, now_s, dup))
     }
 
     pub fn record(&mut self, stream: &str, digests: &[u64], now_s: u64) {
-        self.of(stream).record(digests, now_s)
+        self.counted(stream, now_s, |d| d.record(digests, now_s))
+    }
+
+    /// `f` on the stream's index, its change counted in `total`, then the cross-stream cap: past
+    /// it every stream's oldest quarter goes, again until the ids are within it or what is left
+    /// is the current second's (soft there, as each stream's cap is).
+    fn counted(&mut self, stream: &str, now_s: u64, f: impl FnOnce(&mut Dedup)) {
+        let d = self.of(stream);
+        let before = d.len();
+        f(d);
+        let after = d.len();
+        self.total = self.total + after - before;
+        while self.total > self.max_total && self.squeezed_s != Some(now_s) {
+            self.squeezes += 1;
+            let mut old = false;
+            for d in self.by_stream.values_mut() {
+                old |= d.squeeze(now_s);
+            }
+            self.total = self.len();
+            if !old {
+                // Limitation: one second's ids are kept past the cap (as each stream's cap
+                // does); a restart's rebuild records its window in one or two seconds, so its
+                // ids are bounded by the window, not the cap, until the clock moves on
+                self.squeezed_s = Some(now_s);
+            }
+        }
+    }
+
+    /// Forgets these ids of the stream: the batch that claimed them lies past a gap of an
+    /// older epoch of its writer and is never read (the DedupGap model's `release`).
+    pub fn release(&mut self, stream: &str, digests: &[u64]) {
+        if let Some(d) = self.by_stream.get_mut(stream) {
+            let before = d.len();
+            d.release(digests);
+            self.total -= before - d.len();
+        }
     }
 
     /// Forgets the stream's ids (it was deleted: an event of the new stream of its name is no
     /// duplicate of one of the old).
     pub fn forget(&mut self, stream: &str) {
-        self.by_stream.remove(stream);
+        if let Some(d) = self.by_stream.remove(stream) {
+            self.total -= d.len();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -137,6 +194,7 @@ impl Streams {
         let w = self.window_s;
         self.by_stream.retain(|_, d| d.last_s + w >= now_s);
         self.by_stream.shrink_to_fit(); // the map keeps its capacity otherwise
+        self.total = self.len();
     }
 
     /// The shortest window any stream remembers now.
@@ -154,8 +212,33 @@ pub fn digest(stream_seed: u64, key: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(key, stream_seed)
 }
 
+/// A stream's seed on this node: its name hashed by the node's secret.
 pub fn stream_seed(stream: &str) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(stream.as_bytes())
+    stream_seed_by(secret(), stream)
+}
+
+/// A stream's seed under `secret`.
+pub fn stream_seed_by(secret: u64, stream: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64_with_seed(stream.as_bytes(), secret)
+}
+
+static SECRET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// This node's dedup secret: drawn at random at its start, held in memory and nowhere else (the
+/// Seed model's `secret`). Every digest of a dedup id stays in this node's memory (a replica
+/// and a repair record a batch's ids by their own digests of its keys, the window is rebuilt from
+/// the log at each start), so no other node needs it, and no producer can compute it. A feature
+/// that sends or stores a digest needs a seed shared instead (spec/README.md, Not verified).
+pub fn secret() -> u64 {
+    use std::hash::BuildHasher;
+    *SECRET.get_or_init(|| std::hash::RandomState::new().hash_one(0u8))
+}
+
+/// Tests: `secret` is `s` from here, if none was drawn yet (one process holds one, whatever
+/// nodes it opens). Whether it was set.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fix_secret(s: u64) -> bool {
+    SECRET.set(s).is_ok()
 }
 
 impl Dedup {
@@ -193,6 +276,28 @@ impl Dedup {
         let oldest = self.rel(self.oldest_s);
         self.seen.retain(|_, t| *t > oldest); // (kept as second + 1)
         self.swept_s = now_s;
+    }
+
+    /// The cross-stream cap (`Streams::capped`): the oldest quarter of what it keeps goes, as
+    /// at its own cap (the current second's never). Whether it kept anything older than now.
+    fn squeeze(&mut self, now_s: u64) -> bool {
+        self.oldest_s = self.oldest_s.max(now_s.saturating_sub(self.window_s));
+        if self.oldest_s < now_s {
+            self.oldest_s += ((now_s - self.oldest_s) / 4).max(1);
+        }
+        let oldest = self.rel(self.oldest_s);
+        self.seen.retain(|_, t| *t > oldest); // (kept as second + 1)
+        self.pending.retain(|e| e.1 >= oldest);
+        // what the cap takes is given back: a map keeps its capacity otherwise, and the
+        // streams' emptied maps held what the cap was to bound (4,000 streams of 2,000 ids:
+        // 240 MB of slots for no id)
+        if self.seen.len() < self.seen.capacity() / 4 {
+            self.seen.shrink_to_fit();
+        }
+        if self.pending.len() < self.pending.capacity() / 4 {
+            self.pending.shrink_to_fit();
+        }
+        self.oldest_s < now_s
     }
 
     /// For each digest in order: was it seen within the window (a duplicate)? New ones are
@@ -243,6 +348,15 @@ impl Dedup {
             }
         }
         self.pending.extend(digests.iter().map(|&h| (h, now)));
+    }
+
+    fn release(&mut self, digests: &[u64]) {
+        for h in digests {
+            self.seen.remove(h);
+        }
+        // Limitation: a scan of what a replica recorded per release, rare (a writer's new epoch
+        // over a stranded batch); index `pending` if releases turn up in a profile
+        self.pending.retain(|(h, _)| !digests.contains(h));
     }
 
     /// A second as `seen` and `pending` keep it: past the index's first (`started_s`), so a
@@ -621,6 +735,131 @@ mod model {
         }
     }
 
+    proptest! {
+        /// Why: `dedup_max_entries` bounds one stream, and a node with dedup on held ids for
+        /// every stream it took within the window: unbounded across streams (docs/MEMORY.md).
+        /// Past `dedup_max_total_entries` every stream's oldest quarter goes, as one stream's
+        /// at its own cap (the windows shorten, memory does not grow): the count it keeps is
+        /// exact, the ids it keeps stay within the cap but for the current second's (the soft
+        /// edge each stream's cap has), and no id is ever claimed a duplicate it was not.
+        #[test]
+        fn past_the_cross_stream_cap_every_stream_s_window_shortens_and_none_lies(
+            total in 1usize..24,
+            ops in prop::collection::vec((0usize..4, ops()), 1..6),
+        ) {
+            let mut s = Streams::new(30, 3, 1 << 20).capped(total);
+            let mut last: HashMap<(usize, u64), u64> = HashMap::new();
+            let (mut now, mut dup) = (100, vec![]);
+            let names = ["a", "b", "c", "d"];
+            for (st, ops) in ops {
+                for op in ops {
+                    match op.clone() {
+                        Op::Check(ids) => {
+                            s.check(names[st], &ids, now, &mut dup);
+                            for (&h, &got) in ids.iter().zip(&dup) {
+                                let within = last.get(&(st, h)).is_some_and(|&t| t + 30 >= now);
+                                prop_assert!(!got || within, "id {} of {} claimed at {}", h, st, now);
+                                if !got {
+                                    last.insert((st, h), now);
+                                }
+                            }
+                        }
+                        Op::Record(ids) => {
+                            s.record(names[st], &ids, now);
+                            for h in ids {
+                                last.insert((st, h), now);
+                            }
+                        }
+                        Op::Tick(t) => now += t,
+                    }
+                    prop_assert_eq!(s.total, s.len(), "the count it keeps");
+                    // (as of the last check or record: the cap is kept as ids come)
+                    if s.len() > total && !matches!(op, Op::Tick(_)) {
+                        let rel = |d: &Dedup| d.rel(now);
+                        for d in s.by_stream.values() {
+                            prop_assert!(d.seen.values().all(|&t| t == rel(d) + 1), "only this second's past the cap");
+                            prop_assert!(d.pending.iter().all(|e| e.1 == rel(d)));
+                        }
+                    }
+                }
+            }
+            s.forget("a");
+            prop_assert_eq!(s.total, s.len());
+            s.sweep(now + 31);
+            prop_assert_eq!(s.total, 0);
+        }
+
+        /// Why (DedupGap's `release`): the ids of a batch stranded past a gap leave the
+        /// window, no duplicates from then; the stream's others stay duplicates and expire with
+        /// the window as before, and the count the cap keeps stays exact.
+        #[test]
+        fn released_ids_leave_the_window_and_the_rest_expire_as_before(
+            ids in prop::collection::hash_set(0u64..64, 1..12),
+            cut in 0usize..12,
+        ) {
+            let ids: Vec<u64> = ids.into_iter().collect();
+            let (gone, kept) = ids.split_at(cut.min(ids.len()));
+            let mut s = Streams::new(30, 3, 1 << 20);
+            s.record("a", &ids, 100);
+            s.release("a", gone);
+            prop_assert_eq!(s.total, s.len(), "the count it keeps");
+            let mut dup = vec![];
+            s.check("a", &ids, 101, &mut dup);
+            for (h, &got) in ids.iter().zip(&dup) {
+                prop_assert_eq!(got, kept.contains(h), "id {}", h);
+            }
+            s.sweep(101 + 31);
+            prop_assert_eq!((s.total, s.len()), (0, 0));
+        }
+    }
+
+    /// Why: the cap bounds memory, not only a count. A stream's map keeps its capacity when
+    /// entries go, so a cap that emptied 4,000 streams' maps of 2,000 ids each left 240 MB of
+    /// slots for no id (the `@memory` scenario of dedup ids on many streams): a map the cap
+    /// squeezes gives its room back.
+    #[test]
+    fn what_the_cross_stream_cap_takes_it_gives_back() {
+        let mut s = Streams::new(600, 3, 1 << 20).capped(1000);
+        let mut dup = vec![];
+        for j in 0..100u64 {
+            let ids: Vec<u64> = (0..200).map(|i| j << 32 | i).collect();
+            match j % 2 {
+                // (a replica's recorded ids wait in a deque: its room is given back too)
+                0 => s.check(&format!("s{j}"), &ids, 100 + j, &mut dup),
+                _ => s.record(&format!("s{j}"), &ids, 100 + j),
+            }
+        }
+        assert!(s.len() <= 1000 + 200, "{}", s.len());
+        // (a map's `capacity` drops as its removed slots stay allocated, as tombstones: a map
+        // the cap emptied holds none only once it is shrunk)
+        let emptied = (s.by_stream.values()).filter(|d| d.is_empty()).count();
+        assert!(emptied >= 90, "{emptied} of 100 streams emptied");
+        for d in s.by_stream.values().filter(|d| d.is_empty()) {
+            assert_eq!(d.seen.capacity(), 0, "room held for no id");
+            assert_eq!(d.pending.capacity(), 0, "room held for no recorded id");
+        }
+    }
+
+    /// Why: the ids of the current second are never taken, so once they alone pass the cap a
+    /// squeeze takes nothing; each later batch of that second walked every id of every stream
+    /// again (a restart's rebuild, all in one second: quadratic, minutes at a 1.2M cap). A
+    /// second's squeezes stop once one finds nothing older.
+    #[test]
+    fn past_the_cap_within_one_second_a_squeeze_is_not_walked_again() {
+        let mut s = Streams::new(600, 3, 1 << 20).capped(100);
+        for j in 0..1000u64 {
+            s.record(&format!("s{}", j % 10), &[j], 500);
+        }
+        // (one call's passes close the gap by quarters, ~23 here; before: one a call after)
+        assert!(s.squeezes < 64, "{} squeezes in one second", s.squeezes);
+        s.record("s0", &[5000], 501);
+        assert!(
+            s.len() <= 101,
+            "the next second takes the last one's: {}",
+            s.len()
+        );
+    }
+
     fn run(window: u64, cap: usize, ops: Vec<Op>) -> Result<(), TestCaseError> {
         run_from(100, window, cap, ops)
     }
@@ -742,5 +981,44 @@ mod model {
         ) {
             run(window, cap, ops)?;
         }
+    }
+}
+
+/// The node's dedup secret (the Seed model in crates/models/src/seed.rs).
+#[cfg(test)]
+mod props_seed {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: an id's digest under a public seed (the stream's name) is anyone's to compute,
+        /// so a producer can craft two ids of one digest and drop another's event. A node
+        /// seeds every stream by a secret of its own, drawn at its start and never sent or
+        /// stored: two nodes (or two starts of one) hash the same id in the same stream
+        /// differently, one node hashes it the same every time (a retry is met), and none
+        /// hashes it as the stream's name alone would.
+        #[test]
+        fn two_nodes_hash_the_same_id_differently(
+            a in any::<u64>(),
+            b in any::<u64>(),
+            key in prop::collection::vec(any::<u8>(), 1..64),
+        ) {
+            prop_assume!(a != b);
+            let of = |secret| digest(stream_seed_by(secret, "acme/s"), &key);
+            prop_assert_eq!(of(a), of(a));
+            prop_assert_ne!(of(a), of(b));
+            prop_assert_eq!(stream_seed("acme/s"), stream_seed_by(secret(), "acme/s"));
+            prop_assert_ne!(stream_seed("acme/s"), xxhash_rust::xxh3::xxh3_64(b"acme/s"));
+            prop_assert_ne!(stream_seed("acme/s"), stream_seed("bolt/s"));
+        }
+    }
+
+    /// The test hook: a secret fixed before the node first draws one, and only then.
+    #[test]
+    fn a_secret_is_fixed_only_before_it_is_drawn() {
+        let fixed = fix_secret(7);
+        assert_eq!(secret() == 7, fixed);
+        assert!(!fix_secret(8));
+        assert_ne!(secret(), 8);
     }
 }

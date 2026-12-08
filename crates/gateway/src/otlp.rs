@@ -163,7 +163,8 @@ pub trait Record: Sized + Send + 'static {
     fn trace(&self) -> Option<[u8; 16]>;
     /// The event it is stored as.
     fn json(&self) -> Json;
-    /// Its name in `Seen`, stored to `stream` as `body`.
+    /// Its name in `Seen`, stored to `stream` as `body`: hashed by this process's secret
+    /// (`id_digest`), so an exporter that chooses ids crafts no record of another's name.
     fn digest(&self, stream: &str, body: &[u8]) -> u64;
 }
 
@@ -191,7 +192,7 @@ impl Record for Span {
     /// Its stream, trace id and span id: a retry of it is the same span whatever it holds.
     fn digest(&self, stream: &str, _: &[u8]) -> u64 {
         let key = [stream.as_bytes(), &[0], &self.trace_id, &self.span_id].concat();
-        xxhash_rust::xxh3::xxh3_64(&key)
+        icecore_wire::proto::id_digest(&key)
     }
 }
 
@@ -223,7 +224,7 @@ impl Record for Log {
     // ever sends one
     fn digest(&self, stream: &str, body: &[u8]) -> u64 {
         let key = [stream.as_bytes(), &[1], body].concat();
-        xxhash_rust::xxh3::xxh3_64(&key)
+        icecore_wire::proto::id_digest(&key)
     }
 }
 

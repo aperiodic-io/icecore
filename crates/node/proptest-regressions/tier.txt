@@ -9,3 +9,4 @@ cc 03a9c227ac168c7fc86ff3788b40e5d05f523f6f2307d09c0a474c296266d057 # shrinks to
 cc c9ebe7d2bf7a07737747cc73b58fb994954053e91e68fb719fd6edede7eabc70 # shrinks to ops = [Append(0, 1), Pass(false), Append(0, 1), Trim]
 cc 33c97f86936540443f7ede646d8f64113d1dfe2ba364b47fe916f30926c1aff6 # shrinks to ops = [Append(0, 1), Delete(0), Replace]
 cc 3a83c6b99b188ff168b9a9e53ff03e4cb981330add0933824c6a9a21853717a0 # shrinks to ops = [Append(1, 1), Replace, Append(1, 1), Racing(1)]
+cc c5ab858194da06a9461b172665d6ea16445691c876acd29dc237a4fcbf9f204a # shrinks to ops = [Append(0, 1), Trim]

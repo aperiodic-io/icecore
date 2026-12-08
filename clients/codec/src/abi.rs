@@ -195,7 +195,7 @@ mod props {
         // Why: the TypeScript and Python SDKs run this codec through the ABI, and their tests
         // check their bytes against this fixture. It must be what the Rust encoder makes of
         // the session (a format change shows here first), and decode back to the session.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixture.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/codec.json");
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let events = session();
         let mut enc = Encoder::new(Extents::default());

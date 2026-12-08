@@ -92,16 +92,55 @@ impl Error {
 
     /// A node refused an append (`Producer::sync`, `flush`): its batch is not stored, none of
     /// it, and the producer goes on in a new epoch of its writer without sending it again.
-    /// Its events are lost unless the caller sends them again. Any other error of an append
-    /// leaves its outcome unknown, and the producer sends the batch again at its next `flush`.
+    /// Its events are lost unless the caller sends them again. Past it, the batches the producer
+    /// had in flight in the same epoch are told refused too: stored or not, they lie past its
+    /// gap, never read. Send their events again under new dedup ids: a copy past the gap may
+    /// hold the old ones.
     pub fn append_refused(&self) -> bool {
         self.downcast_ref::<mesh::Refused>().is_some()
+    }
+
+    /// A batch whose outcome cannot be known, which the producer does not send again: refused
+    /// after an attempt whose outcome was unknown (that attempt may be stored), or sent after
+    /// such a batch in its epoch. Its events may be read once already, or never: sent again
+    /// they may be stored twice, and under their old dedup ids a node may drop them for a copy
+    /// no reader reads.
+    pub fn outcome_unknown(&self) -> bool {
+        self.downcast_ref::<OutcomeUnknown>().is_some()
+    }
+
+    /// The oldest batch's outcome unknown at its append deadline: the producer sends it again
+    /// in its place, the oldest still, and tells no ack of a batch after it before it settles.
+    pub fn still_in_flight(&self) -> bool {
+        self.downcast_ref::<StillInFlight>().is_some()
     }
 
     /// Why a fork was refused (`owned::fork`, `Client::fork`).
     #[cfg(feature = "agents")]
     pub fn fork_refused(&self) -> Option<&owned::ForkRefused> {
         self.downcast_ref()
+    }
+}
+
+/// `Error::outcome_unknown`.
+#[derive(Debug)]
+pub struct OutcomeUnknown(String);
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "append outcome unknown, not sent again: {}", self.0)
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
+/// `Error::still_in_flight`.
+#[derive(Debug)]
+pub struct StillInFlight;
+
+impl std::fmt::Display for StillInFlight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("append outcome unknown so far, sent again")
     }
 }
 
@@ -123,21 +162,27 @@ impl std::error::Error for Error {
     }
 }
 
-/// Batches a producer keeps waiting for their acks (the protocol POCs: pipelining 1.8x).
-pub const MAX_IN_FLIGHT: usize = 8;
+/// Batches a producer keeps waiting for their acks, within `MAX_IN_FLIGHT_BYTES`: one writer
+/// log's throughput is its window over the round trip, so a log of small batches keeps many
+/// (the Pipeline model in crates/models/src/client.rs takes any window).
+pub const MAX_IN_FLIGHT: usize = 128;
 
-/// A dedup id as it travels: its 8-byte xxh3 (an empty id stays empty: never deduplicated).
+/// Bytes of batches a producer keeps waiting for their acks (eight full batches).
+pub const MAX_IN_FLIGHT_BYTES: usize = 8 * MAX_BATCH_BYTES;
+
+/// A dedup id as it travels: itself, up to `proto::MAX_KEY` bytes (an empty id stays empty:
+/// never deduplicated), and a longer one its 16-byte xxh3.
 ///
-/// The broker knows an id only by this 64-bit digest (indexed seeded by the stream's name):
-/// two ids with the same digest within the window are one, and the later event is dropped. With
-/// n ids in a stream's window a new one collides with probability about n / 2^64. xxh3 is not
-/// keyed, so a producer that chooses ids can craft one that drops another producer's event:
-/// dedup ids are for producers trusted with the stream.
+/// Each node knows an id by a 64-bit digest, seeded by a secret of its own drawn at its start
+///: two ids with the same digest within the window are one, and the later event is
+/// dropped. With n ids in a stream's window a new one collides with probability about n / 2^64,
+/// and no producer can craft a collision without the node's secret. Limitation: an id past
+/// `MAX_KEY` is hashed here by a hash anyone computes; a cryptographic digest if ids that long
+/// come from producers not trusted with the stream.
 pub fn dedup_key(id: &[u8]) -> Vec<u8> {
-    if id.is_empty() {
-        vec![]
-    } else {
-        xxhash_rust::xxh3::xxh3_64(id).to_le_bytes().to_vec()
+    match id.len() <= proto::MAX_KEY {
+        true => id.to_vec(),
+        false => xxhash_rust::xxh3::xxh3_128(id).to_le_bytes().to_vec(),
     }
 }
 
@@ -368,8 +413,9 @@ impl Client {
             home: None,
             tries: Arc::new([]),
             moved: Default::default(),
-            in_flight: tokio::task::JoinSet::new(),
-            unsent: vec![],
+            in_flight: Default::default(),
+            flying_bytes: 0,
+            unsure: false,
             flying: Default::default(),
             dedups: false,
             compress: Some(BatchCodec::Zstd),
@@ -857,10 +903,73 @@ impl Client {
     }
 }
 
+#[cfg(test)]
+impl Producer {
+    /// A batch in flight of this epoch whose append is `task`.
+    fn fly(
+        &mut self,
+        ids: Vec<u64>,
+        bytes: &'static [u8],
+        retried: bool,
+        task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let bytes = Bytes::from_static(bytes);
+        self.flying.extend(&ids);
+        self.flying_bytes += bytes.len();
+        let epoch = self.log.epoch;
+        self.in_flight.push_back(Flight {
+            ids,
+            bytes,
+            epoch,
+            retried,
+            task,
+        });
+    }
+
+    /// `fly`, its outcome `r`.
+    fn fly_as(
+        &mut self,
+        ids: Vec<u64>,
+        bytes: &'static [u8],
+        retried: bool,
+        r: anyhow::Result<()>,
+    ) {
+        self.fly(ids, bytes, retried, tokio::spawn(async move { r }));
+    }
+}
+
+#[cfg(test)]
+fn refused_with(status: proto::AckStatus) -> anyhow::Result<()> {
+    Err(mesh::Refused(proto::Ack {
+        status,
+        copies: 0,
+        nodes: 0,
+        crc: 0,
+    })
+    .into())
+}
+
+/// A batch in flight: its dedup ids, its bytes and epoch, whether an attempt of it had its
+/// outcome unknown at its deadline (it is sent again), and its append.
+struct Flight {
+    ids: Vec<u64>,
+    bytes: Bytes,
+    epoch: u64,
+    retried: bool,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.task.abort(); // (a producer dropped leaves no append running for it)
+    }
+}
+
 /// Events of one writer log, appended in batches. A writer log is dense from sequence 0 within
 /// an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap until
-/// it fills. A producer never leaves one: a batch whose outcome is unknown is sent again
-/// as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
+/// it fills. A producer never leaves one behind an ack: a batch whose outcome is unknown
+/// is sent again as it was, in its place, and after one refused the producer goes on in a new
+/// epoch of its writer from 0, telling the younger batches of the old one refused.
 pub struct Producer {
     client: Client,
     log: LogId,
@@ -875,12 +984,13 @@ pub struct Producer {
     moved: Arc<std::sync::atomic::AtomicBool>,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
-    in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, anyhow::Result<()>)>,
+    in_flight: std::collections::VecDeque<Flight>,
     flying: std::collections::HashSet<u64>,
-    /// Batches whose outcome is unknown (their deadline passed), with their dedup ids: sent
-    /// again as they are, in order, before anything newer (a cursor reads a writer log
-    /// only as far as it goes on without a gap, so a log never skips a sequence of its own).
-    unsent: Vec<(Vec<u64>, Bytes)>,
+    /// The bytes of the batches in flight (`MAX_IN_FLIGHT_BYTES`).
+    flying_bytes: usize,
+    /// The epoch before this one ended at a batch whose outcome is unknown, not at a refused
+    /// one: its younger batches are told the same (the Pipeline model's `unsure`).
+    unsure: bool,
     dedups: bool,
     compress: Option<BatchCodec>,
     chunked: bool,
@@ -985,7 +1095,7 @@ impl Producer {
     }
 
     /// Buffers an event with its dedup id (a Redpanda dedup fork's `redpanda-dedup-key`; empty: never
-    /// deduplicated), sent as its 8-byte hash. `flush` sends it; flush when `is_full`.
+    /// deduplicated), sent as `dedup_key` says. `flush` sends it; flush when `is_full`.
     pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) {
         if self.open {
             return self.refuse("a message is open: commit or abort it first");
@@ -1098,52 +1208,104 @@ impl Producer {
 
     /// Waits until every batch sent so far is acknowledged (durable on `copies` nodes). An
     /// error that is `Error::append_refused` stored none of its batch, which is not sent
-    /// again: send its events again, or they are lost.
+    /// again: send its events again, or they are lost. One that is `Error::outcome_unknown`
+    /// may be stored, and is not sent again either; one that is `Error::still_in_flight` is
+    /// sent again in its place.
     pub async fn sync(&mut self) -> Result<()> {
         self.sync_().await.map_err(Error)
     }
 
     async fn sync_(&mut self) -> anyhow::Result<()> {
         self.flush_().await?;
-        while let Some(r) = self.in_flight.join_next().await {
-            self.acked(r?)?;
+        while !self.in_flight.is_empty() {
+            self.take_oldest().await?;
         }
         Ok(())
     }
 
-    /// An append's outcome, with the dedup ids its batch carried: they are in flight no
-    /// longer, whatever became of it. An extents producer whose append failed sends nothing
-    /// more. Another's batch whose outcome is unknown is sent again, as it is, at the next
-    /// `flush`; one refused (none of it stored) leaves its log a gap no batch fills, so the
-    /// producer goes on in a new epoch of its writer from sequence 0.
-    // Limitation: batches of the old epoch in flight when one is refused stay past its gap; a
-    // refusal of an SDK batch is the stream's (a token, a class), and refuses those too
-    fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, anyhow::Result<()>)) -> anyhow::Result<()> {
-        for id in &ids {
+    /// Waits for the oldest batch's outcome. Its dedup ids are in flight no longer, whatever
+    /// became of it. An extents producer whose append failed sends nothing more. Another's
+    /// batch whose outcome is unknown at its deadline is sent again in its place, the oldest
+    /// still (`StillInFlight`): no ack after it is told before it settles. A refused one leaves
+    /// its log a gap no batch fills: the producer goes on in a new epoch of its writer
+    /// from sequence 0, and the younger batches of the old one, stored or not past it and never
+    /// read, are told refused. A refusal after an attempt of the batch whose outcome was unknown
+    /// is no refusal (that attempt may be stored): `OutcomeUnknown`, for the younger too (the
+    /// Pipeline model in crates/models/src/client.rs, `oldest_first`, `fails_younger`,
+    /// `unsure`).
+    async fn take_oldest(&mut self) -> anyhow::Result<()> {
+        let extents = self.extents_on();
+        let f = self.in_flight.front_mut().expect("a batch in flight");
+        let r = match (&mut f.task).await {
+            Ok(r) => r,
+            // (a task that panicked: what it did is not known)
+            Err(e) => Err(anyhow::Error::new(e).context("an append's task failed")),
+        };
+        let (dead, b) = (f.epoch != self.log.epoch, f.bytes.clone());
+        // (what settles a batch: a refusal; a node of an older protocol, which was sent nothing
+        // and says so to every attempt; a task that panicked; nothing else does, and it is sent
+        // again in its place)
+        let nothing = |e: &anyhow::Error| {
+            e.downcast_ref::<mesh::Refused>().is_some() || e.root_cause().is::<proto::OldProtocol>()
+        };
+        let settles = |e: &anyhow::Error| nothing(e) || e.is::<tokio::task::JoinError>();
+        if let Err(e) = &r
+            && !settles(e)
+            && !dead
+            && !extents
+        {
+            // (in its place first an append that says it is to be sent again: a wait dropped
+            // while the next is spawned takes this one again, never the finished one)
+            let again = || Err(anyhow::anyhow!("not sent again yet"));
+            (f.task, f.retried) = (tokio::spawn(async move { again() }), true);
+            let task = self.spawn_append(b).await;
+            self.in_flight.front_mut().expect("a batch in flight").task = task;
+            return Err(r.unwrap_err().context(StillInFlight));
+        }
+        let f = self.in_flight.pop_front().expect("a batch in flight");
+        for id in &f.ids {
             self.flying.remove(id);
+        }
+        self.flying_bytes -= f.bytes.len();
+        if dead {
+            return Err(match self.unsure {
+                true => OutcomeUnknown("past a batch of its epoch whose outcome is unknown".into())
+                    .into(),
+                false => anyhow::Error::new(mesh::Refused(proto::Ack {
+                    status: proto::AckStatus::Rejected,
+                    copies: 0,
+                    nodes: 0,
+                    crc: 0,
+                }))
+                .context("past a refused batch of its epoch"),
+            });
         }
         let Err(e) = r else { return Ok(()) };
         if self.extents_on() {
             self.failed = Some(format!("{e:#}"));
             self.events.clear();
             self.bytes = 0;
-        } else if e.downcast_ref::<mesh::Refused>().is_some() {
-            self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
-            self.next_seq = 0;
-        } else {
-            self.unsent.push((ids, b));
         }
-        Err(e)
+        // (nothing of it stored, unless an attempt before was of an outcome unknown; a panicked
+        // task's may be: its outcome unknown for good, and past it the epoch may hold a gap. An
+        // extents producer's new epoch is never used: it sends nothing more)
+        self.unsure = !nothing(&e) || f.retried;
+        self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
+        self.next_seq = 0;
+        match self.unsure {
+            true => Err(OutcomeUnknown(format!("{e:#}")).into()),
+            false => Err(e),
+        }
     }
 
     pub fn is_full(&self) -> bool {
         self.events.len() >= MAX_BATCH_EVENTS || self.bytes >= MAX_BATCH_BYTES
     }
 
-    /// Sends the buffered events as one batch, keeping up to `MAX_IN_FLIGHT` batches waiting
-    /// for their acks (it waits for the oldest beyond that); `sync` waits for all of them. A
-    /// failed append is retried with the same bytes, which is idempotent, but for one a node
-    /// refused (`Error::append_refused`): nothing of it is stored or sent again.
+    /// Sends the buffered events as one batch, keeping up to `MAX_IN_FLIGHT` batches of up to
+    /// `MAX_IN_FLIGHT_BYTES` waiting for their acks (it waits for an ack beyond that); `sync`
+    /// waits for all of them. A failed append is retried with the same bytes, which is
+    /// idempotent, but for one a node refused (`Error::append_refused`): nothing of it is stored or sent again.
     ///
     /// A chunked producer sends what is buffered as batches of about `MAX_BATCH_BYTES` (one
     /// event's chunks fill several), in order; the others send it as one batch, as before.
@@ -1163,13 +1325,6 @@ impl Producer {
                 log.writer
             );
         }
-        // (what failed with its outcome unknown first, in order: its sequences are the log's)
-        self.unsent
-            .sort_by_key(|(_, b)| Batch::parse(b.clone()).map_or(0, |b| b.id.first_seq));
-        for (ids, b) in std::mem::take(&mut self.unsent) {
-            self.flying.extend(&ids);
-            self.put_batch(ids, b).await;
-        }
         while !self.events.is_empty() {
             let mut n = self.events.len();
             if self.chunked {
@@ -1187,7 +1342,8 @@ impl Producer {
             // kept and the events stay in the order they were sent.
             let ids: Vec<u64> = match self.dedups {
                 true => (self.events[..n].iter())
-                    .filter_map(|e| Some(u64::from_le_bytes(e.1[..].try_into().ok()?)))
+                    .filter(|e| !e.1.is_empty())
+                    .map(|e| proto::id_digest(&e.1))
                     .collect(),
                 false => vec![],
             };
@@ -1195,11 +1351,6 @@ impl Producer {
                 true => 1,
                 false => MAX_IN_FLIGHT,
             };
-            while self.in_flight.len() >= most {
-                let r = self.in_flight.join_next().await.unwrap()?;
-                self.acked(r)?;
-            }
-            self.flying.extend(&ids);
             let evs: Vec<(u64, &[u8], &[u8])> = (self.events[..n].iter())
                 .map(|(t, k, p)| (*t, &k[..], &p[..]))
                 .collect();
@@ -1207,6 +1358,13 @@ impl Producer {
                 Some(c) => Batch::encode_with(c, &self.log, self.next_seq, &evs)?,
                 None => Batch::encode_keyed(&self.log, self.next_seq, &evs)?,
             };
+            // (a batch alone goes whatever its size; encoded before the wait, which changes
+            // nothing it holds: an outcome that moves the epoch or the sequence errs out here)
+            while self.in_flight.len() >= most
+                || (!self.in_flight.is_empty() && self.flying_bytes + b.len() > MAX_IN_FLIGHT_BYTES)
+            {
+                self.take_oldest().await?;
+            }
             self.put_batch(ids, b).await;
             self.next_seq += n as u64;
             self.events.drain(..n);
@@ -1217,6 +1375,24 @@ impl Producer {
 
     /// Sends batch `b`, carrying dedup ids `ids`, to its stream's nodes, as one more in flight.
     async fn put_batch(&mut self, ids: Vec<u64>, b: Bytes) {
+        // (counted in flight once it is: a flush dropped while it asks a node sent nothing)
+        let task = self.spawn_append(b.clone()).await;
+        self.flying.extend(&ids);
+        self.flying_bytes += b.len();
+        let (epoch, retried) = (self.log.epoch, false);
+        let f = Flight {
+            ids,
+            bytes: b,
+            epoch,
+            retried,
+            task,
+        };
+        self.in_flight.push_back(f);
+    }
+
+    /// An append of `b` to its stream's nodes, as a task: `append_to`'s attempts until a node
+    /// settles it or its deadline passes with its outcome unknown.
+    async fn spawn_append(&mut self, b: Bytes) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let mc = self.client.mc.clone();
         let again = self.moved.swap(false, std::sync::atomic::Ordering::AcqRel);
         let to = match self.home.filter(|_| !again) {
@@ -1237,14 +1413,13 @@ impl Producer {
         self.home = Some(to);
         let copies = self.copies;
         let (gone, order) = (self.moved.clone(), self.tries.clone());
-        self.in_flight.spawn(async move {
-            let r = mc.append_to(&order, &b, copies).await.map(|r| {
+        tokio::spawn(async move {
+            mc.append_to(&order, &b, copies).await.map(|r| {
                 if moved(to, r.node, r.ack.nodes) {
                     gone.store(true, std::sync::atomic::Ordering::Release);
                 }
-            });
-            (ids, b, r)
-        });
+            })
+        })
     }
 }
 
@@ -1524,7 +1699,7 @@ impl Seen {
                 self.ids.remove(&id);
             }
         }
-        let id = xxhash_rust::xxh3::xxh3_64(key);
+        let id = proto::id_digest(key);
         if self.ids.get(&id).is_some_and(|&at| now.abs_diff(at) < w) {
             return false;
         }
@@ -2111,22 +2286,21 @@ mod props {
     async fn a_refused_append_is_said_as_refused_by_sync() {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
         let mut p = client.producer("s", "w");
-        let ack = proto::Ack {
-            status: proto::AckStatus::Rejected,
-            copies: 0,
-            nodes: 0,
-            crc: 0,
-        };
-        p.in_flight
-            .spawn(async move { (vec![], Bytes::new(), Err(mesh::Refused(ack).into())) });
+        p.fly_as(
+            vec![],
+            b"a",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
         let e = p.sync().await.unwrap_err();
         assert!(e.append_refused(), "{e:#}");
-        assert!(p.unsent.is_empty(), "nothing of it is sent again");
-        let unknown = anyhow::anyhow!("outcome unknown");
-        p.in_flight
-            .spawn(async move { (vec![], Bytes::new(), Err(unknown)) });
+        assert_eq!(p.in_flight(), 0, "nothing of it is sent again");
+        p.fly_as(vec![], b"b", false, Err(anyhow::anyhow!("outcome unknown")));
         let e = p.sync().await.unwrap_err();
-        assert!(!e.append_refused() && e.refused().is_none(), "{e:#}");
+        assert!(
+            !e.append_refused() && e.refused().is_none() && e.still_in_flight(),
+            "{e:#}"
+        );
     }
 
     /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
@@ -2379,44 +2553,52 @@ mod props {
         let mut p = Client::connect(&["tcp://127.0.0.1:1"], "tok")
             .unwrap()
             .producer("s", "w");
-        p.flying.extend([1, 2, 3]);
-        let down = Err(anyhow::anyhow!("down"));
-        assert!(p.acked((vec![2], Bytes::new(), down)).is_err());
+        p.flying.extend([3]);
+        p.fly_as(
+            vec![2],
+            b"a",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        p.fly_as(vec![1], b"b", false, Ok(()));
+        assert!(p.take_oldest().await.is_err());
         assert_eq!(p.flying, [1, 3].into());
-        assert!(p.acked((vec![1], Bytes::new(), Ok(()))).is_ok());
+        assert!(p.take_oldest().await.is_err(), "past the refused one");
         assert_eq!(p.flying, [3].into());
     }
 
     /// Why: a cursor reads a writer log only as far as it goes on without a gap. A batch
-    /// whose outcome is unknown is sent again as it was, before anything newer (it may be
-    /// stored: the same bytes are a duplicate, never a second copy); one refused is stored
-    /// nowhere, and the producer goes on in a new epoch of its writer from sequence 0, so no
-    /// batch it sends after lies past a gap. An extents producer still stops at a failure.
+    /// whose outcome is unknown is sent again as it was, in its place (it may be stored: the
+    /// same bytes are a duplicate, never a second copy); one refused is stored nowhere, and the
+    /// producer goes on in a new epoch of its writer from sequence 0, so no batch it sends after
+    /// lies past a gap. An extents producer still stops at a failure.
     #[tokio::test]
     async fn a_failed_batch_is_sent_again_or_its_log_left_for_a_new_epoch() {
         let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
         let mut p = client.producer("s", "w");
         (p.next_seq, p.log.epoch) = (5, 7);
-        let b = Bytes::from_static(b"batch");
-        let unknown = Err(anyhow::anyhow!("outcome unknown"));
-        assert!(p.acked((vec![9], b.clone(), unknown)).is_err());
-        assert_eq!(p.unsent, [(vec![9], b)]);
+        p.fly_as(
+            vec![9],
+            b"batch",
+            false,
+            Err(anyhow::anyhow!("outcome unknown")),
+        );
+        assert!(p.take_oldest().await.unwrap_err().is::<StillInFlight>());
+        let f = &p.in_flight[0];
+        assert!(f.retried && f.bytes == b"batch"[..] && p.flying.contains(&9));
         assert_eq!(
             (p.next_seq, p.log.epoch),
             (5, 7),
             "the same log, the same bytes again"
         );
-        // (the next flush sends it again first, its ids in flight once more)
-        p.flush().await.unwrap();
-        assert!(p.unsent.is_empty() && p.in_flight() == 1 && p.flying.contains(&9));
-        let ack = proto::Ack {
-            status: proto::AckStatus::Rejected,
-            copies: 0,
-            nodes: 0,
-            crc: 0,
-        };
-        let refused = Err(mesh::Refused(ack).into());
-        assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
+        p.in_flight.clear();
+        p.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        assert!(p.take_oldest().await.is_err());
         assert!(
             p.next_seq == 0 && p.log.epoch > 7,
             "{:?} at {}",
@@ -2426,23 +2608,22 @@ mod props {
         assert!(p.failed.is_none());
         // (an epoch ahead of this clock, a writer's from another machine: one past it still)
         p.log.epoch = u64::MAX / 2;
-        let ack = proto::Ack {
-            status: proto::AckStatus::Conflict,
-            copies: 0,
-            nodes: 0,
-            crc: 0,
-        };
-        let refused = Err(mesh::Refused(ack).into());
-        assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
+        p.fly_as(
+            vec![],
+            b"x",
+            false,
+            refused_with(proto::AckStatus::Conflict),
+        );
+        assert!(p.take_oldest().await.is_err());
         assert_eq!(p.log.epoch, u64::MAX / 2 + 1);
         #[cfg(feature = "agents")]
         {
             let mut x = client.producer("s", "x");
             x.set_extents(Some(Default::default()));
-            let down = Err(anyhow::anyhow!("down"));
-            assert!(x.acked((vec![], Bytes::new(), down)).is_err());
+            x.fly_as(vec![], b"x", false, Err(anyhow::anyhow!("down")));
+            assert!(x.take_oldest().await.is_err());
             assert!(
-                x.failed.is_some() && x.unsent.is_empty(),
+                x.failed.is_some() && x.in_flight() == 0,
                 "an extents producer stops"
             );
         }
@@ -2478,7 +2659,7 @@ mod props {
         let mut p = client.producer("s", "w");
         p.send(1, b"", b"x");
         assert!(p.sync().await.is_err());
-        assert_eq!(&p.unsent[0].1[..4], proto::BATCH_MAGIC_ZSTD);
+        assert_eq!(&p.in_flight[0].bytes[..4], proto::BATCH_MAGIC_ZSTD);
         for (codec, magic) in [
             (None, proto::BATCH_MAGIC),
             (Some(BatchCodec::Lz4), proto::BATCH_MAGIC_Z),
@@ -2491,9 +2672,9 @@ mod props {
             }
             p.send(1, b"", &[7; 300]);
             p.send(2, b"k", b"x");
-            // (no node answers: the batch waits in `unsent` as it was encoded)
+            // (no node answers: the batch waits in flight as it was encoded)
             assert!(p.sync().await.is_err());
-            let b = Batch::parse(p.unsent[0].1.clone()).unwrap();
+            let b = Batch::parse(p.in_flight[0].bytes.clone()).unwrap();
             assert_eq!(&b.bytes[..4], magic, "{codec:?}");
             let evs: Vec<_> = b.events().map(|e| (e.event_time_us, e.payload)).collect();
             assert_eq!(evs, [(1, Bytes::from(vec![7; 300])), (2, Bytes::from("x"))]);
@@ -2616,7 +2797,7 @@ mod props {
                                     status: AckStatus::Ok,
                                     copies: 1,
                                     nodes: h.load(Ordering::SeqCst),
-                                    crc: proto::batch_crc(&batch),
+                                    crc: proto::ack_crc(proto::batch_ident(&batch)),
                                 };
                                 Frame::new(Kind::Ack, f.req_id, ack.encode())
                             }
@@ -3893,7 +4074,7 @@ mod model_rebuild {
         let mut r = opened_with(&node(1, Read::Straddles, true).await, &past);
         r.poll(1 << 20).await.unwrap();
         let s = r.seen.as_ref().unwrap();
-        let held = |k: &[u8]| s.ids.contains_key(&xxhash_rust::xxh3::xxh3_64(k));
+        let held = |k: &[u8]| s.ids.contains_key(&proto::id_digest(k));
         assert!(held(b"y") && !held(b"x") && !held(b"z"));
         assert_eq!(r.dedup_overflowed(), 3);
     }
@@ -4194,5 +4375,387 @@ mod props_latest {
         );
         assert_eq!(merge_latest(vec![old.clone(), new.clone()]), old);
         assert_eq!(merge_latest(vec![new.clone(), old]), new);
+    }
+}
+
+/// A dedup id as it travels (the Seed model in crates/models/src/seed.rs).
+#[cfg(test)]
+mod props_dedup_id {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: each node hashes dedup ids by a secret of its own, so that no producer crafts
+        /// two ids of one digest; an id the SDK hashed first, by a hash anyone computes,
+        /// would collide before the nodes ever saw it. An id up to `MAX_KEY` bytes travels as
+        /// it is; a longer one as its 128-bit digest. What this process indexes ids by (a
+        /// consumer's window, the batches in flight) is hashed by a secret of its own.
+        #[test]
+        fn a_dedup_id_travels_as_itself(id in prop::collection::vec(any::<u8>(), 0..1100)) {
+            let key = dedup_key(&id);
+            match id.len() {
+                n if n <= proto::MAX_KEY => prop_assert_eq!(&key, &id),
+                _ => prop_assert_eq!(key, xxhash_rust::xxh3::xxh3_128(&id).to_le_bytes().to_vec()),
+            }
+            prop_assert_eq!(proto::id_digest(&id), proto::id_digest(&id));
+            prop_assert_ne!(proto::id_digest(b"a"), xxhash_rust::xxh3::xxh3_64(b"a"));
+        }
+    }
+}
+
+/// The producer's window against a reference: a batch goes at once while fewer than 128
+/// (`MAX_IN_FLIGHT`) are in flight and, with their bytes, it fits 8 MiB (`MAX_IN_FLIGHT_BYTES`;
+/// or none is in flight); else `flush` waits for an ack. The node here answers nothing, so a batch that
+/// has to wait waits for good.
+#[cfg(test)]
+mod model_window {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Why: one writer log's throughput is its window over the round trip. Eight batches held
+    /// a log of single-event batches to 8 per round trip (the market-data benchmark's
+    /// unbatched profile: 41.6 s p99), while eight full batches are the memory a producer may
+    /// hold; so the window counts batches and bytes.
+    #[test]
+    fn a_batch_goes_at_once_while_the_window_has_room_for_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // (mixed, to the bytes' bound; or small, to the count's)
+        let sizes = prop_oneof![
+            prop::collection::vec(prop_oneof![1usize..64, 512usize << 10..1 << 20], 1..160),
+            prop::collection::vec(1usize..64, 100..200),
+        ];
+        proptest!(ProptestConfig::with_cases(16), |(sizes in sizes)| {
+            rt.block_on(async {
+                let mut client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+                client.set_append_deadline(std::time::Duration::from_secs(600)).unwrap();
+                let mut p = client.producer("s", "w");
+                p.set_compression(false);
+                let (mut n, mut bytes) = (0usize, 0usize);
+                for size in sizes {
+                    let payload = vec![7; size];
+                    p.send(0, b"", &payload);
+                    let len = Batch::encode_keyed(&p.log, p.next_seq, &[(0, &b""[..], &payload[..])])
+                        .unwrap()
+                        .len();
+                    let goes = n == 0 || (n < 128 && bytes + len <= 8 << 20);
+                    // (one that goes has all the time it takes; one that waits waits for good)
+                    let wait = std::time::Duration::from_millis(if goes { 10_000 } else { 50 });
+                    let went = tokio::time::timeout(wait, p.flush()).await;
+                    prop_assert_eq!(went.is_ok(), goes, "{} in flight of {} bytes, then {}", n, bytes, len);
+                    if !goes {
+                        break;
+                    }
+                    prop_assert!(went.unwrap().is_ok());
+                    (n, bytes) = (n + 1, bytes + len);
+                    prop_assert_eq!(p.in_flight(), n);
+                }
+                Ok(())
+            })?;
+        });
+    }
+
+    /// Why: an append task that panics never reports its batch, whose bytes stayed counted in
+    /// flight; past 8 MiB of them the window would be one batch for good, saying nothing.
+    #[tokio::test]
+    async fn a_task_that_panicked_leaves_no_bytes_in_the_window() {
+        let mut client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_secs(600))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.fly(
+            vec![],
+            b"its bytes",
+            false,
+            tokio::spawn(async { panic!("an append task") }),
+        );
+        p.send(0, b"", b"x");
+        assert!(p.sync().await.is_err());
+        // (the panicked one's bytes gone; the batch the sync sent first still in flight)
+        assert_eq!(
+            (p.in_flight(), p.flying_bytes),
+            (1, p.in_flight[0].bytes.len())
+        );
+        for _ in 0..2 {
+            p.send(0, b"", b"x");
+            let went = tokio::time::timeout(std::time::Duration::from_secs(10), p.flush()).await;
+            assert!(
+                went.is_ok_and(|r| r.is_ok()),
+                "a small batch beside one in flight"
+            );
+        }
+        assert_eq!(p.in_flight(), 3);
+    }
+}
+
+/// The producer's rules for batches in flight past a failure, against the Pipeline model's
+/// (crates/models/src/client.rs: `oldest_first`, `fails_younger`, `unsure`), each by the step
+/// that breaks it.
+#[cfg(test)]
+mod model_refusals {
+    use super::*;
+
+    /// Why (oldest_first): a batch whose outcome is unknown at its append deadline may not be
+    /// stored. Sent again behind the younger ones, a younger ack was told before its refusal
+    /// left that ack past a gap no batch fills: acked, never read
+    /// (MC_pipeline_refusals_any_order). It is sent again in its place, the oldest still, and
+    /// no ack after it is told before it settles.
+    #[tokio::test]
+    async fn an_unknown_outcome_is_sent_again_in_its_place_and_no_ack_after_it_is_told() {
+        let mut client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_millis(50))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.send(0, b"", b"x");
+        p.flush().await.unwrap();
+        p.fly_as(vec![], b"younger", false, Ok(()));
+        let e = p.sync().await.unwrap_err();
+        assert!(e.still_in_flight(), "{e:#}");
+        assert_eq!(p.in_flight(), 2, "nothing told past it");
+        assert!(p.in_flight[0].retried && p.in_flight[1].bytes == b"younger"[..]);
+    }
+
+    /// Why (fails_younger): batches of the epoch younger than a refused one lie past its gap,
+    /// stored or not: told acked, they would never be read (MC_pipeline_refused). They are
+    /// told refused, whatever their acks said.
+    #[tokio::test]
+    async fn past_a_refused_batch_the_younger_of_its_epoch_are_told_refused() {
+        let mut p = Client::connect(&["tcp://127.0.0.1:1"], "tok")
+            .unwrap()
+            .producer("s", "w");
+        let epoch = p.log.epoch;
+        p.fly_as(
+            vec![],
+            b"a",
+            false,
+            refused_with(proto::AckStatus::Rejected),
+        );
+        p.fly_as(vec![], b"b", false, Ok(()));
+        p.fly_as(vec![], b"c", false, Err(anyhow::anyhow!("outcome unknown")));
+        for i in 0..3 {
+            let e = p.sync().await.unwrap_err();
+            assert!(e.append_refused(), "batch {i}: {e:#}");
+        }
+        assert!(p.log.epoch != epoch && p.next_seq == 0 && p.in_flight() == 0);
+    }
+
+    /// Why (unsure): a batch sent again after its outcome was unknown, then refused, may be
+    /// stored by an attempt before: told refused, its events sent again were a second copy
+    /// (MC_pipeline_refused_after_unknown). It is told the outcome unknown, and past it its
+    /// epoch may hold a gap: the producer goes on in a new epoch, and the younger of the old
+    /// one are told the outcome unknown too.
+    #[tokio::test]
+    async fn a_refused_batch_sent_again_and_the_younger_are_told_the_outcome_unknown() {
+        let mut p = Client::connect(&["tcp://127.0.0.1:1"], "tok")
+            .unwrap()
+            .producer("s", "w");
+        let epoch = p.log.epoch;
+        p.fly_as(vec![], b"a", true, refused_with(proto::AckStatus::Rejected));
+        p.fly_as(vec![], b"b", false, Ok(()));
+        for i in 0..2 {
+            let e = p.sync().await.unwrap_err();
+            assert!(
+                e.outcome_unknown() && !e.append_refused(),
+                "batch {i}: {e:#}"
+            );
+            // (said as such: the caller is told it is not sent again)
+            assert!(
+                format!("{e:#}").contains("outcome unknown, not sent again"),
+                "{e:#}"
+            );
+        }
+        assert_ne!(p.log.epoch, epoch);
+    }
+}
+
+/// Outcomes that never settle by being sent again end the batch: sent in place, they were sent
+/// for good, each wait at once.
+#[cfg(test)]
+mod model_final {
+    use super::*;
+
+    /// Why: a node of a peer protocol no release kept was sent nothing, and says so to every
+    /// attempt: sent again in its place, the batch was sent again at every wait for good. It
+    /// ends its epoch as a refusal does (nothing stored), or as an outcome unknown when an
+    /// attempt before it was unknown.
+    #[tokio::test]
+    async fn a_node_of_an_older_protocol_ends_the_batch() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        for retried in [false, true] {
+            let mut p = client.producer("s", "w");
+            let epoch = p.log.epoch;
+            let old = Err(anyhow::Error::new(proto::OldProtocol(3)));
+            p.fly_as(vec![], b"a", retried, old);
+            p.fly_as(vec![], b"b", false, Ok(()));
+            for i in 0..2 {
+                let e = Error(p.take_oldest().await.unwrap_err());
+                assert!(
+                    !e.still_in_flight() && e.outcome_unknown() == retried,
+                    "{retried} {i}: {e:#}"
+                );
+            }
+            assert!(p.in_flight() == 0 && p.log.epoch != epoch);
+        }
+    }
+
+    /// Why: a task that panicked did what it did: the batch may be stored, and past it the epoch
+    /// may hold a gap. Popped as it was, the younger of the epoch were acked past it.
+    #[tokio::test]
+    async fn a_task_that_panicked_ends_its_epoch_of_an_outcome_unknown() {
+        let mut p = Client::connect(&["tcp://127.0.0.1:1"], "tok")
+            .unwrap()
+            .producer("s", "w");
+        let epoch = p.log.epoch;
+        p.fly(
+            vec![],
+            b"a",
+            false,
+            tokio::spawn(async { panic!("an append task") }),
+        );
+        p.fly_as(vec![], b"b", false, Ok(()));
+        for i in 0..2 {
+            let e = Error(p.take_oldest().await.unwrap_err());
+            assert!(e.outcome_unknown(), "{i}: {e:#}");
+        }
+        assert_ne!(p.log.epoch, epoch);
+    }
+}
+
+/// What a producer holds goes with it.
+#[cfg(test)]
+mod model_drop {
+    use super::*;
+
+    /// Why: a batch in flight is an append retried until it settles; a producer dropped (its
+    /// application gave up on it) left those running, holding connections and memory for the
+    /// append deadline each.
+    #[tokio::test]
+    async fn a_producer_dropped_ends_its_appends() {
+        let mut p = Client::connect(&["tcp://127.0.0.1:1"], "tok")
+            .unwrap()
+            .producer("s", "w");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        p.fly(
+            vec![],
+            b"a",
+            false,
+            tokio::spawn(async move {
+                let _held = tx;
+                std::future::pending::<anyhow::Result<()>>().await
+            }),
+        );
+        drop(p);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+        assert!(ended.is_ok_and(|r| r.is_err()), "the append still runs");
+    }
+
+    /// Why: told still in flight, the caller is told what it is.
+    #[test]
+    fn still_in_flight_says_so() {
+        assert_eq!(
+            StillInFlight.to_string(),
+            "append outcome unknown so far, sent again"
+        );
+    }
+
+    /// Why: the window's bytes are a bound, 8 MiB in flight at most: a batch that brings them
+    /// to exactly 8 MiB goes, one past it waits.
+    #[tokio::test]
+    async fn a_batch_that_fills_the_window_s_bytes_exactly_goes() {
+        let mut client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_secs(600))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.set_compression(false);
+        p.fly(vec![], b"x", false, tokio::spawn(std::future::pending()));
+        // (one byte in flight: the next batch fills the rest of 8 MiB, to the byte)
+        let enc = |p: &Producer, n: usize| {
+            Batch::encode_keyed(&p.log, p.next_seq, &[(0, &b""[..], &vec![7u8; n][..])])
+                .unwrap()
+                .len()
+        };
+        let over = enc(&p, 0);
+        let n = MAX_IN_FLIGHT_BYTES - 1 - over;
+        assert_eq!(enc(&p, n) + 1, MAX_IN_FLIGHT_BYTES);
+        p.send(0, b"", &vec![7; n]);
+        let t = std::time::Duration::from_secs(10);
+        assert!(
+            tokio::time::timeout(t, p.flush())
+                .await
+                .is_ok_and(|r| r.is_ok()),
+            "exactly full"
+        );
+        p.send(0, b"", b"y");
+        let t = std::time::Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(t, p.flush()).await.is_err(),
+            "one byte past it waits"
+        );
+    }
+}
+
+/// A `flush` or `sync` dropped while it waits (a timeout, a `select!`) leaves the producer as
+/// it was: what it took is taken again, nothing counted twice nor lost.
+#[cfg(test)]
+mod model_cancel {
+    use super::*;
+
+    /// A node that takes connections and answers nothing.
+    async fn silent() -> (String, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("tcp://{}", l.local_addr().unwrap());
+        let keep = tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((c, _)) = l.accept().await {
+                held.push(c);
+            }
+        });
+        (at, keep)
+    }
+
+    /// Why: a batch whose outcome was unknown is sent again in its place; asking where its
+    /// stream is first (its home moved) awaits a node. Dropped there, the front batch kept the
+    /// append it had finished, and the next wait polled a finished task: a panic.
+    #[tokio::test]
+    async fn a_wait_dropped_while_its_batch_is_sent_again_is_taken_again() {
+        let (at, _keep) = silent().await;
+        let mut client = Client::connect(&[at], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_secs(600))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.fly_as(
+            vec![7],
+            b"a",
+            false,
+            Err(anyhow::anyhow!("outcome unknown")),
+        );
+        p.moved.store(true, std::sync::atomic::Ordering::Release);
+        let short = std::time::Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(short, p.take_oldest()).await.is_err(),
+            "it waits"
+        );
+        let again = tokio::time::timeout(std::time::Duration::from_secs(10), p.take_oldest()).await;
+        assert!(again.is_ok_and(|r| r.is_err_and(|e| e.is::<StillInFlight>())));
+        assert!(p.in_flight() == 1 && p.flying.contains(&7));
+    }
+
+    /// Why: a flush dropped while it asks where its stream is had counted its batch's bytes
+    /// and ids in flight, and sent nothing: the window lost them for good.
+    #[tokio::test]
+    async fn a_flush_dropped_before_its_batch_went_counts_nothing_in_flight() {
+        let (at, _keep) = silent().await;
+        let client = Client::connect(&[at], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        p.send(0, b"id", b"x");
+        let short = std::time::Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(short, p.flush()).await.is_err(),
+            "it asks a node"
+        );
+        assert_eq!((p.in_flight(), p.flying_bytes, p.flying.len()), (0, 0, 0));
     }
 }

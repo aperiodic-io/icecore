@@ -1,5 +1,5 @@
 """The codec in the SDK: the shared library's encoder against the Rust encoder's own bytes
-(clients/codec/fixture.json, which the Rust test writes and decodes back), and the writer that
+(clients/fixtures/codec.json, which the Rust test writes and decodes back), and the writer that
 sends what it encodes under keys, against the fake door."""
 import json
 import os
@@ -16,7 +16,7 @@ import icecore_codec
 from icecore import Icecore, IcecoreError, RateLimited
 from icecore_codec import Encoder
 
-with open(os.path.join(os.path.dirname(__file__), "../../codec/fixture.json")) as f:
+with open(os.path.join(os.path.dirname(__file__), "../../fixtures/codec.json")) as f:
     FIXTURE = json.load(f)
 EVENTS = [bytes.fromhex(h) for h in FIXTURE["events"]]
 

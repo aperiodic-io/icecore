@@ -13,18 +13,19 @@
 //! longer on its log), without touching the store: like a delete, a truncation is logical, and
 //! the bytes go when their segments do.
 
-use crate::summary::{Registry, write};
+use crate::summary::{Db, write};
 use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
-use std::sync::Arc;
 
 /// The version of a copy's record (`Copy::encode`). 2: what the owner said was acknowledged of
 /// the log (`Copy::acked`); a record of version 1 reads with none. 3: the stream's checkpoint
 /// (`Copy::ckpt`); a record of version 2 or 1 reads with none. 4: where the log is gone below
 /// (`Copy::gone`); a record of an older version reads with none (0).
 const VERSION: u8 = 4;
-const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
+/// The copies, a table of `streams.redb` (`summary::VERSION` 11; before, of `owned.redb`, under
+/// the same name).
+pub(crate) const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
 
 /// A node's copy of one owned stream (the model's `Replica`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -323,49 +324,61 @@ fn crc(b: &[u8]) -> u32 {
 #[cfg(kani)]
 use proofs::crc;
 
-/// The node's copies of its owned streams, in `<dir>/owned.redb`: a change is on stable
+/// The node's copies of its owned streams, in `streams.redb` (`TABLE`): a change is on stable
 /// storage before the owner is answered (an owner counts a promise or a log taken, and a
 /// promise forgotten in a restart would let a zombie write again).
 pub struct Copies {
-    /// (None only while dropped)
-    db: Option<Arc<redb::Database>>,
+    db: Db,
     /// Held from a write's start to its `after`: what follows a write follows them in the
     /// order they were stored (redb takes one write at a time, so it waits on nothing more).
     pub(crate) writes: parking_lot::Mutex<()>,
 }
 
-impl Drop for Copies {
-    /// (`Registry::close`)
-    fn drop(&mut self) {
-        OPEN.close(self.db.take());
-    }
-}
-
-/// The copies' databases open in this process, by path.
-static OPEN: Registry<redb::Database> = Registry(parking_lot::Mutex::new(vec![]));
-
 impl Copies {
-    pub fn open(dir: &Path) -> Result<Copies> {
-        let path = dir.join("owned.redb");
-        let create = || -> Result<redb::Database> {
-            let db = redb::Database::create(&path);
-            let db = db.with_context(|| format!("{}", path.display()))?;
-            let tx = write(&db)?;
-            tx.open_table(TABLE)?;
-            tx.commit()?;
-            // (the file's directory entry, durable before a promise is: Directory entries are
-            // durable)
-            std::fs::File::open(dir)?.sync_all()?;
-            Ok(db)
-        };
+    /// The copies in `db`, the node's streams database, with those of `<dir>/owned.redb` (a
+    /// node before `summary::VERSION` 11) carried into it first, once (`Db::carry`). A file
+    /// that does not read is refused, and kept: a node without it would hold no fence.
+    pub fn open(db: &Db, dir: &Path) -> Result<Copies> {
+        let file = dir.join("owned.redb");
+        if file.try_exists()? {
+            let refused = || {
+                format!(
+                    "{}: the owned streams of a node before streams.redb 11, which this node \
+                     carries into streams.redb and cannot read",
+                    file.display()
+                )
+            };
+            let old = redb::Database::open(&file).with_context(refused)?;
+            let tx = old.begin_read().with_context(refused)?;
+            db.carry(&file, |w| {
+                let mut to = w.open_table(TABLE)?;
+                // (a file whose table was never committed holds nothing)
+                let from = match tx.open_table(TABLE) {
+                    Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                    t => t.with_context(refused)?,
+                };
+                for r in from.iter().with_context(refused)? {
+                    let (k, v) = r.with_context(refused)?;
+                    to.insert(k.value(), v.value())?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(Copies {
-            db: Some(OPEN.open(&path, create)?),
+            db: db.share(),
             writes: Default::default(),
         })
     }
 
+    /// `open` of the streams database in `dir` (the tests').
+    #[cfg(test)]
+    pub(crate) fn open_dir(dir: &Path) -> Result<Copies> {
+        let db = Db::open(&dir.join("streams.redb"), 1 << 20).map_err(anyhow::Error::msg)?;
+        Copies::open(&db, dir)
+    }
+
     fn db(&self) -> &redb::Database {
-        self.db.as_ref().expect("open until dropped")
+        self.db.redb()
     }
 
     /// Every stream's copy that has taken a log (`LocalNode::committed` starts from their
@@ -518,7 +531,7 @@ mod props_owned {
     use super::*;
     use proptest::prelude::*;
 
-    fn copy() -> impl Strategy<Value = Copy> {
+    pub(super) fn copy() -> impl Strategy<Value = Copy> {
         let steps = prop::collection::vec((1u64..4, 1u64..4), 0..5);
         let acked = prop_oneof![Just(0), Just(u64::MAX), any::<u64>()];
         let ckpt = any::<prop::sample::Index>();
@@ -774,7 +787,7 @@ mod props_owned {
     fn a_promise_and_a_log_taken_survive_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let c = Copies::open(dir.path()).unwrap();
+            let c = Copies::open_dir(dir.path()).unwrap();
             assert_eq!(
                 c.promise("s", 3, 0).unwrap(),
                 Ok(Copy {
@@ -821,13 +834,10 @@ mod props_owned {
                 Ok((4, Some(3)))
             );
         }
-        let c = Copies::open(dir.path()).unwrap();
+        let c = Copies::open_dir(dir.path()).unwrap();
         // (a node opened again while the last one still closes shares its database)
-        let again = Copies::open(dir.path()).unwrap();
-        assert!(Arc::ptr_eq(
-            c.db.as_ref().unwrap(),
-            again.db.as_ref().unwrap()
-        ));
+        let again = Copies::open_dir(dir.path()).unwrap();
+        assert!(std::ptr::eq(c.db(), again.db()));
         assert_eq!(
             c.get("s").unwrap(),
             Copy {
@@ -870,7 +880,7 @@ mod props_owned {
     #[test]
     fn retention_is_told_the_checkpoint_stored_once_and_in_the_order_of_the_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Copies::open(dir.path()).unwrap();
+        let c = Copies::open_dir(dir.path()).unwrap();
         let told = std::sync::Mutex::new(vec![]);
         let tell = |acked, ckpt, held: u64| {
             let log = &[(1, 0)][..];
@@ -924,7 +934,7 @@ mod props_owned {
     #[test]
     fn a_request_that_stores_nothing_is_answered_without_waiting_on_the_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Copies::open(dir.path()).unwrap();
+        let c = Copies::open_dir(dir.path()).unwrap();
         let log = &[(1, 0)][..];
         let ask = |acked, write_mark, epoch| {
             let keeps = (|_| true, |_| true);
@@ -1024,7 +1034,7 @@ mod props_owned {
         .encode();
         assert_eq!(Copy::decode(&b), None, "a rank above the fence");
         let dir = tempfile::tempdir().unwrap();
-        let c = Copies::open(dir.path()).unwrap();
+        let c = Copies::open_dir(dir.path()).unwrap();
         c.promise("s", 6, 5).unwrap().unwrap();
         assert_eq!(
             c.accept_now(
@@ -1081,16 +1091,16 @@ mod props_owned {
     }
 
     /// Why: a node shut down and opened again in the process (a test's restart, CI on an earlier change)
-    /// opens `owned.redb` while the last handle of the old node may be closing on another
+    /// opens `streams.redb` while the last handle of the old node may be closing on another
     /// thread: the open must share it or find it closed, never find the file still locked.
     #[test]
     fn an_open_while_the_last_handle_closes_finds_the_database() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..300 {
-            let old = Copies::open(dir.path()).unwrap();
+            let old = Copies::open_dir(dir.path()).unwrap();
             old.promise(&format!("s{i}"), 1, 0).unwrap().unwrap();
             let closing = std::thread::spawn(move || drop(old));
-            let again = Copies::open(dir.path());
+            let again = Copies::open_dir(dir.path());
             closing.join().unwrap();
             again.unwrap();
         }
@@ -1100,7 +1110,7 @@ mod props_owned {
     #[test]
     fn a_damaged_record_is_an_error_not_an_empty_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Copies::open(dir.path()).unwrap();
+        let c = Copies::open_dir(dir.path()).unwrap();
         let tx = c.db().begin_write().unwrap();
         tx.open_table(TABLE)
             .unwrap()
@@ -1822,5 +1832,103 @@ mod proofs {
                 assert!(c.log[0].0 < c.log[1].0 && c.log[0].1 < c.log[1].1);
             }
         }
+    }
+}
+
+/// `streams.redb` 11 (`summary::VERSION`): a node of the release before kept its owned
+/// streams' copies in `owned.redb`, which its first start carries into `streams.redb` once
+/// (`Copies::open`, `Db::carry`).
+#[cfg(test)]
+mod props_carry {
+    use super::*;
+    use crate::summary::Db;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    /// An `owned.redb` as the release before wrote it: its records, as they are.
+    fn old_file(dir: &Path, rows: &BTreeMap<String, Vec<u8>>) {
+        let db = redb::Database::create(dir.join("owned.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut t = tx.open_table(TABLE).unwrap();
+            for (k, v) in rows {
+                t.insert(k.as_str(), v.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn rows_of(c: &Copies) -> BTreeMap<String, Vec<u8>> {
+        let tx = c.db().begin_read().unwrap();
+        let t = tx.open_table(TABLE).unwrap();
+        let rows = t.iter().unwrap().map(|r| r.unwrap());
+        rows.map(|(k, v)| (k.value().to_string(), v.value().to_vec()))
+            .collect()
+    }
+
+    fn open(dir: &Path, crash: Option<&'static str>) -> Result<Copies> {
+        let db = Db::open(&dir.join("streams.redb"), 1 << 20).unwrap();
+        db.set_failpoint(crash);
+        Copies::open(&db, dir)
+    }
+
+    /// Records: copies as the release before encoded them, or bytes that do not decode (a
+    /// damaged record is carried as it is, and refused where it is read, as before).
+    fn record() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            super::props_owned::copy().prop_map(|c| c.encode()),
+            proptest::collection::vec(any::<u8>(), 0..48),
+        ]
+    }
+
+    proptest! {
+        /// Why: an owner counts the promises and logs a node took; an upgrade that lost one
+        /// would let a zombie owner write again. Any old state carries over as it was, and a
+        /// crash at any step of the carry (before its commit, after it, after the file's
+        /// removal) is carried again, or found done, by the next start.
+        #[test]
+        fn any_old_state_carries_over_and_a_crash_at_any_step_recovers(
+            rows in proptest::collection::btree_map("[a-z/]{1,6}", record(), 0..8),
+            crash in proptest::option::of(proptest::sample::select(crate::summary::CARRY_STEPS.to_vec())),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            old_file(dir.path(), &rows);
+            if crash.is_some() {
+                prop_assert!(open(dir.path(), crash).is_err());
+            }
+            let c = open(dir.path(), None).unwrap();
+            prop_assert!(!dir.path().join("owned.redb").exists());
+            prop_assert_eq!(rows_of(&c), rows.clone());
+            for (s, b) in &rows {
+                // (a record that does not decode is an error, never an empty copy)
+                prop_assert_eq!(c.get(s).ok(), Copy::decode(b));
+            }
+            drop(c);
+            // (once: the next start has nothing to carry)
+            prop_assert_eq!(rows_of(&open(dir.path(), None).unwrap()), rows);
+        }
+    }
+
+    /// Why: the release before created `owned.redb`, then its table, in two steps: a kill
+    /// between left a database with no table, which held no copy. It carries as nothing, and
+    /// goes, rather than stop the node.
+    #[test]
+    fn an_owned_file_whose_table_was_never_committed_carries_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(redb::Database::create(dir.path().join("owned.redb")).unwrap());
+        let c = open(dir.path(), None).unwrap();
+        assert!(rows_of(&c).is_empty());
+        assert!(!dir.path().join("owned.redb").exists());
+    }
+
+    /// Why: a file this release cannot read must stop the node, loudly, and stay where it is:
+    /// starting without it would forget every fence it held.
+    #[test]
+    fn an_owned_file_that_does_not_read_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("owned.redb"), b"not a database").unwrap();
+        let e = format!("{:#}", open(dir.path(), None).err().unwrap());
+        assert!(e.contains("owned.redb"), "{e}");
+        assert!(dir.path().join("owned.redb").exists());
     }
 }

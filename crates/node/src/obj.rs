@@ -5,11 +5,173 @@
 use crate::proto::{Batch, LogId};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// The store's calls in flight at once, in two lanes (nestor's, audit §7.1): a cursor's GET of
+/// a cold chunk (`Uploader::read_cold`) in `FOREGROUND`, and every other call (a pass's puts,
+/// lists and reads, compaction, the archive's destinations, the export) in `BACKGROUND`, so a
+/// busy pass never holds up the GET of a chunk whose pack is known. (A read that must look its
+/// pack up again, `adopt`, waits for the pass and its lane as before.)
+/// Limitation: one pair a process, fixed; per store, or set in the config, if a profile asks. A
+/// destination's pass makes one call at a time, so a hung store holds one `BACKGROUND` permit
+/// until its deadline: 32 hung at once would fail the healthy ones' calls too.
+pub static FOREGROUND: Semaphore = Semaphore::const_new(64);
+pub static BACKGROUND: Semaphore = Semaphore::const_new(32);
+
+/// `f` within `lane`'s room, given up at `deadline`, the wait for room counted: a store that
+/// hangs fails each call queued behind it at its own deadline.
+pub async fn bounded<T>(
+    lane: &Semaphore,
+    deadline: Duration,
+    f: impl Future<Output = object_store::Result<T>>,
+) -> object_store::Result<T> {
+    let call = async {
+        let _room = lane.acquire().await.expect("a lane is never closed");
+        f.await
+    };
+    tokio::time::timeout(deadline, call)
+        .await
+        .unwrap_or_else(|_| Err(crate::tier::lost()))
+}
+
+/// The node's background uploads' byte rate (audit §7.2; `ObjectStoreConfig`'s
+/// `upload_bytes_per_sec` and `upload_burst_bytes`): every PUT of the sync loop, compaction and
+/// the export waits its turn (`Bucket::put_object`), so a large backlog cannot take the disk's
+/// reads and the network from ingest. The limit is lifted while the disk write gate is closed
+/// (`lifted`, the pass's: s3stream's `burst()`), as a tier stream's disk then drains only by
+/// uploading.
+pub struct Uploads {
+    limit: crate::node::Limiter,
+    /// Where its clock counts from.
+    since: std::time::Instant,
+    pub lifted: std::sync::atomic::AtomicBool,
+    /// Counted since the node started: how long PUTs waited, and the bytes they put.
+    pub waited_ns: std::sync::atomic::AtomicU64,
+    pub bytes: std::sync::atomic::AtomicU64,
+}
+
+impl Uploads {
+    /// None: no limit (`bytes_per_s` none).
+    pub fn new(bytes_per_s: Option<u64>, burst: u64) -> Option<Arc<Uploads>> {
+        Some(Arc::new(Uploads {
+            limit: crate::node::Limiter::with(bytes_per_s?, burst),
+            since: crate::clock::now(),
+            lifted: Default::default(),
+            waited_ns: Default::default(),
+            bytes: Default::default(),
+        }))
+    }
+
+    /// A PUT of `bytes`, once its turn comes (at once while `lifted`).
+    pub async fn admit(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bytes.fetch_add(bytes, Relaxed);
+        if self.lifted.load(Relaxed) {
+            return;
+        }
+        let now = crate::clock::elapsed(self.since).as_nanos() as u64;
+        let wait = self.limit.admit(bytes, now).unwrap_or(0);
+        if wait > 0 {
+            self.waited_ns.fetch_add(wait, Relaxed);
+            tokio::time::sleep(Duration::from_nanos(wait)).await;
+        }
+    }
+
+    /// Its series (the design notes).
+    pub fn metrics(&self, out: &mut String) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let waited = self.waited_ns.load(Relaxed) as f64 / 1e9;
+        let (bytes, lifted) = (self.bytes.load(Relaxed), self.lifted.load(Relaxed) as u8);
+        out.push_str(&format!(
+            "# TYPE icecore_upload_waited_seconds_total counter\n\
+             icecore_upload_waited_seconds_total {waited}\n\
+             # TYPE icecore_upload_bytes_total counter\n\
+             icecore_upload_bytes_total {bytes}\n\
+             # TYPE icecore_upload_limit_lifted gauge\n\
+             icecore_upload_limit_lifted {lifted}\n"
+        ));
+    }
+}
+
+/// Concurrent fetches of one key made one (nestor's `Inflight`, audit §7.1; `model_inflight`):
+/// a caller that asks while its key's fetch runs waits for that fetch, and every caller gets its
+/// answer, an error alike. A fetch every caller gave up on is dropped; once one answers, the
+/// next caller fetches again.
+pub struct Inflight<K, T: Clone> {
+    /// Each key's fetch, and the next fetch's id.
+    fetches: parking_lot::Mutex<(u64, HashMap<K, Fetch<T>>)>,
+}
+
+/// A fetch: its id, how many callers wait for it, and it.
+type Fetch<T> = (u64, usize, Shared<BoxFuture<'static, T>>);
+
+impl<K, T: Clone> Default for Inflight<K, T> {
+    fn default() -> Self {
+        Inflight {
+            fetches: Default::default(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone, T: Clone + Send + Sync + 'static> Inflight<K, T> {
+    /// The answer of `key`'s fetch running, or of `fetch()` if none is.
+    pub async fn get<F>(&self, key: K, fetch: impl FnOnce() -> F) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let (id, f) = {
+            let mut m = self.fetches.lock();
+            let (next, all) = &mut *m;
+            let e = all.entry(key.clone()).or_insert_with(|| {
+                *next += 1;
+                (*next, 0, fetch().boxed().shared())
+            });
+            e.1 += 1;
+            (e.0, e.2.clone())
+        };
+        // (dropped when the caller has its answer or gives up)
+        struct Waiter<'a, K: Hash + Eq, T: Clone> {
+            of: &'a Inflight<K, T>,
+            key: &'a K,
+            id: u64,
+            answered: bool,
+        }
+        impl<K: Hash + Eq, T: Clone> Drop for Waiter<'_, K, T> {
+            fn drop(&mut self) {
+                let mut m = self.of.fetches.lock();
+                if let Some(e) = m.1.get_mut(self.key).filter(|e| e.0 == self.id) {
+                    e.1 -= 1;
+                    if self.answered || e.1 == 0 {
+                        m.1.remove(self.key);
+                    }
+                }
+            }
+        }
+        let mut w = Waiter {
+            of: self,
+            key: &key,
+            id,
+            answered: false,
+        };
+        let got = f.await;
+        w.answered = true;
+        got
+    }
+
+    /// The keys being fetched.
+    #[cfg(test)]
+    fn keys(&self) -> usize {
+        self.fetches.lock().1.len()
+    }
+}
 
 /// The object store at `url` (`object_store::parse_url_opts`) and the prefix within it, with
 /// `options` over the `AWS_*` variables of the environment.
@@ -50,6 +212,11 @@ pub trait Bucket: Sync {
         f: impl Future<Output = object_store::Result<T>> + Send,
     ) -> impl Future<Output = object_store::Result<T>> + Send;
 
+    /// The node's upload limit its PUTs wait for (`Uploads`); None: none.
+    fn uploads(&self) -> Option<&Uploads> {
+        None
+    }
+
     /// The object at `path`, whole; None: the store holds none. Nothing larger than `max`
     /// bytes is read into memory.
     async fn get_object(&self, path: &Path, max: u64) -> Result<Option<(ObjectMeta, Bytes)>> {
@@ -66,12 +233,22 @@ pub trait Bucket: Sync {
         Ok(Some((meta, self.call("GET", got.bytes()).await?)))
     }
 
+    /// A PUT, once its turn comes under the node's upload limit (`Uploads`).
     async fn put_object(
         &self,
         path: &Path,
         bytes: Bytes,
         mode: PutMode,
     ) -> object_store::Result<()> {
+        if let Some(u) = self.uploads() {
+            u.admit(bytes.len() as u64).await;
+        }
+        self.put_now(path, bytes, mode).await
+    }
+
+    /// A PUT now, past the upload limit: one whose turn came (`Packer::put_pack`), or one too
+    /// small to wait behind a backlog (a heartbeat, the control plane's state).
+    async fn put_now(&self, path: &Path, bytes: Bytes, mode: PutMode) -> object_store::Result<()> {
         let opts = PutOptions {
             mode,
             ..Default::default()
@@ -210,6 +387,92 @@ mod props {
             }
         }
     }
+    /// Why (an earlier change's review): a call waits for room in its lane within its deadline, not before
+    /// it: with every permit held by calls to a store that hangs, a cursor's read fails at its
+    /// deadline (and says try again) instead of waiting out the calls ahead of it.
+    #[tokio::test]
+    async fn a_call_that_finds_no_room_fails_at_its_deadline() {
+        let full = Semaphore::new(0);
+        let call = bounded(&full, Duration::from_millis(50), async { Ok(()) });
+        let r = tokio::time::timeout(Duration::from_secs(5), call).await;
+        assert!(r.expect("waited past its deadline for room").is_err());
+    }
+
+    /// A store's calls as is, with an upload limit or none.
+    struct Plain(Arc<dyn ObjectStore>, Option<Arc<Uploads>>);
+
+    impl Bucket for Plain {
+        fn store(&self) -> &Arc<dyn ObjectStore> {
+            &self.0
+        }
+        async fn call<T: Send>(
+            &self,
+            _: &str,
+            f: impl Future<Output = object_store::Result<T>> + Send,
+        ) -> object_store::Result<T> {
+            f.await
+        }
+    }
+
+    struct Limited(Plain);
+
+    impl Bucket for Limited {
+        fn store(&self) -> &Arc<dyn ObjectStore> {
+            &self.0.0
+        }
+        async fn call<T: Send>(
+            &self,
+            _: &str,
+            f: impl Future<Output = object_store::Result<T>> + Send,
+        ) -> object_store::Result<T> {
+            f.await
+        }
+        fn uploads(&self) -> Option<&Uploads> {
+            self.0.1.as_deref()
+        }
+    }
+
+    /// Why (audit §7.2): a store's PUT waits its turn under the node's upload limit, the wait
+    /// counted for `/metrics`; a store with none (a destination's listing, a tenant's store
+    /// read cold) puts at once.
+    #[tokio::test]
+    async fn a_put_waits_its_turn_under_the_upload_limit_and_one_with_none_goes_at_once() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("x");
+        let bytes = Bytes::from(vec![0; 500]);
+        let plain = Plain(store.clone(), None);
+        let t = crate::clock::now();
+        for _ in 0..3 {
+            (plain.put_object(&path, bytes.clone(), PutMode::Overwrite))
+                .await
+                .unwrap();
+        }
+        assert!(crate::clock::elapsed(t) < Duration::from_millis(200));
+        let u = Uploads::new(Some(2_000), 0).unwrap();
+        let limited = Limited(Plain(store, Some(u.clone())));
+        let t = crate::clock::now();
+        for _ in 0..2 {
+            (limited.put_object(&path, bytes.clone(), PutMode::Overwrite))
+                .await
+                .unwrap();
+        }
+        // (the first paid for at the rate: the second waits a quarter second)
+        assert!(crate::clock::elapsed(t) >= Duration::from_millis(200));
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(u.waited_ns.load(Relaxed) >= 200_000_000);
+        assert_eq!(u.bytes.load(Relaxed), 1_000);
+        // (and `/metrics` says it in seconds: a quarter, not nanoseconds)
+        let mut m = String::new();
+        u.metrics(&mut m);
+        let waited: f64 = (m.lines())
+            .find_map(|l| l.strip_prefix("icecore_upload_waited_seconds_total "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((0.2..1.0).contains(&waited), "{m}");
+        assert!(m.contains("icecore_upload_bytes_total 1000\n"), "{m}");
+    }
+
     /// Why: a file store answers a PUT from the page cache unless told to sync, and the
     /// node drops its batches on that answer: after a power loss the name holds nothing.
     /// The node's file store syncs the object and its directories before it answers, as a
@@ -245,6 +508,169 @@ mod props {
         for bad in ["not a url", "gopher://x/y"] {
             let e = open_store(bad, &none).err().unwrap();
             assert!(format!("{e:#}").contains(bad), "{e:#}");
+        }
+    }
+}
+
+/// `Inflight` against a reference that takes the same steps (audit §7.1's coalescing): callers
+/// ask for keys, fetches answer with a value or an error, callers wake or give up. After every
+/// step a key has one fetch while a caller waits for it and none otherwise, the fetches made are
+/// the reference's, and a caller woken has its fetch's answer, an error alike, or none yet.
+#[cfg(test)]
+mod model_inflight {
+    use super::*;
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+    use proptest::prelude::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    type Got = Result<u64, String>;
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// Caller `0` asks for key `1` (if it is not waiting already), and is polled.
+        Ask(u8, u8),
+        /// Key `0`'s fetch answers.
+        Answer(u8, Got),
+        /// Caller `0` is polled (woken).
+        Wake(u8),
+        /// Caller `0` gives up.
+        GiveUp(u8),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u8..6, 0u8..3).prop_map(|(c, k)| Op::Ask(c, k)),
+            (
+                0u8..3,
+                prop_oneof![any::<u64>().prop_map(Ok), "[a-z]{1,4}".prop_map(Err)]
+            )
+                .prop_map(|(k, g)| Op::Answer(k, g)),
+            (0u8..6).prop_map(Op::Wake),
+            (0u8..6).prop_map(Op::GiveUp),
+        ]
+    }
+
+    /// Why (an earlier change's review): a fetch that panics must not strand the callers waiting for it, nor
+    /// leave its key on a fetch that panics again for every caller after (a key unreadable until
+    /// a restart): each caller panics as it would have with a fetch of its own, and the next one
+    /// fetches again. (It holds as written: the fetch is woken through `Shared`'s notifier, which
+    /// wakes every caller, and the last caller's `Waiter` drops the key.)
+    #[test]
+    fn a_fetch_that_panics_wakes_every_caller_and_leaves_no_key() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct Woke(AtomicBool);
+        impl futures::task::ArcWake for Woke {
+            fn wake_by_ref(w: &Arc<Self>) {
+                w.0.store(true, SeqCst);
+            }
+        }
+        let inflight = Inflight::<u8, u64>::default();
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut a = Box::pin(inflight.get(0, || async move {
+            let _ = rx.await;
+            panic!("the store's client panicked")
+        }));
+        let mut b = Box::pin(inflight.get(0, || async { 0 }));
+        let woke = Arc::new(Woke(AtomicBool::new(false)));
+        let wb = futures::task::waker(woke.clone());
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(a.as_mut().poll(&mut cx).is_pending());
+        assert!(b.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
+        tx.send(()).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| a.as_mut().poll(&mut cx))).is_err());
+        drop(a);
+        assert!(woke.0.load(SeqCst), "the other caller was left waiting");
+        assert!(catch_unwind(AssertUnwindSafe(|| b.as_mut().poll(&mut cx))).is_err());
+        drop(b);
+        assert_eq!(inflight.keys(), 0);
+        let mut c = Box::pin(inflight.get(0, || async { 7 }));
+        assert_eq!(c.as_mut().poll(&mut cx), Poll::Ready(7));
+    }
+
+    proptest! {
+        #[test]
+        fn one_fetch_a_key_and_every_waiter_gets_its_answer(ops in prop::collection::vec(op(), 1..80)) {
+            let inflight = Inflight::<u8, Got>::default();
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            // the code's side: each key's last fetch's sender until it answers, the callers
+            let made = std::cell::Cell::new(0);
+            let mut senders: HashMap<u8, oneshot::Sender<Got>> = HashMap::new();
+            let mut callers: HashMap<u8, Pin<Box<dyn Future<Output = Got> + '_>>> = HashMap::new();
+            // the reference: each fetch's key, callers and answer once it has one; each
+            // caller's fetch; and the fetch a key's caller joins, until it answers and a caller
+            // takes its answer, or every caller gave up
+            let mut fetches: Vec<(u8, Vec<u8>, Option<Got>)> = vec![];
+            let mut of: HashMap<u8, usize> = HashMap::new();
+            let mut joins: HashMap<u8, usize> = HashMap::new();
+            for op in ops {
+                let woken = match op {
+                    Op::Ask(c, k) => {
+                        if callers.contains_key(&c) {
+                            continue;
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        callers.insert(c, Box::pin(inflight.get(k, || {
+                            made.set(made.get() + 1);
+                            rx.map(|r| r.unwrap_or_else(|_| Err("dropped".into())))
+                        })));
+                        let at = *joins.entry(k).or_insert_with(|| {
+                            fetches.push((k, vec![], None));
+                            senders.insert(k, tx);
+                            fetches.len() - 1
+                        });
+                        fetches[at].1.push(c);
+                        of.insert(c, at);
+                        Some(c)
+                    }
+                    Op::Answer(k, got) => {
+                        let sent = senders.remove(&k).map(|tx| tx.send(got.clone()).is_ok());
+                        let running = joins.get(&k).copied().filter(|at| fetches[*at].2.is_none());
+                        // (a fetch is there to answer exactly while the reference has one)
+                        prop_assert_eq!(sent.unwrap_or(false), running.is_some());
+                        if let Some(at) = running {
+                            fetches[at].2 = Some(got);
+                        }
+                        None
+                    }
+                    Op::Wake(c) => Some(c),
+                    Op::GiveUp(c) => {
+                        if callers.remove(&c).is_some() {
+                            let at = of[&c];
+                            fetches[at].1.retain(|x| *x != c);
+                            let k = fetches[at].0;
+                            if fetches[at].1.is_empty() && joins.get(&k) == Some(&at) {
+                                joins.remove(&k);
+                            }
+                        }
+                        None
+                    }
+                };
+                if let Some(f) = woken.and_then(|c| Some((c, callers.get_mut(&c)?))) {
+                    let (c, at) = (f.0, of[&f.0]);
+                    match (f.1.as_mut().poll(&mut cx), fetches[at].2.clone()) {
+                        (Poll::Pending, None) => {}
+                        (Poll::Ready(got), Some(want)) => {
+                            prop_assert_eq!(got, want, "caller {}", c);
+                            callers.remove(&c);
+                            fetches[at].1.retain(|x| *x != c);
+                            // (the first answer taken ends the fetch's turn as the key's)
+                            if joins.get(&fetches[at].0) == Some(&at) {
+                                joins.remove(&fetches[at].0);
+                            }
+                        }
+                        (got, want) => prop_assert!(false, "caller {}: {:?}, not {:?}", c, got, want),
+                    }
+                }
+                prop_assert_eq!(made.get(), fetches.len());
+                // a fetch no caller waits for is dropped (its receiver with it)
+                for (k, tx) in &senders {
+                    prop_assert_eq!(tx.is_canceled(), !joins.contains_key(k), "key {}", k);
+                }
+                prop_assert_eq!(inflight.keys(), joins.len());
+            }
         }
     }
 }

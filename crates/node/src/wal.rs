@@ -152,6 +152,8 @@ pub struct WalStats {
     /// Each group commit's write and fsync, and the bytes it made durable.
     pub commits: Commits,
     synced_bytes: AtomicU64,
+    /// Groups written to the log (a write each), on a caller or the WAL thread.
+    pub groups: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -170,6 +172,9 @@ impl Default for Commits {
 }
 
 type Done = oneshot::Sender<Result<Lsn, String>>;
+
+/// The batches submitted in hold scopes, in submit order, with their answers (`Wal::hold`).
+type Stash = Vec<(Batch, bool, Done)>;
 
 enum Req {
     Append {
@@ -209,6 +214,9 @@ pub struct Wal {
     /// Write caching: set while the WAL thread runs a slow step (a roll, retention), during which
     /// callers queue their batches to it instead of waiting for the log. Taken before `log`.
     gate: Arc<Mutex<bool>>,
+    /// Write caching: the hold scopes open (`Wal::hold`) and the batches submitted in them, in
+    /// submit order, with their answers. Taken after `gate`, before `log`.
+    hold: Arc<Mutex<(u32, Stash)>>,
     caching: bool,
     pub stats: Arc<WalStats>,
     pub fatal: Arc<AtomicBool>,
@@ -220,6 +228,15 @@ pub struct Wal {
     /// timing, among the restarted node's steps, and a seed would not replay.
     #[cfg(feature = "sim")]
     _closes: Arc<Closes>,
+}
+
+/// `Wal::hold`'s scope.
+pub struct Hold<'a>(&'a Wal);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 #[cfg(feature = "sim")]
@@ -283,6 +300,7 @@ impl Wal {
             _closes: Arc::new(Closes(log.clone())),
             log,
             gate,
+            hold: Arc::new(Mutex::new((0, vec![]))),
             caching,
             stats,
             fatal,
@@ -331,8 +349,29 @@ impl Wal {
             bail!("storage is fenced after a fatal error");
         }
         let (done, rx) = oneshot::channel();
+        // (its identity, the record's tag, taken before the gate and the log's lock: a batch's
+        // own is a hash of its whole body, asked for once, `Batch::ident`)
+        batch.ident();
         // held until the batch is written or queued: no batch submitted after it goes first
         let mut gate = self.caching.then(|| self.gate.lock());
+        // a hold scope open: the batch joins its stash, whatever the gate (the WalGate model's
+        // `join_stash`: queued or written now it would go before the stash's earlier batches)
+        if let Some(g) = &mut gate {
+            let mut h = self.hold.lock();
+            if h.0 > 0 {
+                // (one group takes at most `room`: past it the stash goes first, then this one
+                // waits in a new one)
+                let held: usize = h.1.iter().map(|(b, ..)| cost(b)).sum();
+                if held + cost(&batch) > self.room {
+                    let stash = std::mem::take(&mut h.1);
+                    drop(h);
+                    self.drain(g, stash);
+                    h = self.hold.lock();
+                }
+                h.1.push((batch, replaces, done));
+                return Ok(rx);
+            }
+        }
         if let Some(g) = &mut gate
             && !**g
         {
@@ -356,6 +395,95 @@ impl Wal {
             })
             .map_err(|_| anyhow::anyhow!("wal writer stopped"))?;
         Ok(rx)
+    }
+
+    /// Write caching: a hold scope. While one is open every batch submitted waits in its stash
+    /// (at most what one group takes, `room`); when a scope ends the stash is written as one
+    /// group, a write and the log's lock for a
+    /// node's whole frame of batches (`held`), each with its own LSN. With the gate up (the WAL
+    /// thread rolls or runs a step), or a stash that rolls, it goes to the thread instead,
+    /// behind what is queued there, so the caller never waits for a slow step (the WalGate
+    /// model's `queue_if_gated`). Nothing without write caching: the thread groups batches.
+    pub fn hold(&self) -> Hold<'_> {
+        if self.caching {
+            let _g = self.gate.lock();
+            self.hold.lock().0 += 1;
+        }
+        Hold(self)
+    }
+
+    /// `f`'s first poll under a hold scope: the batches it submits then are one group, and the
+    /// rest of `f` runs without one (a frame of appends or replicates: each submits before its
+    /// first wait).
+    pub async fn held<F: std::future::Future>(&self, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let first = {
+            let _h = self.hold();
+            futures::poll!(f.as_mut())
+        };
+        match first {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => f.await,
+        }
+    }
+
+    /// The end of a hold scope (`Hold::drop`): what is held so far is written (or queued),
+    /// whether other scopes are open or not; what they submit after waits for their ends.
+    fn release(&self) {
+        if !self.caching {
+            return;
+        }
+        let mut gate = self.gate.lock();
+        let stash = {
+            let mut h = self.hold.lock();
+            h.0 -= 1;
+            std::mem::take(&mut h.1)
+        };
+        self.drain(&mut gate, stash);
+    }
+
+    /// Writes a stash as one group under the log's lock, or with the gate up (`gated`), or a
+    /// stash that rolls, queues it to the thread, behind what waits there. Called with the
+    /// gate's mutex held: nothing submitted after goes first.
+    fn drain(&self, gated: &mut bool, stash: Stash) {
+        if stash.is_empty() {
+            return;
+        }
+        // (the thread outlives every sender: were it gone, `done` dropped is the waiter's error)
+        let queue = |stash: Stash| {
+            for (batch, replaces, done) in stash {
+                let _ = self.tx.send(Req::Append {
+                    batch,
+                    replaces,
+                    done,
+                });
+            }
+        };
+        if *gated {
+            return queue(stash);
+        }
+        let log = self.log.lock();
+        let t = stamp(&self.stats);
+        let items: Vec<(Meta, bytes::Bytes)> = (stash.iter())
+            .map(|(b, replaces, _)| (meta(b, *replaces, t), b.bytes.clone()))
+            .collect();
+        if log.rolls(&items) {
+            drop(log);
+            *gated = true; // the WAL thread rolls; what comes after queues behind the stash
+            return queue(stash);
+        }
+        match self.write(log, &items) {
+            Ok(first) => {
+                for (i, (.., done)) in stash.into_iter().enumerate() {
+                    let _ = done.send(Ok(first + i as u64));
+                }
+            }
+            Err(e) => {
+                for (.., done) in stash {
+                    let _ = done.send(Err(e.clone()));
+                }
+            }
+        }
     }
 
     /// Write caching: appends a batch that does not roll on the calling thread, and wakes the WAL
@@ -524,7 +652,7 @@ fn meta(b: &Batch, replaces: bool, time_ms: u64) -> Meta {
         },
         first_seq: b.id.first_seq,
         count: b.count,
-        tag: b.ident,
+        tag: b.ident(),
         time_ms,
         // (when it was accepted, carried with it: this group's time, where it was accepted here)
         accept_ms: b.accept_ms.unwrap_or(time_ms),
@@ -544,6 +672,7 @@ fn publish(
     if log.is_fenced() {
         fatal.store(true, Ordering::Release);
     }
+    stats.groups.fetch_add(1, Ordering::Relaxed);
     let s = log.stats();
     if stats.syncs.swap(s.syncs, Ordering::Relaxed) < s.syncs {
         let synced = s.synced_bytes - stats.synced_bytes.swap(s.synced_bytes, Ordering::Relaxed);
@@ -786,6 +915,8 @@ fn writer(
         // waits for the next group (the log refuses a group that does not fit, all of it)
         #[cfg(any(test, feature = "test-util"))]
         drop(stats.commit.lock());
+        #[cfg(any(test, feature = "test-util"))]
+        crate::panics::fault("wal");
         let mut group = queued.take(room);
         last_group = group.len();
         if let Some((.., before, owed)) = job.as_mut() {
@@ -818,6 +949,191 @@ fn writer(
                 }
             }
         }
+    }
+}
+
+/// A frame's batches under write caching, held and written as one group (the WalGate model's
+/// hold scope, crates/models/src/wal.rs: `join_stash`, `queue_if_gated`).
+#[cfg(test)]
+mod model_hold {
+    use super::*;
+    use crate::proto::LogId;
+
+    fn at(seq: u64, len: usize) -> Batch {
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let b = Batch::parse(Batch::encode(&log, seq, &[(1, &vec![7u8; len][..])]).unwrap());
+        b.unwrap()
+    }
+
+    fn caching(dir: &std::path::Path, segment: u64) -> Wal {
+        let mut c = Config::new(dir);
+        (c.segment_size, c.flush_delay_ms, c.flush_bytes) = (segment, 60_000, 1 << 30);
+        Wal::open(c).unwrap()
+    }
+
+    /// Why: a node's frame of single-event batches was a write each under write caching, a
+    /// pwrite and the log's lock a batch: 17-19% of a replica's CPU at one record a batch. Held,
+    /// the frame's batches are one group, in the order submitted, each its own LSN.
+    #[tokio::test]
+    async fn a_frame_held_is_written_as_one_group_in_submit_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 64 << 20);
+        let before = wal.stats.groups.load(Ordering::Relaxed);
+        let rxs: Vec<_> = {
+            let _h = wal.hold();
+            (0..8)
+                .map(|seq| wal.submit(at(seq, 100)).unwrap())
+                .collect()
+        };
+        for (seq, rx) in rxs.into_iter().enumerate() {
+            assert_eq!(
+                Wal::durable(rx).await.unwrap(),
+                seq as u64,
+                "in submit order"
+            );
+        }
+        assert_eq!(
+            wal.stats.groups.load(Ordering::Relaxed) - before,
+            1,
+            "one write"
+        );
+    }
+
+    /// Why (`queue_if_gated`, `join_stash`): with the gate up (the WAL thread rolls) the held
+    /// batches go to the thread behind what is queued, and a batch submitted after them, gate up
+    /// or not, behind them: written in submit order, the caller never waiting for the roll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_held_across_a_roll_keeps_submit_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 1 << 20);
+        let mut rxs = vec![];
+        for seq in 0..40 {
+            // (the rolls, every tenth, fall on held batches)
+            let h = (seq % 5 != 2).then(|| wal.hold());
+            rxs.push(wal.submit(at(seq, 100 << 10)).unwrap());
+            drop(h);
+        }
+        for (seq, rx) in rxs.into_iter().enumerate() {
+            assert_eq!(
+                Wal::durable(rx).await.unwrap(),
+                seq as u64,
+                "in submit order"
+            );
+        }
+        assert!(
+            wal.stats.segments.load(Ordering::Relaxed) > 1,
+            "never rolled"
+        );
+    }
+
+    /// Why: holds overlap (frames on two workers at once). Written only once the last ended,
+    /// a stash grew and its acks waited for as long as the scopes kept overlapping: each end
+    /// writes what is held so far, and what comes after waits for the next.
+    #[tokio::test]
+    async fn each_hold_s_end_writes_what_is_held_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 64 << 20);
+        let before = wal.stats.groups.load(Ordering::Relaxed);
+        let outer = wal.hold();
+        let a = wal.submit(at(0, 100)).unwrap();
+        let inner = wal.hold();
+        let b = wal.submit(at(1, 100)).unwrap();
+        drop(inner);
+        assert_eq!(
+            wal.stats.groups.load(Ordering::Relaxed) - before,
+            1,
+            "written"
+        );
+        let c = wal.submit(at(2, 100)).unwrap();
+        drop(outer);
+        let lsns = [a, b, c].map(|rx| futures::executor::block_on(Wal::durable(rx)).unwrap());
+        assert_eq!(lsns, [0, 1, 2]);
+        assert_eq!(wal.stats.groups.load(Ordering::Relaxed) - before, 2);
+    }
+
+    /// Why: once every scope ended a batch is written as it comes: a scope's end that left the
+    /// count of open scopes up stashed every later batch, never written and never acked.
+    #[tokio::test]
+    async fn after_the_last_hold_ends_a_batch_is_written_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 64 << 20);
+        drop((wal.hold(), wal.hold()));
+        let before = wal.stats.groups.load(Ordering::Relaxed);
+        let rx = wal.submit(at(0, 100)).unwrap();
+        assert_eq!(wal.stats.groups.load(Ordering::Relaxed) - before, 1);
+        Wal::durable(rx).await.unwrap();
+    }
+
+    /// Why: a scope that held nothing writes nothing (a frame of reads, or of batches all
+    /// refused before the log), and a stash the log refuses fails each of its batches, never
+    /// acks one.
+    #[tokio::test]
+    async fn an_empty_hold_writes_nothing_and_a_refused_stash_fails_each_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 64 << 20);
+        let before = wal.stats.groups.load(Ordering::Relaxed);
+        drop(wal.hold());
+        assert_eq!(wal.stats.groups.load(Ordering::Relaxed), before);
+        wal.close();
+        let rxs: Vec<_> = {
+            let _h = wal.hold();
+            (0..2)
+                .map(|seq| wal.submit(at(seq, 100)).unwrap())
+                .collect()
+        };
+        for rx in rxs {
+            assert!(Wal::durable(rx).await.is_err());
+        }
+    }
+
+    /// Why: one group must fit what the log takes at once (`room`): a stash past it, frames of
+    /// several peers held together, was refused whole by the log, every batch of it failed (a
+    /// claimed one fences the node). A batch that would take the stash past it writes the stash
+    /// first.
+    #[tokio::test]
+    async fn a_stash_never_grows_past_what_one_group_may_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 256 << 20);
+        let n = 3 * wal.room / (1 << 20) + 1;
+        let rxs: Vec<_> = {
+            let _h = wal.hold();
+            (0..n as u64)
+                .map(|seq| wal.submit(at(seq, 1 << 20)).unwrap())
+                .collect()
+        };
+        for (seq, rx) in rxs.into_iter().enumerate() {
+            assert_eq!(
+                Wal::durable(rx).await.unwrap(),
+                seq as u64,
+                "stored, in submit order"
+            );
+        }
+    }
+
+    /// Why: a stash that fills `room` exactly is one group the log takes: written early, its
+    /// batches cost a write more each time the frames' sizes add up to a segment.
+    #[tokio::test]
+    async fn a_stash_that_fills_one_group_exactly_is_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = caching(dir.path(), 1 << 20);
+        let a = at(0, wal.room / 2);
+        let len = (1..4096)
+            .map(|d| wal.room / 2 - d)
+            .find(|&len| cost(&a) + cost(&at(1, len)) == wal.room)
+            .expect("a size that fills the group");
+        let before = wal.stats.groups.load(Ordering::Relaxed);
+        let rxs = {
+            let _h = wal.hold();
+            [wal.submit(a).unwrap(), wal.submit(at(1, len)).unwrap()]
+        };
+        for rx in rxs {
+            Wal::durable(rx).await.unwrap();
+        }
+        assert_eq!(wal.stats.groups.load(Ordering::Relaxed) - before, 1);
     }
 }
 
@@ -885,6 +1201,9 @@ mod tests {
         let mut rolled = false;
         for seq in 0..20 {
             let b = Batch::parse(Batch::encode(&log, seq, &[(1, &p[..])]).unwrap()).unwrap();
+            // (its identity taken as the node takes it, by the store's reserve before it
+            // submits: a hash of 4 MiB in a debug build is most of a roll's time)
+            b.ident();
             let segments = wal.stats.segments.load(Ordering::Relaxed);
             let t = crate::clock::now();
             let rx = wal.submit(b).unwrap();
@@ -2042,6 +2361,7 @@ impl Wal {
 
 /// The WAL's threads under shuttle (`--cfg shuttle`, ci.yml's `shuttle` job): random and PCT
 /// schedules of appenders (`Wal::submit_as`, under write caching on the caller behind the gate),
+/// some in hold scopes (`Wal::hold`, the WalGate model's `join_stash` and `queue_if_gated`),
 /// the WAL thread (`writer`: group commit, rolls, retention), a retention caller (`Wal::seal`
 /// and `Wal::drop_until`, which raise the gate, the drop's files then removed or recycled on the
 /// caller; `Wal::sync`, whose fsync runs off the log's lock with the gate down) and a reader, on
@@ -2103,10 +2423,17 @@ mod model_shuttle {
             .map(|w| {
                 let wal = wal.clone();
                 thread::spawn(move || {
-                    // a writer log's batches in flight together, as a connection pipelines them
-                    let acks: Vec<_> = (0..BATCHES)
-                        .map(|seq| wal.submit(batch(w, seq)).unwrap())
-                        .collect();
+                    // a writer log's batches in flight together, as a connection pipelines them;
+                    // two writers' first ones in a frame (`Wal::hold`), which every submit
+                    // meanwhile joins, whoever's
+                    let mut h = (w < 2).then(|| wal.hold());
+                    let mut acks = vec![];
+                    for seq in 0..BATCHES {
+                        acks.push(wal.submit(batch(w, seq)).unwrap());
+                        if seq == 1 {
+                            drop(h.take());
+                        }
+                    }
                     (acks.into_iter())
                         .map(|rx| block_on(Wal::durable(rx)).unwrap())
                         .collect::<Vec<Lsn>>()

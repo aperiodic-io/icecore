@@ -24,6 +24,12 @@ repository = "https://github.com/aperiodic-io/icecore"
 # icecore-client say the older one CI also builds them with
 rust-version = "1.97"
 
+# (a batch's identity is xxh3 of its whole body, an earlier change: unoptimised, 155x slower, a core's worth
+# at the fairness scenario's load, and a debug node bound by its CPU, not its log, gives no
+# tenant turns)
+[profile.dev.package.xxhash-rust]
+opt-level = 3
+
 [profile.release]
 debug = 1
 codegen-units = 4

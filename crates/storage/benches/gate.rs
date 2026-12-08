@@ -10,7 +10,7 @@ fn meta(i: u64) -> Meta {
         key: b"market/writer-7/1".to_vec(),
         first_seq: i,
         count: 100,
-        tag: i as u32,
+        tag: i,
         time_ms: 1_700_000_000_000,
         accept_ms: 1_700_000_000_000,
     }

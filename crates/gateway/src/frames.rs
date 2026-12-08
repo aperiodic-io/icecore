@@ -689,7 +689,7 @@ impl Gateway {
             .encode()
         };
         let batch = decode_append(body.clone()).ok().map(|(_, batch)| batch);
-        let crc = batch.as_ref().map_or(0, batch_crc);
+        let crc = ack_crc(batch.as_ref().map_or(0, batch_ident));
         let t = match self.tenant(who).await {
             Ok(Some(t)) => t,
             Ok(None) => return ack(AckStatus::Rejected, crc),

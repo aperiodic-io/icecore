@@ -1,7 +1,6 @@
 package icecore
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -31,14 +30,13 @@ func TestReapTakesArrivedOutcomesInOrder(t *testing.T) {
 	}
 }
 
-// An outcome received from Oldest finishes the batch through Reaped, as Reap would; an
-// unknown outcome leaves the batch to be sent again.
+// An outcome received from Oldest finishes the batch through Reaped, as Reap would.
 func TestReapedFinishesTheOldest(t *testing.T) {
 	p := &Producer{flying: map[uint64]bool{}}
 	a := make(chan error, 1)
 	p.inFlight = []flight{{ack: a}}
-	a <- errors.New("timeout")
-	if err := p.Reaped(<-p.Oldest()); err == nil || len(p.inFlight) != 0 || len(p.unsent) != 1 {
-		t.Fatalf("Reaped: err %v, %d in flight, %d unsent; want an error, 0, 1", err, len(p.inFlight), len(p.unsent))
+	a <- ErrOutcomeUnknown
+	if err := p.Reaped(<-p.Oldest()); err == nil || len(p.inFlight) != 0 {
+		t.Fatalf("Reaped: err %v, %d in flight; want an error, none", err, len(p.inFlight))
 	}
 }

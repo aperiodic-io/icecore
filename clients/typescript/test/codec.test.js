@@ -1,5 +1,5 @@
 // The codec in the SDK: the WebAssembly encoder against the Rust encoder's own bytes
-// (clients/codec/fixture.json, which the Rust test writes and decodes back), and the writer
+// (clients/fixtures/codec.json, which the Rust test writes and decodes back), and the writer
 // that sends what it encodes under keys, against the fake door.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { Encoder, memoryBytes } from '../codec.js';
 import { Icecore, RateLimited } from '../index.js';
 import { fake } from './fake.js';
 
-const fixture = JSON.parse(readFileSync(new URL('../../codec/fixture.json', import.meta.url)));
+const fixture = JSON.parse(readFileSync(new URL('../../fixtures/codec.json', import.meta.url)));
 const events = fixture.events.map((h) => Buffer.from(h, 'hex'));
 const hex = (b) => Buffer.from(b).toString('hex');
 

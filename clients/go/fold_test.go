@@ -176,8 +176,8 @@ func TestABatchThatRepeatsADedupIdInFlightWaitsForIt(t *testing.T) {
 	p := cl.Producer("s", "w")
 	first := make(chan error, 1)
 	id := DedupKey([]byte("a"))
-	p.inFlight = []flight{{first, []uint64{leU64(id)}, nil}}
-	p.flying = map[uint64]bool{leU64(id): true}
+	p.inFlight = []flight{{ack: first, ids: []uint64{idDigest(id)}, epoch: p.log.Epoch}}
+	p.flying = map[uint64]bool{idDigest(id): true}
 	p.dedups = true
 
 	p.Send(1, []byte("b"), []byte("other"))
@@ -185,7 +185,7 @@ func TestABatchThatRepeatsADedupIdInFlightWaitsForIt(t *testing.T) {
 		t.Fatalf("another id waited: %v, %d in flight", err, p.InFlight())
 	}
 	p.inFlight = p.inFlight[:1] // (the bogus node's append is not waited for)
-	delete(p.flying, leU64(DedupKey([]byte("b"))))
+	delete(p.flying, idDigest(DedupKey([]byte("b"))))
 
 	p.Send(2, []byte("a"), []byte("again"))
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -197,17 +197,9 @@ func TestABatchThatRepeatsADedupIdInFlightWaitsForIt(t *testing.T) {
 	if err := p.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if p.InFlight() != 1 || !p.flying[leU64(id)] || len(p.flying) != 1 {
+	if p.InFlight() != 1 || !p.flying[idDigest(id)] || len(p.flying) != 1 {
 		t.Fatalf("%d in flight, ids %v", p.InFlight(), p.flying)
 	}
-}
-
-func leU64(b []byte) uint64 {
-	var x uint64
-	for i := 7; i >= 0; i-- {
-		x = x<<8 | uint64(b[i])
-	}
-	return x
 }
 
 // (crates/client's forget tests, ported)

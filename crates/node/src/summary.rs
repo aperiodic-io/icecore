@@ -13,6 +13,7 @@
 //! older one loudly instead of misreading it.
 
 use crate::store::{Age, Cold, ColdStream};
+use anyhow::Context;
 use icecore_storage::Lsn;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,15 @@ const RETIRED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("retired");
 const CHECKPOINT: &str = "checkpoint";
 /// Present once a look at all the object store holds went through on this disk (`set_adopted`).
 const ADOPTED: &str = "adopted";
+/// The list of nodes a cluster adopted (`Db::placement`; 11: was `placement.json`).
+const PLACEMENT: &str = "placement";
+/// The faults a test injects into a carry (`Db::carry`): a crash before its commit, after it,
+/// and after the file's removal.
+pub(crate) const CARRY_STEPS: [&str; 3] = [
+    "carry:before_commit",
+    "carry:after_commit",
+    "carry:after_remove",
+];
 /// The chunks the object store holds of each log (`tier::Uploader`): by the log's key and the
 /// chunk's end, its pack and place there (`Remote`).
 const REMOTE: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("remote");
@@ -47,7 +57,12 @@ const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names
 /// summary, and no log's time is worth that.
 /// 10: the database has the tables `REMOTE` and `PACK_NAMES` (the chunks the object store
 /// holds, `tier`), whose values are of 10 on. A summary of 10 is one of 9, and none is written.
-pub const VERSION: u8 = 10;
+/// 11: the database has the owned streams' copies (`owned::TABLE`, which were `owned.redb`) and
+/// the list of nodes a cluster adopted (`META`'s `placement`, which was `placement.json`), each
+/// carried from its file once (`Db::carry`). The checkpoint is written as 11: a release before
+/// it would find neither file, start with no fence and the config's list, and must refuse the
+/// database instead. A summary of 11 is one of 9, and none is written.
+pub const VERSION: u8 = 11;
 /// The format of a retired writer log's value; bumped on any change.
 /// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
 /// says it all (none), so the release before reads it.
@@ -75,7 +90,8 @@ pub struct Remote {
     pub accept_ms: u64,
 }
 
-/// A row of `REMOTE`, sealed as a summary is, of `VERSION` (10, the first with the table).
+/// A row of `REMOTE`, sealed as a summary is, of `VERSION` (10 on: 10 the first with the
+/// table, 11 of the same layout).
 pub fn encode_remote(r: &Remote) -> Vec<u8> {
     let mut w = W(vec![VERSION]);
     for x in [
@@ -520,11 +536,10 @@ pub fn decode_retired(b: &[u8]) -> Option<(LogSum, Lsn)> {
     r.0.is_empty().then_some((l, since))
 }
 
-/// Version 4 with nothing doomed: the checkpoint did not change at 5, 6 or 7, and the
-/// releases before read it. 8 with something doomed, which they refuse.
+/// Version 11 (`VERSION`): the releases before refuse it, as they would miss the owned
+/// streams and the placement the database now holds. Laid out as 8 is.
 pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
-    let doomed = !c.doomed.is_empty() || c.residue > 0;
-    let mut w = W(vec![if doomed { 8 } else { 4 }]);
+    let mut w = W(vec![VERSION]);
     for x in [
         c.cold_end,
         c.contiguous,
@@ -561,14 +576,12 @@ pub fn encode_checkpoint(c: &Checkpoint) -> Vec<u8> {
         w.u64(inc);
         w.u64(lsn);
     }
-    if doomed {
-        w.u64(c.doomed.len() as u64);
-        for &(lsn, at) in &c.doomed {
-            w.u64(lsn);
-            w.u64(at);
-        }
-        w.u64(c.residue);
+    w.u64(c.doomed.len() as u64);
+    for &(lsn, at) in &c.doomed {
+        w.u64(lsn);
+        w.u64(at);
     }
+    w.u64(c.residue);
     w.done()
 }
 
@@ -700,7 +713,9 @@ impl Db {
             let mut b = redb::Database::builder();
             let s = Db::shared(b.set_cache_size(cache).create(path).map_err(err)?)?;
             // (the file's directory entry, durable before a checkpoint is: Directory entries are
-            // durable; lost, the next start rebuilds from the log, retention floors and all)
+            // durable; lost, the next start rebuilds its summaries from the log, retention floors and
+            // all, but not the owned streams' copies or a cluster's placement, 11 on: a rebuild
+            // that finds owner logs is refused, `LocalNode::open_any`)
             let dir = path.parent().unwrap_or(".".as_ref());
             std::fs::File::open(dir)
                 .and_then(|d| d.sync_all())
@@ -720,6 +735,7 @@ impl Db {
         tx.open_table(RETIRED).map_err(err)?;
         tx.open_table(REMOTE).map_err(err)?;
         tx.open_table(PACK_NAMES).map_err(err)?;
+        tx.open_table(crate::owned::TABLE).map_err(err)?;
         tx.commit().map_err(err)?;
         let (table, fail_at, reads) = Default::default();
         Ok(Shared {
@@ -762,6 +778,58 @@ impl Db {
             true => Err(err(format!("failpoint {at}"))),
             false => Ok(()),
         }
+    }
+
+    /// The database itself (the owned streams' copies, `owned::Copies`, share it).
+    pub(crate) fn redb(&self) -> &redb::Database {
+        &self.s().db
+    }
+
+    /// Carries a file of a node before version 11 into the database, once (`owned::Copies::open`,
+    /// icecore-cluster's placement): `put` writes what it held in one durable commit, then the
+    /// file is removed and its directory synced (Directory entries are durable). A crash before
+    /// the removal finds the file again at the next start, which writes the same again.
+    pub(crate) fn carry(
+        &self,
+        file: &std::path::Path,
+        put: impl FnOnce(&redb::WriteTransaction) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let [before, after, removed] = CARRY_STEPS;
+        let tx = write(self.redb())?;
+        put(&tx)?;
+        self.fault(before).map_err(anyhow::Error::msg)?;
+        tx.commit()?;
+        self.fault(after).map_err(anyhow::Error::msg)?;
+        std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
+        self.fault(removed).map_err(anyhow::Error::msg)?;
+        let dir = file.parent().unwrap_or(".".as_ref());
+        std::fs::File::open(dir)?.sync_all()?;
+        tracing::info!("{} carried into the streams database", file.display());
+        Ok(())
+    }
+
+    /// The list of nodes a cluster adopted, as icecore-cluster encodes it (`set_placement`).
+    pub fn placement(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let tx = self.redb().begin_read()?;
+        let got = tx.open_table(META)?.get(PLACEMENT)?;
+        Ok(got.map(|v| v.value().to_vec()))
+    }
+
+    /// Stores the list of nodes a cluster adopted, durably before it returns.
+    pub fn set_placement(&self, b: &[u8]) -> anyhow::Result<()> {
+        self.fault("placement:write").map_err(anyhow::Error::msg)?;
+        let tx = write(self.redb())?;
+        tx.open_table(META)?.insert(PLACEMENT, b)?;
+        Ok(tx.commit()?)
+    }
+
+    /// `set_placement` of `b`, which `file` (a `placement.json` of a node before 11) held, then
+    /// the file removed (`carry`).
+    pub fn carry_placement(&self, file: &std::path::Path, b: &[u8]) -> anyhow::Result<()> {
+        self.carry(file, |tx| {
+            tx.open_table(META)?.insert(PLACEMENT, b)?;
+            Ok(())
+        })
     }
 
     /// Summaries read by every handle of this database so far (tests).
@@ -1333,7 +1401,8 @@ mod props {
         /// floor (`Log::gone`) makes a summary version 7, and a log out of order with its top
         /// known (`LogSum::top`) version 8, as a checkpoint with something doomed is; nothing
         /// version 9 (a log's newest time, `LogSum::newest`, is rebuilt from 8: a two-writer
-        /// rollback in features/upgrade.feature found every such stream refused).
+        /// rollback in features/upgrade.feature found every such stream refused). The
+        /// checkpoint is the exception: 11 always (`encode_checkpoint`).
         #[test]
         fn what_version_4_can_say_is_written_as_version_4(s in stream(), c in checkpoint()) {
             let mut plain = StreamSum { retired: false, ..s.clone() };
@@ -1354,8 +1423,10 @@ mod props {
             if !gone && !top {
                 prop_assert_eq!(encode_stream(&s), encode_stream_as(&s, v));
             }
-            let doomed = !c.doomed.is_empty() || c.residue > 0;
-            prop_assert_eq!(encode_checkpoint(&c)[0], if doomed { 8 } else { 4 });
+            // (the checkpoint alone is written as 11, whatever it says: a release before 11
+            // must refuse a database whose owned streams and placement it would not find)
+            prop_assert_eq!(encode_checkpoint(&c)[0], VERSION);
+            prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&c)), Some(c.clone()));
             let none = Checkpoint { doomed: vec![], residue: 0, ..c };
             prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&none)), Some(none));
         }
@@ -1414,17 +1485,18 @@ mod props {
             prop_assert_eq!(body[at - 1], 0, "the floor");
             let old = [&body[..at - 1], &body[at..]].concat();
             prop_assert_eq!(decode_stream(&seal(2, &old)), None);
-            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 10");
+            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 11");
             prop_assert_eq!(decode_stream(&seal(3, body)), None);
-            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 10");
+            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 11");
             prop_assert_eq!(decode_stream(&encode_stream(&s)), Some(s));
-            // the checkpoint did not change between them
+            // the checkpoint did not change between them (written as 11: as 4 is, and what is
+            // doomed, none, which 4 does not hold)
             let c = encode_checkpoint(&Checkpoint::default());
-            let c = &c[1..c.len() - 4];
+            let c = &c[1..c.len() - 4 - 2];
             prop_assert_eq!(decode_checkpoint(&seal(4, c)), Some(Checkpoint::default()));
             prop_assert_eq!(decode_checkpoint(&seal(3, c)), None);
             if !(4..=VERSION).contains(&other) {
-                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 10"));
+                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 11"));
                 prop_assert_eq!(decode_stream(&seal(other, &old)), None);
                 prop_assert_eq!(decode_stream(&seal(other, body)), None);
                 prop_assert_eq!(decode_checkpoint(&seal(other, c)), None);
@@ -1580,7 +1652,7 @@ mod props {
             tx.commit().unwrap();
             *lock(&db.s().table) = None;
         };
-        let old = "format 2: this node reads 4 to 10";
+        let old = "format 2: this node reads 4 to 11";
         // one in the middle of the table hides none after it from a walk of every stream (a
         // node's inventory, retention's cut): those are visited, then it is refused, named
         let sum = |bytes| StreamSum {

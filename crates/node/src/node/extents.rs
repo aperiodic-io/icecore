@@ -604,7 +604,7 @@ mod props_event {
 #[cfg(test)]
 mod model_arenas {
     use super::*;
-    use crate::proto::{batch_crc, encode_log_key};
+    use crate::proto::{batch_ident, encode_log_key};
     use crate::store::Dormancy;
     use crate::summary::Db;
     use icecore_storage::record::Meta;
@@ -675,7 +675,7 @@ mod model_arenas {
             key: encode_log_key(id),
             first_seq: seq,
             count: 1,
-            tag: batch_crc(&b.bytes),
+            tag: batch_ident(&b.bytes),
             time_ms: time,
             accept_ms: time,
         };
@@ -832,7 +832,7 @@ mod model_arenas {
                 key: encode_log_key(&plain),
                 first_seq: seq,
                 count: 1,
-                tag: batch_crc(&b.bytes),
+                tag: batch_ident(&b.bytes),
                 time_ms: 200 + seq,
                 accept_ms: 200 + seq,
             };

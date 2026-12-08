@@ -153,7 +153,7 @@ async fn write(node: &LocalNode, to: &Path, body_path: &Path, part: &Path) -> Re
     let mut body = File::open(body_path)?;
     {
         let mut out = std::io::BufWriter::new(File::create(part)?);
-        out.write_all(&pack_head(&index))?;
+        out.write_all(&pack_head(&index, false))?;
         std::io::copy(&mut body, &mut out)?;
         out.into_inner()?.sync_all()?;
     }
@@ -599,7 +599,7 @@ mod props {
             epoch: 1,
         };
         let file = d.path().join("f");
-        let pack = crate::archive::encode_pack(&[(log, crate::archive::Item::Tomb)]);
+        let pack = crate::archive::encode_pack(&[(log, crate::archive::Item::Tomb)], false);
         std::fs::write(&file, pack).unwrap();
         let e = verify(&file).unwrap_err();
         assert!(format!("{e:#}").contains("a mark"), "{e:#}");

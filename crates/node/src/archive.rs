@@ -16,7 +16,7 @@ pub const CHUNK: &[u8; 4] = b"PCAR";
 /// The most a chunk's batches take, compressed or not: a batch is at most a frame, and a chunk
 /// adds a batch to what is under its writer's chunk size (a pass's, 8 MiB; a backup's, 1 MiB).
 pub const MAX_CHUNK: u64 = 64 << 20;
-/// A chunk's batches this long or longer are put compressed (zstd level 3): a frame costs more
+/// A chunk's batches this long or longer are put compressed (zstd, `proto::ZSTD_LEVEL`): a frame costs more
 /// than it saves on a few small batches.
 pub const ZSTD_FROM: usize = 4 << 10;
 /// The encodings of a chunk's batches.
@@ -87,8 +87,7 @@ pub fn encode_chunk(
         true => {
             body.push(ZSTD);
             body.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-            // (level 3 of bytes in memory cannot fail)
-            body.extend_from_slice(&zstd::bulk::compress(&raw, 3).expect("zstd of a chunk"));
+            body.extend_from_slice(&crate::proto::zstd_compress(&raw));
         }
         false => {
             body.push(RAW);
@@ -175,7 +174,7 @@ pub fn decode_chunk(b: &[u8], log: &LogId, from: u64, to: u64) -> Result<Chunk> 
     let whole = match head.encoding {
         RAW => Bytes::copy_from_slice(head.rest),
         _ => {
-            let raw = zstd::bulk::decompress(head.rest, head.raw_len as usize)
+            let raw = crate::proto::zstd_decompress(head.rest, head.raw_len as usize)
                 .context("a chunk's batches do not decompress")?;
             ensure!(
                 raw.len() as u64 == head.raw_len,
@@ -219,11 +218,24 @@ pub fn scope(stream: &str) -> &str {
 /// A pack: the chunks of many logs in one object, and the marks of what their archivers
 /// decided (icecore-models `archive_pack`, results/archive-packing.md). Bumped on any change.
 /// (1: of chunks of `VERSION` 2, never released: a node of 1 refuses a pack of 3's chunks at its
-/// index, before it reads any.)
+/// index, before it reads any. 2: no flags; still read, as shared. 3: a flags byte, `SPLIT`.)
 pub const PACK: &[u8; 4] = b"PCAP";
-pub const PACK_VERSION: u8 = 2;
-/// What a pack's head is before its index: the magic, the version, the index's length.
-pub const PACK_HEAD: usize = 9;
+pub const PACK_VERSION: u8 = 3;
+/// What a pack's head is before its index: the magic, the version, the flags (from 3), the
+/// index's length. A reader takes this much first; a pack of 2's head is a byte shorter.
+pub const PACK_HEAD: usize = 10;
+/// A pack's flag: it holds one stream's entries alone (audit §7.2, stream splitting), and
+/// compaction never puts it again for space: it goes whole once nothing in it is live.
+pub const SPLIT: u8 = 1;
+
+/// The head's length of a pack of version `v`; None: a version this node does not read.
+fn head_len(v: u8) -> Option<usize> {
+    match v {
+        2 => Some(PACK_HEAD - 1),
+        PACK_VERSION => Some(PACK_HEAD),
+        _ => None,
+    }
+}
 
 /// What a pack says of one of its logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +257,7 @@ pub enum Entry {
 }
 
 /// What goes into a pack of a log: a chunk's bytes, or a mark.
+#[derive(Clone)]
 pub enum Item {
     Chunk {
         from: u64,
@@ -267,7 +280,8 @@ fn put_log(out: &mut Vec<u8>, log: &LogId) {
 
 /// The pack of `items`: its head and index, sealed by a CRC of their own, then each chunk's
 /// bytes in turn. A reader takes the index alone (`pack_index`) and each chunk by its range.
-pub fn encode_pack(items: &[(LogId, Item)]) -> Vec<u8> {
+/// `split`: the items are one stream's alone (`SPLIT`).
+pub fn encode_pack(items: &[(LogId, Item)], split: bool) -> Vec<u8> {
     let entries: Vec<(LogId, Entry)> = (items.iter())
         .map(|(log, item)| {
             let entry = match item {
@@ -291,7 +305,7 @@ pub fn encode_pack(items: &[(LogId, Item)]) -> Vec<u8> {
             (log.clone(), entry)
         })
         .collect();
-    let mut out = pack_head(&entries);
+    let mut out = pack_head(&entries, split);
     for (_, item) in items {
         if let Item::Chunk { bytes, .. } = item {
             out.extend_from_slice(bytes);
@@ -302,7 +316,7 @@ pub fn encode_pack(items: &[(LogId, Item)]) -> Vec<u8> {
 
 /// A pack's head and index, sealed by a CRC of their own, for `entries` (a chunk's `off` is
 /// not written: the chunks follow the index in its order, each `len` bytes).
-pub fn pack_head(entries: &[(LogId, Entry)]) -> Vec<u8> {
+pub fn pack_head(entries: &[(LogId, Entry)], split: bool) -> Vec<u8> {
     let mut index = vec![];
     index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (log, entry) in entries {
@@ -333,6 +347,7 @@ pub fn pack_head(entries: &[(LogId, Entry)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PACK_HEAD + index.len() + 4);
     out.extend_from_slice(PACK);
     out.push(PACK_VERSION);
+    out.push(if split { SPLIT } else { 0 });
     out.extend_from_slice(&(index.len() as u32).to_le_bytes());
     out.extend_from_slice(&index);
     let crc = crc32c::crc32c(&out);
@@ -364,21 +379,36 @@ pub fn rewrite_items(pack: &Bytes, keep: &[(LogId, Entry)]) -> Vec<(LogId, Item)
     keep.iter().map(|(log, e)| (log.clone(), item(e))).collect()
 }
 
-/// How many bytes of a pack its head and index take, by its head (the first `PACK_HEAD`).
+/// A pack's head: where its index begins, the index's length, and its flags (none for a pack
+/// of 2). None: not a pack's head, cut short, or of a version this node does not read. (Plain
+/// options and no allocation: Kani proves it, `proofs`.)
+pub fn walk_head(head: &[u8]) -> Option<(usize, usize, u8)> {
+    if head.get(..4)? != PACK {
+        return None;
+    }
+    let at = head_len(*head.get(4)?)?;
+    let len = u32::from_le_bytes(head.get(at - 4..at)?.try_into().ok()?) as usize;
+    let flags = if at == PACK_HEAD { head[5] } else { 0 };
+    Some((at, len, flags))
+}
+
+/// How many bytes of a pack its head and index take, by its head (its first `PACK_HEAD`, or
+/// a pack of 2's 9: no pack is shorter than either).
 pub fn pack_index_len(head: &[u8]) -> Result<usize> {
-    ensure!(
-        head.len() >= PACK_HEAD,
-        "a pack's head of {} bytes",
-        head.len()
-    );
+    ensure!(head.len() >= 5, "a pack's head of {} bytes", head.len());
     ensure!(&head[..4] == PACK, "not a pack");
     ensure!(
-        head[4] == PACK_VERSION,
-        "pack version {}: this node reads {PACK_VERSION}",
+        head_len(head[4]).is_some(),
+        "pack version {}: this node reads 2 and {PACK_VERSION}",
         head[4]
     );
-    let len = u32::from_le_bytes(head[5..9].try_into()?) as usize;
-    Ok(PACK_HEAD + len + 4)
+    let (at, len, _) = walk_head(head).context("a pack's head cut short")?;
+    Ok(at + len + 4)
+}
+
+/// Whether a pack whose head is `head` is split (`SPLIT`); a pack of 2 never is.
+pub fn pack_split(head: &[u8]) -> bool {
+    walk_head(head).is_some_and(|h| h.2 & SPLIT != 0)
 }
 
 /// The index of a pack `size` bytes long, from its first bytes (at least `pack_index_len`):
@@ -392,7 +422,13 @@ pub fn pack_index(b: &[u8], size: u64) -> Result<Vec<(LogId, Entry)>> {
         crc32c::crc32c(body) == u32::from_le_bytes(crc.try_into()?),
         "a pack's index: checksum mismatch"
     );
-    parse_index(&body[PACK_HEAD..], end as u64, size).context("a pack's index does not read")
+    let (at, _, flags) = walk_head(body).context("a pack's head")?;
+    // (a flag this node does not know is a pack it may not judge)
+    ensure!(
+        flags & !SPLIT == 0,
+        "a pack's flags {flags:#x}: this node knows {SPLIT:#x}"
+    );
+    parse_index(&body[at..], end as u64, size).context("a pack's index does not read")
 }
 
 /// Each entry of an index whose checksum held (`pack_index`), of a pack `size` bytes long
@@ -683,7 +719,7 @@ mod props {
                 era: 0,
                 bytes: Bytes::from_static(b"x"),
             };
-            let pack = encode_pack(&[(log.clone(), chunk)]);
+            let pack = encode_pack(&[(log.clone(), chunk)], false);
             let end = pack_index_len(&pack).unwrap();
             (
                 pack[PACK_HEAD..end - 4].to_vec(),
@@ -700,7 +736,7 @@ mod props {
                 "{from}..{to} begun at {begin}"
             );
         }
-        let marks = encode_pack(&[(log.clone(), Item::Tomb)]);
+        let marks = encode_pack(&[(log.clone(), Item::Tomb)], false);
         let end = pack_index_len(&marks).unwrap();
         let mut b = marks[PACK_HEAD..end - 4].to_vec();
         *b.last_mut().unwrap() = 3;
@@ -786,7 +822,7 @@ mod props {
                 };
                 (log, item)
             }).collect();
-            let pack = encode_pack(&items);
+            let pack = encode_pack(&items, false);
             let size = pack.len() as u64;
             let head = pack_index_len(&pack[..PACK_HEAD]).unwrap();
             let index = pack_index(&pack[..head], size).unwrap();
@@ -805,7 +841,7 @@ mod props {
             }
             // put again with every other entry, a pack of those alone
             let keep: Vec<(LogId, Entry)> = index.iter().step_by(2).cloned().collect();
-            let again = encode_pack(&rewrite_items(&Bytes::from(pack.clone()), &keep));
+            let again = encode_pack(&rewrite_items(&Bytes::from(pack.clone()), &keep), false);
             let read = pack_index(&again, again.len() as u64).unwrap();
             prop_assert_eq!(read.len(), keep.len());
             for ((log, was), (got, now)) in keep.iter().zip(&read) {
@@ -830,12 +866,65 @@ mod props {
             prop_assert!(pack_index(&pack[..i.max(1).min(head - 1)], size).is_err());
             prop_assert!(pack_index(&pack[..head], size + 1).is_err());
             prop_assert!(pack_index(&pack[..head], size.wrapping_sub(1)).is_err());
-            for v in [PACK_VERSION - 1, PACK_VERSION + 1] {
+            for v in [1, PACK_VERSION + 1] {
                 let mut other = pack.clone();
                 other[4] = v;
                 let e = pack_index(&other, size).unwrap_err().to_string();
                 prop_assert!(e.contains(&format!("pack version {v}")), "{}", e);
             }
+        }
+
+        /// Why (audit §7.2, format 3): a pack says whether it holds one stream's chunks alone
+        /// (split), which compaction never puts again for space; it reads back as put, a flag
+        /// this node does not know is refused, and a pack of format 2 (no flags) still reads,
+        /// as shared, entry for entry.
+        #[test]
+        fn a_pack_says_whether_it_is_split_and_a_pack_of_format_2_still_reads(
+            log in log(),
+            items in prop::collection::vec(item(), 0..6),
+            split: bool,
+            flag in 2u8..=255,
+        ) {
+            let items: Vec<(LogId, Item)> = items.into_iter().map(|(k, from, n, era, bytes)| {
+                let item = match k {
+                    0 => Item::Chunk { from, to: from + n, begin: from, era, bytes: bytes.into() },
+                    1 => Item::Floor(from),
+                    _ => Item::Tomb,
+                };
+                (log.clone(), item)
+            }).collect();
+            let pack = encode_pack(&items, split);
+            let index = pack_index(&pack, pack.len() as u64).unwrap();
+            prop_assert_eq!(pack_split(&pack), split);
+            let mut other = pack.clone();
+            other[0] ^= 1;
+            prop_assert!(walk_head(&other).is_none(), "not a pack's magic");
+            let mut odd = pack.clone();
+            odd[5] = flag;
+            let end = pack_index_len(&odd).unwrap();
+            let crc = crc32c::crc32c(&odd[..end - 4]);
+            odd[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+            prop_assert!(pack_index(&odd, odd.len() as u64).is_err(), "flag {}", flag);
+            // format 2: the same index, no flags byte
+            let mut old = pack[..4].to_vec();
+            old.push(2);
+            old.extend_from_slice(&pack[6..end - 4]);
+            let crc = crc32c::crc32c(&old);
+            old.extend_from_slice(&crc.to_le_bytes());
+            old.extend_from_slice(&pack[end..]);
+            let read = pack_index(&old, old.len() as u64).unwrap();
+            prop_assert_eq!(read.len(), index.len());
+            for ((l, a), (m, b)) in index.iter().zip(&read) {
+                prop_assert_eq!(l, m);
+                match (*a, *b) {
+                    (Entry::Chunk { off: x, len: n, .. }, Entry::Chunk { off: y, len: k, .. }) => {
+                        prop_assert_eq!(n, k);
+                        prop_assert_eq!(x - 1, y);
+                    }
+                    (a, b) => prop_assert_eq!(a, b),
+                }
+            }
+            prop_assert!(!pack_split(&old));
         }
     }
 
@@ -936,6 +1025,19 @@ mod proofs {
             assert!(h.encoding == RAW || h.encoding == ZSTD);
             assert!(h.raw_len <= MAX_CHUNK);
             assert!(h.rest.len() <= n);
+        }
+    }
+
+    /// `walk_head` on any bytes: never a panic, and what it accepts is a pack of a version this
+    /// node reads, its index past a head it holds whole, flags only from version 3.
+    #[kani::proof]
+    fn any_pack_head_is_refused_or_holds() {
+        let b: [u8; PACK_HEAD] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        if let Some((at, _, flags)) = walk_head(&b[..n]) {
+            assert!(at <= n && (at == PACK_HEAD || (at == PACK_HEAD - 1 && flags == 0)));
+            assert!(b[4] == 2 || b[4] == PACK_VERSION);
         }
     }
 }

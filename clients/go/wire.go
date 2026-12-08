@@ -3,12 +3,14 @@ package icecore
 // Icecore's native wire formats, as icecore's crates/wire/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
 //
 //	frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
-//	batch := "PCB2" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
-//	       | u32 count | u32 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
+//	batch := "PCB3" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
+//	       | u32 count | u64 ident | count * (u64 time | u16 key_len | u32 payload_len | key | payload)
 //	       | u32 crc32c(everything before)
-//	PCZ2:  header as PCB2 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
+//	PCZ4:  header as PCB3 | u32 raw_len | count * (u64 time | u16 key_len | u32 payload_len | key)
 //	       | u32 block_len | lz4 block of every payload | u32 crc32c
-//	PCZ3:  PCZ2 with the block one zstd frame (a producer's `batch_codec: zstd`)
+//	PCZ5:  PCZ4 with the block one zstd frame (a producer's `batch_codec: zstd`)
+//	PCB2, PCZ2, PCZ3: the same with a u32 ident (format 2, before an earlier change), still read; PCB1:
+//	no keys and no ident.
 //
 // All integers are little-endian. Control requests and responses are JSON.
 
@@ -115,8 +117,8 @@ type pending struct {
 	key, payload []byte
 }
 
-// BatchCodec is how a producer compresses each batch's payloads: zstd (PCZ3) by default, lz4
-// (PCZ2), or not at all (PCB2).
+// BatchCodec is how a producer compresses each batch's payloads: zstd (PCZ5) by default, lz4
+// (PCZ4), or not at all (PCB3).
 type BatchCodec uint8
 
 const (
@@ -125,7 +127,7 @@ const (
 	Zstd
 )
 
-// zstdEnc writes PCZ3 blocks at zstd's default level (3).
+// zstdEnc writes PCZ5 blocks at zstd's default level (3).
 // (a frame that says its length, even of nothing: what the nodes take, `oneZstdFrame`)
 var zstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithSingleSegment(true), zstd.WithZeroFrames(true))
 
@@ -140,12 +142,12 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 		return nil, errors.New("icecore: sequence overflow")
 	}
 	le := binary.LittleEndian
-	b := []byte("PCB2")
+	b := []byte("PCB3")
 	switch codec {
 	case LZ4:
-		b = []byte("PCZ2")
+		b = []byte("PCZ4")
 	case Zstd:
-		b = []byte("PCZ3")
+		b = []byte("PCZ5")
 	}
 	for _, n := range []string{log.Stream, log.Writer} {
 		b = le.AppendUint16(b, uint16(len(n)))
@@ -154,7 +156,7 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 	b = le.AppendUint64(b, log.Epoch)
 	b = le.AppendUint64(b, firstSeq)
 	b = le.AppendUint32(b, uint32(len(events)))
-	b = le.AppendUint32(b, 0) // ident 0: the batch is its own identity
+	b = le.AppendUint64(b, 0) // ident 0: the batch is its own identity
 	var raw []byte
 	if compress {
 		for _, e := range events {
@@ -266,7 +268,8 @@ func oneZstdFrame(b []byte, rawLen uint32) bool {
 	return at == len(b)
 }
 
-// parseBatch verifies a batch (PCB1, PCB2, PCZ2 or PCZ3) and returns its events, without dropped ones.
+// parseBatch verifies a batch (PCB3, PCZ4, PCZ5, or one of format 2 or 1) and returns its events,
+// without dropped ones.
 func parseBatch(b []byte) (*batch, error) {
 	if len(b) < 32 || len(b) > maxBatchBytes {
 		return nil, errors.New("icecore: bad batch length")
@@ -276,9 +279,10 @@ func parseBatch(b []byte) (*batch, error) {
 		return nil, errors.New("icecore: batch checksum mismatch")
 	}
 	magic := string(body[:4])
-	v1, zst := magic == "PCB1", magic == "PCZ3"
-	z := zst || magic == "PCZ2"
-	if !v1 && !z && magic != "PCB2" {
+	v1, zst := magic == "PCB1", magic == "PCZ3" || magic == "PCZ5"
+	z := zst || magic == "PCZ2" || magic == "PCZ4"
+	wide := magic == "PCB3" || magic == "PCZ4" || magic == "PCZ5"
+	if !v1 && !z && !wide && magic != "PCB2" {
 		return nil, fmt.Errorf("icecore: bad batch magic %q", magic)
 	}
 	r := &reader{b: body[4:]}
@@ -287,7 +291,9 @@ func parseBatch(b []byte) (*batch, error) {
 	p := &batch{log: logID{stream, writer, r.u64()}}
 	first := r.u64()
 	count := r.u32()
-	if !v1 {
+	if wide {
+		r.u64() // ident
+	} else if !v1 {
 		r.u32() // ident
 	}
 	if r.err == nil && (stream == "" || writer == "" || count == 0 || count > maxEvents ||

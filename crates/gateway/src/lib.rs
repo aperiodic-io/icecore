@@ -47,7 +47,7 @@ pub mod admit;
 pub mod agui;
 pub mod chain;
 pub mod cli;
-pub mod clock;
+pub use icecore_node::clock;
 pub(crate) mod conn;
 pub mod dev;
 pub mod durable;

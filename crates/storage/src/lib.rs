@@ -5,7 +5,7 @@
 // (README.md, Build, test, run: fallocate, /proc and /sys, and durability tested on Linux alone)
 #[cfg(not(target_os = "linux"))]
 compile_error!("the icecore node runs on Linux only (README.md); the client SDKs build anywhere");
-mod clock;
+pub mod clock;
 pub mod log;
 pub mod record;
 

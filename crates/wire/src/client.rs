@@ -514,6 +514,9 @@ impl MeshClient {
         let mut last_err = String::new();
         let mut unknown = false;
         let mut refused = None;
+        // the attempts that settled nothing (a round is as many as the nodes), and the next
+        // round's end: past it the next attempt waits (`backoff`)
+        let (mut failed, mut round_end) = (0u32, order.len() as u32);
         // a node of a peer protocol no release kept speaks: it was sent nothing, and is the
         // answer only once nothing else may have stored the batch
         let mut old: Option<anyhow::Error> = None;
@@ -574,7 +577,7 @@ impl MeshClient {
                 // a deployment to fix, not a node to fail over from
                 Err(e) if e.root_cause().is::<OldProtocol>() => old = Some(e),
                 // (a node that cannot be reached was not sent the batch)
-                Err(e) => last_err = e.to_string(),
+                Err(e) => (last_err, failed) = (e.to_string(), failed + 1),
                 Ok(Ok(ack)) if ack.is_success() => {
                     return Ok(Receipt {
                         ack,
@@ -585,8 +588,8 @@ impl MeshClient {
                 Ok(Ok(ack)) if matches!(ack.status, AckStatus::Conflict | AckStatus::Rejected) => {
                     refused = Some(ack)
                 }
-                Ok(Ok(ack)) => (last_err, unknown) = (format!("{ack:?}"), true),
-                Ok(Err(e)) => (last_err, unknown) = (e.to_string(), true),
+                Ok(Ok(ack)) => (last_err, unknown, failed) = (format!("{ack:?}"), true, failed + 1),
+                Ok(Err(e)) => (last_err, unknown, failed) = (e.to_string(), true, failed + 1),
             }
             if !flying.is_empty() {
                 continue;
@@ -610,8 +613,36 @@ impl MeshClient {
             if crate::clock::now() - start > self.append_deadline {
                 bail!("append outcome unknown after {attempts} attempts: {last_err}");
             }
+            // (a round over every node answered nothing it settles on: the next waits longer,
+            // so a node that answers `Unknown` at once, a full one, is not sent it as fast)
+            let nodes = order.len() as u32;
+            if let Some((round, end)) = round_over(failed, round_end, nodes) {
+                round_end = end;
+                let left = self
+                    .append_deadline
+                    .saturating_sub(crate::clock::now() - start);
+                let salt = crate::proto::batch_ident(batch);
+                tokio::time::sleep(backoff(round, salt).min(left)).await;
+            }
         }
     }
+}
+
+/// Whether `failed` attempts that settled nothing end a round over `nodes` nodes (it ended at
+/// `end`): the round's number, for `backoff`, and where the next ends.
+fn round_over(failed: u32, end: u32, nodes: u32) -> Option<(u32, u32)> {
+    (failed >= end).then(|| (failed / nodes, failed + nodes))
+}
+
+/// The wait after `round` rounds of an append's attempts over every node, none settling it:
+/// 25 ms, doubled each round to 1 s, each drawn between half of it and all of it by `salt` (the
+/// batch's: the batches in flight of every producer do not come back together). Drawn from the
+/// batch, not the OS: the simulation (crates/cluster/tests/sim.rs) replays a seed only if every
+/// wait is the same each time.
+pub fn backoff(round: u32, salt: u64) -> Duration {
+    let d = Duration::from_millis(25 << round.saturating_sub(1).min(6)).min(Duration::from_secs(1));
+    let r = xxhash_rust::xxh3::xxh3_64_with_seed(&round.to_le_bytes(), salt);
+    d / 2 + d.mul_f64((r % 1000) as f64 / 2000.0)
 }
 
 impl MeshClient {
@@ -1258,6 +1289,7 @@ mod props {
         Conflicts,
         Silent,
         UnknownFirst,
+        Unknown,
         Old,
     }
 
@@ -1298,6 +1330,7 @@ mod props {
                             Answer::Acks | Answer::Old => AckStatus::Ok,
                             Answer::Conflicts => AckStatus::Conflict,
                             Answer::Silent => continue,
+                            Answer::Unknown => AckStatus::Unknown,
                             Answer::UnknownFirst => match first.swap(false, Ordering::Relaxed) {
                                 true => AckStatus::Unknown,
                                 false => AckStatus::Ok,
@@ -1322,6 +1355,73 @@ mod props {
             }
         });
         addr
+    }
+
+    /// Why: a round is as many attempts that settled nothing as there are nodes, however many
+    /// were launched (hedges, nodes passed over): each node is tried before the next wait, and
+    /// each wait is the round's own.
+    #[test]
+    fn a_round_is_as_many_failed_attempts_as_nodes() {
+        let (mut end, mut waits) = (3, vec![]);
+        for failed in 1..=10 {
+            if let Some((round, next)) = round_over(failed, end, 3) {
+                (end, waits) = (next, [waits, vec![(failed, round)]].concat());
+            }
+        }
+        assert_eq!(waits, [(3, 1), (6, 2), (9, 3)]);
+        assert_eq!(round_over(1, 1, 1), Some((1, 2)));
+    }
+
+    /// Why: the wait between rounds doubles from 25 ms to its cap of 1 s, and is drawn between
+    /// half of it and all of it, never more (a full node is not hammered, nor a batch held past
+    /// what a round costs at the cap).
+    #[test]
+    fn the_wait_between_rounds_doubles_to_its_cap_with_jitter() {
+        let mut spread = false;
+        for round in 0..12u32 {
+            let d = Duration::from_millis(25 << round.saturating_sub(1).min(6))
+                .min(Duration::from_secs(1));
+            let waits: Vec<Duration> = (0..64).map(|salt| backoff(round, salt)).collect();
+            assert!(
+                waits.iter().all(|w| *w >= d / 2 && *w <= d),
+                "round {round}: {waits:?}"
+            );
+            spread |= waits.iter().any(|w| *w != waits[0]);
+        }
+        assert!(spread, "no jitter");
+        assert_eq!(
+            backoff(3, 7),
+            backoff(3, 7),
+            "the same batch, the same wait: a seed replays"
+        );
+        assert!(backoff(20, 1) <= Duration::from_secs(1));
+        assert!(
+            backoff(1, 1) <= Duration::from_millis(25)
+                && backoff(7, 1) >= Duration::from_millis(500)
+        );
+    }
+
+    /// Why: a node that answers every append `Unknown` at once (its disk or memory reserve
+    /// reached) was sent the batch again as fast as it answered, by every batch in flight
+    /// of every producer (a window of 128 each). Each round over the nodes waits longer than the
+    /// one before, to a cap, with jitter: here 1 s holds a handful of rounds, not thousands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_every_node_answers_unknown_backs_off_between_rounds() {
+        let full = answering(Answer::Unknown, Duration::ZERO).await;
+        let mut mc = MeshClient::new(vec![full], "t".into()).unwrap();
+        Arc::get_mut(&mut mc).unwrap().append_deadline = Duration::from_secs(1);
+        let e = format!(
+            "{:#}",
+            mc.append(0, &batch(0, 0, 1).bytes, 1).await.unwrap_err()
+        );
+        let n: usize = e
+            .split("after ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((3..=10).contains(&n), "{n} attempts in 1 s: {e}");
     }
 
     /// Why: a node of an older peer protocol refuses an append the client never sent it, but
@@ -1841,7 +1941,7 @@ mod model_append_many {
                                     },
                                     copies: 1,
                                     nodes: 1,
-                                    crc: batch_crc(&decode_append(p.clone()).unwrap().1),
+                                    crc: ack_crc(batch_ident(&decode_append(p.clone()).unwrap().1)),
                                 })
                                 .collect();
                             if let Fault::Short = fault {
@@ -2103,7 +2203,7 @@ mod model_append_many {
                     let r = tokio::time::timeout_at(deadline, a).await;
                     prop_assert!(r.is_ok(), "append {} was not answered", i);
                     let r = r.unwrap().unwrap().unwrap();
-                    prop_assert!(r.ack.confirms(batch_crc(&batch(i)), 0), "{:?}", r.ack);
+                    prop_assert!(r.ack.confirms(batch_ident(&batch(i)), 0), "{:?}", r.ack);
                 }
                 let seen = seen.lock().clone();
                 for (k, parts) in &seen {

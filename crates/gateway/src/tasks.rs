@@ -244,6 +244,17 @@ fn not_found() -> Unserved {
     (err::INVALID_PARAMS, why.into(), Value::Null)
 }
 
+/// Whether `bytes`, a record of task `stream`, fit an owner's event: else 413.
+fn kept(stream: &str, bytes: &[u8]) -> Result<(), Refusal> {
+    if bytes.len() > most_owned(stream) {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a task's record is too large",
+        );
+    }
+    Ok(())
+}
+
 fn internal(r: Refusal) -> Unserved {
     (
         err::INTERNAL,
@@ -273,6 +284,8 @@ impl Http {
             ttl_ms: TTL_MS,
             until_ms: now + self.bound(&d),
         };
+        // too large to keep is said before a claim: whatever the node, and claiming nothing
+        kept(&stream, &rec.to_json())?;
         let mut owner = self.task_claim(tenant, &stream).await?;
         self.task_append(tenant, &stream, &mut owner, &rec).await?;
         self.drive(tenant, stream, owner, d);
@@ -419,12 +432,7 @@ impl Http {
         rec: &Record,
     ) -> Result<(), Refusal> {
         let bytes = rec.to_json();
-        if bytes.len() > most_owned(stream) {
-            return refuse(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "a task's record is too large",
-            );
-        }
+        kept(stream, &bytes)?;
         self.admit(tenant, stream, bytes.len() as u64).await?;
         let _room = self.room(bytes.len()).await?;
         let time_us = icecore_client::now_ms() * 1000;
@@ -1026,7 +1034,37 @@ mod model {
             "{}",
             r["structuredContent"]
         );
-        assert_eq!(r["structuredContent"]["code"], crate::http::code::TOO_LARGE);
+        assert_eq!(
+            r["structuredContent"]["code"],
+            crate::http::code::TOO_LARGE,
+            "{}",
+            r["structuredContent"]
+        );
+    }
+
+    /// Why: a request too large to keep is refused before its task's stream is claimed: it is
+    /// `too_large` whatever the node, never `unavailable` (a 503 a client asks again, for ever),
+    /// nor a claim of a stream that keeps nothing (an earlier change's CI, run 47779871296: a claim slow
+    /// past the door's timeout said `unavailable` to a request that could never be kept).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_too_large_to_keep_is_said_with_no_node() {
+        let (_none, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+        let args = json!({"stream": "acme/s", "junk": "x".repeat(5 << 20)});
+        let (status, said) = ask(
+            at,
+            "acme",
+            "tools/call",
+            json!({"name": "wait", "arguments": args}),
+        )
+        .await;
+        let r = &said["result"];
+        assert_eq!((status, r["isError"].as_bool()), (200, Some(true)));
+        assert_eq!(
+            r["structuredContent"]["code"],
+            crate::http::code::TOO_LARGE,
+            "{}",
+            r["structuredContent"]
+        );
     }
 
     /// Why: a token that cannot write its tasks' streams gets the tool's answer itself, not a

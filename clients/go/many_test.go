@@ -232,7 +232,9 @@ func TestEachAppendOfAFailedFrameIsRetried(t *testing.T) {
 		for _, f := range n.many {
 			sent += len(f)
 		}
-		if len(n.many) < 2 || sent < 8+len(n.many[0]) {
+		// (each of the failed frame's appends sent again: alone or in frames, as the retries'
+		// jittered waits bring them back)
+		if len(n.many) < 1 || sent < 8+len(n.many[0]) {
 			t.Fatalf("%s: %d appends in frames %v and %d alone", fail, sent, n.many, len(n.alone))
 		}
 	}

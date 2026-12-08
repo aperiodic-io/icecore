@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 568cfd44ab80445868087275c62e1acd774058979448723574f6a3b80565e27a # shrinks to appends = [[0]], cut = Index(0), at = Index(0), flip = 1, junk = []
 cc 9ae91ed486e2fe526d92cdf17dc311e690b2a43218a4edeaaa8b2e403bbaeb13 # shrinks to b = []
+cc f909128d15872b3f429d433a87bf42c7ee8b29108b1754c6d8c9026ec977baeb # shrinks to origin = 0, batches = [[0]], acks = [Ack { status: Ok, copies: 0, nodes: 0, crc: 4294967296 }], cut = Index(0), at = Index(0), flip = 1, junk = []

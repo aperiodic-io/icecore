@@ -134,6 +134,8 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // (a panic on a core thread ends the process; a request's fails the request)
+    icecore_node::panics::abort_on_core_panic();
     let mut b = match &cli.cmd {
         Cmd::Serve {
             threads: Some(t), ..
@@ -226,7 +228,7 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
             cfg.retention_bytes = retention_mb.map(|m| m << 20);
             icecore_node::node::private_file(
                 &dir.join("node-0.json"),
-                &serde_json::to_vec_pretty(&cfg)?,
+                &serde_json::to_vec_pretty(&cfg.as_written())?,
             )?;
             let cluster = ClusterFile {
                 token,

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"runtime"
@@ -15,7 +16,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is testdata/golden.json, written by icecore's crates/cluster/tests/go_fixtures.rs from the Rust
+// golden is ../fixtures/wire.json, written by icecore's crates/cluster/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
 	PCB2         string            `json:"pcb2"`
@@ -42,11 +43,12 @@ type golden struct {
 		In   string `json:"in"`
 		Hash string `json:"hash"`
 	} `json:"xxh3"`
+	DedupLong string `json:"dedup_long"`
 }
 
 func loadGolden(t *testing.T) golden {
 	t.Helper()
-	b, err := os.ReadFile("testdata/golden.json")
+	b, err := os.ReadFile("../fixtures/wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,9 +98,12 @@ func TestXXH3MatchesRust(t *testing.T) {
 			t.Errorf("xxh3(%s) = %d, Rust says %d", v.In, got, want)
 		}
 	}
-	k := DedupKey([]byte("trade-1"))
-	if len(k) != 8 || binary.LittleEndian.Uint64(k) != 14356838779693445574 {
+	// (an id travels as itself, and one past 1024 bytes as Rust's 16-byte xxh3 of it)
+	if k := DedupKey([]byte("trade-1")); string(k) != "trade-1" {
 		t.Errorf("DedupKey(trade-1) = %x", k)
+	}
+	if k := hex.EncodeToString(DedupKey(bytes.Repeat([]byte{7}, 2000))); k != g.DedupLong {
+		t.Errorf("DedupKey of 2000 bytes = %s, Rust says %s", k, g.DedupLong)
 	}
 	if len(DedupKey(nil)) != 0 {
 		t.Error("an empty id must stay empty: never deduplicated")
@@ -256,7 +261,7 @@ func TestOddZstdBlocksAreRefusedAsRustRefusesThem(t *testing.T) {
 	}
 }
 
-// The Go producer's PCZ3 batches (klauspost's zstd, not libzstd) as testdata/go_pcz3.json
+// The Go producer's PCZ5 batches (klauspost's zstd, not libzstd) as ../fixtures/go_zstd.json
 // holds them, which icecore's go_fixtures.rs reads back with the Rust readers the nodes run:
 // a batch of payloads, and one of an empty payload (a frame of nothing). Regenerate it with
 // ICECORE_WRITE_FIXTURES=1 go test -run TestGoZstdBatchesForRust.
@@ -276,13 +281,13 @@ func TestGoZstdBatchesForRust(t *testing.T) {
 		"empty":   enc([]pending{{time: 1}}),
 	}, "", "  ")
 	if os.Getenv("ICECORE_WRITE_FIXTURES") != "" {
-		if err := os.WriteFile("testdata/go_pcz3.json", append(want, '\n'), 0o644); err != nil {
+		if err := os.WriteFile("../fixtures/go_zstd.json", append(want, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	have, err := os.ReadFile("testdata/go_pcz3.json")
+	have, err := os.ReadFile("../fixtures/go_zstd.json")
 	if err != nil || string(have) != string(want)+"\n" {
-		t.Fatalf("testdata/go_pcz3.json is stale (%v): regenerate it", err)
+		t.Fatalf("../fixtures/go_zstd.json is stale (%v): regenerate it", err)
 	}
 }
 
@@ -460,6 +465,81 @@ func TestTimedBatchesAreOneTimeABatch(t *testing.T) {
 	} {
 		if _, _, err := decodeTimedBatches(b); err == nil {
 			t.Errorf("%s: taken", name)
+		}
+	}
+}
+
+// A batch of format 2 (PCB2, PCZ2, PCZ3: a 4-byte ident, before an earlier change), which nodes may
+// still hold and serve, reads as its format-3 twin does.
+func TestABatchOfFormat2StillReads(t *testing.T) {
+	for _, c := range []struct {
+		codec    BatchCodec
+		old, new string
+	}{{Uncompressed, "PCB2", "PCB3"}, {LZ4, "PCZ2", "PCZ4"}, {Zstd, "PCZ3", "PCZ5"}} {
+		b, err := encodeBatch(fixtureLog, 0, matchEvents(), c.codec)
+		if err != nil || string(b[:4]) != c.new {
+			t.Fatalf("%s: %v", c.new, err)
+		}
+		// (the ident after magic, two names, epoch, first seq and count: 8 bytes, 0, to 4)
+		at := 4 + 2 + len(fixtureLog.Stream) + 2 + len(fixtureLog.Writer) + 20
+		old := append([]byte(c.old), b[4:at+4]...)
+		old = append(old, b[at+8:len(b)-4]...)
+		old = binary.LittleEndian.AppendUint32(old, crc32.Checksum(old, castagnoli))
+		want, err := parseBatch(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseBatch(old)
+		if err != nil {
+			t.Fatalf("%s: %v", c.old, err)
+		}
+		if len(got.events) != len(want.events) || !bytes.Equal(got.events[0].Payload, want.events[0].Payload) {
+			t.Fatalf("%s reads otherwise than %s", c.old, c.new)
+		}
+	}
+}
+
+// TestBatchCorpusReads reads every batch format of the golden corpus (../fixtures/batch.json,
+// icecore's crates/wire/tests/fixtures.rs pins it) as the nodes read it: an old format's batch
+// from a node's log reads here as it always did.
+func TestBatchCorpusReads(t *testing.T) {
+	b, err := os.ReadFile("../fixtures/batch.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus map[string]struct {
+		Hex   string `json:"hex"`
+		Reads struct {
+			Stream   string   `json:"stream"`
+			Writer   string   `json:"writer"`
+			Epoch    uint64   `json:"epoch"`
+			FirstSeq uint64   `json:"first_seq"`
+			Count    uint64   `json:"count"`
+			Events   [][4]any `json:"events"`
+		} `json:"reads"`
+	}
+	if err := json.Unmarshal(b, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	if len(corpus) == 0 {
+		t.Fatal("no batches in the corpus")
+	}
+	for name, c := range corpus {
+		p, err := parseBatch(unhex(t, c.Hex))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		w := c.Reads
+		if p.log != (logID{w.Stream, w.Writer, w.Epoch}) || p.first != w.FirstSeq || p.end != w.FirstSeq+w.Count {
+			t.Errorf("%s: %+v %d..%d", name, p.log, p.first, p.end)
+		}
+		var got [][4]any
+		for i, e := range p.events {
+			got = append(got, [4]any{float64(e.Seq), float64(e.EventTimeUs), hex.EncodeToString(p.keys[i]), hex.EncodeToString(e.Payload)})
+		}
+		if fmt.Sprint(got) != fmt.Sprint(w.Events) {
+			t.Errorf("%s: events %v, want %v", name, got, w.Events)
 		}
 	}
 }

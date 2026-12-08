@@ -7,12 +7,13 @@ compile_error!("the icecore node runs on Linux only (README.md); the client SDKs
 
 pub mod archive;
 pub mod backup;
-mod clock;
+pub use icecore_storage::clock;
 pub use icecore_wire::chunks;
 pub use icecore_wire::client;
 pub mod dedup;
 #[cfg(feature = "export")]
 pub mod export;
+pub mod gate;
 #[cfg(feature = "agents")]
 pub use icecore_wire::extents;
 pub mod keys;
@@ -20,10 +21,12 @@ pub mod metrics;
 pub mod node;
 pub mod obj;
 pub mod owned;
+pub mod panics;
 mod smallmap;
 pub use icecore_wire::proto;
 pub use icecore_wire::rpc;
 pub mod sigterm;
+pub mod stalled;
 pub mod store;
 pub mod summary;
 #[cfg(any(test, feature = "test-util"))]

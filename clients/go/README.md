@@ -38,6 +38,31 @@ any number of streams.
 outcome unknown, and a request after it fails with `ErrClosed`. A `Follow` has a connection of
 its own: close it with its own `Close`.
 
+## When an append fails
+
+A producer keeps up to 128 batches (8 MiB) in flight and tells you their outcomes oldest first,
+through `Flush`, `Sync`, `Reap` and `Reaped`. A batch's ack is told only once every batch before it has settled: one that has
+not holds the acks of those after it (head-of-line, as Kafka's acks are). A failed batch is one of
+three:
+
+- **Refused** (`ErrRefused`): nothing of it is stored, for example because its key was revoked. The
+  producer goes on in a new epoch of its writer. The batches you sent after it in the old epoch
+  are told refused too, even ones a node stored: they lie past its gap, and no reader reads them.
+  Send their events again if you still may, under the same dedup ids or new ones: a copy stored
+  past the gap is never read, and its ids leave the nodes' dedup windows once the writer's new
+  epoch arrives.
+- **Outcome unknown, not sent again** (`ErrOutcomeUnknown`): refused after an attempt whose outcome was not
+  known, which may have stored it; or sent after such a batch in its epoch. The producer does not
+  send it again, and goes on in a new epoch. Its events may be read once already, or never (past a
+  gap): sending them again may store them twice. Which matters more is yours to decide.
+- **Still in flight** (`ErrStillInFlight`): the oldest batch's outcome is unknown at its append deadline (no
+  node settled it: every node down, or full). The producer sends it again in its place; call
+  `Sync` again to wait for it.
+
+Every attempt carries the batch's very bytes, so a retry is stored once. Each round of attempts
+over the nodes waits longer than the one before (25 ms, doubled to 1 s, with jitter), so a node
+that answers "not now" is not flooded.
+
 ## TLS
 
 A node that serves TLS is `tls://host:port`. Its certificate is checked against the system's CAs
@@ -61,11 +86,11 @@ Set before the first request:
 | Field | Default | What |
 |---|---|---|
 | `RPCTimeout` | 1.5 s | how long a request waits for its node's answer |
-| `AppendDeadline` | 30 s | how long an append is tried on the nodes in turn before it fails with its outcome unknown (a retry of the same bytes is safe) |
+| `AppendDeadline` | 30 s | how long an append is tried on the nodes in turn before its outcome is unknown: the oldest batch is then sent again in its place (`ErrStillInFlight`) |
 | `AppendWindow` | 8 | how many frames of appends a node may have unanswered |
 
-A `ctx` bounds how long a call waits, not an append in flight: that one is tried until
-`AppendDeadline` or `Close`.
+A `ctx` bounds how long a call waits, not an append in flight: that one is tried until it
+settles or `Close`.
 
 ## Tests
 

@@ -8,11 +8,16 @@
 //! anything on the hot path.
 //!
 //! ```text
-//! batch := magic "PCB1" | u16 stream_len | stream | u16 writer_len | writer
-//!        | u64 epoch | u64 first_seq | u32 count
-//!        | count * ( u64 event_time_us | u32 payload_len | payload )
+//! batch := magic "PCB3" | u16 stream_len | stream | u16 writer_len | writer
+//!        | u64 epoch | u64 first_seq | u32 count | u64 ident
+//!        | count * ( u64 event_time_us | u16 key_len | u32 payload_len | key | payload )
 //!        | u32 crc32c(everything before)
 //! ```
+//!
+//! A batch's identity (`Batch::ident`) is what a retry is matched by beside its id: the
+//! header's `ident`, or if that is 0 the batch's own, `xxh3_64` of everything before its CRC.
+//! The formats before 3 (PCB1, PCB2, PCZ2, PCZ3) still parse, each named as it was: by its
+//! header's 32-bit `ident`, or its CRC.
 //!
 //! Event time is carried per event and is *not* used for identity,
 //! deduplication or durability. Readers sort by `(event_time_us, writer,
@@ -22,19 +27,39 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-/// Batch format 2: every event has an optional dedup key, and a dropped event is a tombstone.
-pub const BATCH_MAGIC: &[u8; 4] = b"PCB2";
-/// Format 1 (no keys) still parses.
+/// Batch format 3: every event has an optional dedup key, a dropped event is a tombstone, and
+/// the header's identity is 64 bits.
+pub const BATCH_MAGIC: &[u8; 4] = b"PCB3";
+/// Format 2 (a 32-bit identity) and format 1 (no keys, no identity field) still parse.
+const BATCH_MAGIC_V2: &[u8; 4] = b"PCB2";
 const BATCH_MAGIC_V1: &[u8; 4] = b"PCB1";
 /// A payload length that marks a dropped event (no key, no payload).
 const TOMBSTONE: u32 = u32::MAX;
-/// Format 2 with every payload in one lz4 block after the event columns (keys stay outside it,
-/// so the broker deduplicates without decompressing): header as PCB2, raw length u32, then
+/// Format 3 with every payload in one lz4 block after the event columns (keys stay outside it,
+/// so the broker deduplicates without decompressing): header as PCB3, raw length u32, then
 /// (time u64, key len u16, payload len u32, key) per event, block len u32, block, CRC-32C.
-pub const BATCH_MAGIC_Z: &[u8; 4] = b"PCZ2";
-/// PCZ2 with the block one zstd frame (level 3) instead of lz4: about 1.5 times fewer bytes
+pub const BATCH_MAGIC_Z: &[u8; 4] = b"PCZ4";
+/// PCZ4 with the block one zstd frame (level 3) instead of lz4: about 1.5 times fewer bytes
 /// than lz4 on agent traces and market data, at half its encode speed (results/codecs.md).
-pub const BATCH_MAGIC_ZSTD: &[u8; 4] = b"PCZ3";
+pub const BATCH_MAGIC_ZSTD: &[u8; 4] = b"PCZ5";
+/// PCZ4 and PCZ5 of format 2 (a 32-bit identity), which still parse.
+const BATCH_MAGIC_Z_V2: &[u8; 4] = b"PCZ2";
+const BATCH_MAGIC_ZSTD_V2: &[u8; 4] = b"PCZ3";
+
+/// What a batch's magic says: format 1 (no identity field), its identity 64 bits wide (format
+/// 3), and its block's codec. None: no batch's.
+fn format_of(magic: &[u8]) -> Option<(bool, bool, Option<BatchCodec>)> {
+    Some(match magic {
+        m if m == BATCH_MAGIC => (false, true, None),
+        m if m == BATCH_MAGIC_Z => (false, true, Some(BatchCodec::Lz4)),
+        m if m == BATCH_MAGIC_ZSTD => (false, true, Some(BatchCodec::Zstd)),
+        m if m == BATCH_MAGIC_V2 => (false, false, None),
+        m if m == BATCH_MAGIC_Z_V2 => (false, false, Some(BatchCodec::Lz4)),
+        m if m == BATCH_MAGIC_ZSTD_V2 => (false, false, Some(BatchCodec::Zstd)),
+        m if m == BATCH_MAGIC_V1 => (true, false, None),
+        _ => return None,
+    })
+}
 /// How a compressed batch's block is compressed: its magic says which (PCZ2, PCZ3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,17 +70,20 @@ pub enum BatchCodec {
 }
 
 impl BatchCodec {
-    fn magic(self) -> &'static [u8; 4] {
-        match self {
-            BatchCodec::Lz4 => BATCH_MAGIC_Z,
-            BatchCodec::Zstd => BATCH_MAGIC_ZSTD,
+    /// Its magic in format 3, or 2 unless `wide`.
+    fn magic(self, wide: bool) -> &'static [u8; 4] {
+        match (self, wide) {
+            (BatchCodec::Lz4, true) => BATCH_MAGIC_Z,
+            (BatchCodec::Zstd, true) => BATCH_MAGIC_ZSTD,
+            (BatchCodec::Lz4, false) => BATCH_MAGIC_Z_V2,
+            (BatchCodec::Zstd, false) => BATCH_MAGIC_ZSTD_V2,
         }
     }
 
     pub fn compress(self, raw: &[u8]) -> Vec<u8> {
         match self {
             BatchCodec::Lz4 => lz4_flex::block::compress(raw),
-            BatchCodec::Zstd => zstd::bulk::compress(raw, 3).expect("zstd compresses any bytes"),
+            BatchCodec::Zstd => zstd_compress(raw),
         }
     }
 
@@ -72,8 +100,7 @@ impl BatchCodec {
                 let one = block.starts_with(&0xFD2F_B528u32.to_le_bytes())
                     && find_frame_compressed_size(block) == Ok(block.len())
                     && matches!(get_frame_content_size(block), Ok(Some(n)) if n == raw_len as u64);
-                one.then(|| zstd::bulk::decompress(block, raw_len).ok())
-                    .flatten()
+                one.then(|| zstd_decompress(block, raw_len).ok()).flatten()
             }
         }
         .context("damaged compressed block")?;
@@ -84,6 +111,31 @@ impl BatchCodec {
         Ok(raw)
     }
 }
+/// The level of a PCZ5 batch's frame and an archive chunk's.
+pub const ZSTD_LEVEL: i32 = 3;
+
+std::thread_local! {
+    // (a thread's contexts, reused: a one-shot call builds and frees one, its tables ~1 MiB, on
+    // every batch, audit §1.1. Limitation: one pair a thread, a few MiB on a node's few dozen
+    // threads; a shared pool if blocking threads ever compress)
+    static ZSTD: std::cell::RefCell<(zstd::bulk::Compressor<'static>, zstd::bulk::Decompressor<'static>)> =
+        std::cell::RefCell::new((
+            zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("a zstd context"),
+            zstd::bulk::Decompressor::new().expect("a zstd context"),
+        ));
+}
+
+/// `raw` as one zstd frame at `ZSTD_LEVEL`: byte for byte `zstd::bulk::compress`'s.
+pub fn zstd_compress(raw: &[u8]) -> Vec<u8> {
+    ZSTD.with_borrow_mut(|z| z.0.compress(raw))
+        .expect("zstd compresses any bytes")
+}
+
+/// The frames of `b`, at most `cap` bytes of them: `zstd::bulk::decompress`'s.
+pub fn zstd_decompress(b: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
+    ZSTD.with_borrow_mut(|z| z.1.decompress(b, cap))
+}
+
 /// In PCZ2, a payload length with this bit set is a dropped event: its bytes stay in the block
 /// (dropping never recompresses), its key is gone, readers skip it.
 const DROPPED: u32 = 1 << 31;
@@ -159,11 +211,17 @@ pub struct Batch {
     events_off: usize,
     /// Format 1: events without keys.
     v1: bool,
+    /// Format 3: a 64-bit identity in the header.
+    wide: bool,
     /// PCZ2, PCZ3: (offset of the block, uncompressed payload bytes, its codec).
     z: Option<(usize, u32, BatchCodec)>,
-    /// The batch's identity checksum: its own CRC, or the CRC of the batch it was rewritten from
-    /// (dedup tombstones), so a producer's retry of the original bytes still matches.
-    pub ident: u32,
+    /// The header's identity: the batch it was rewritten from (dedup tombstones), so a
+    /// producer's retry of the original bytes still matches; a format before 3, its CRC if
+    /// the header says 0. 0 in format 3: the batch's own (`ident`).
+    head: u64,
+    /// Its own identity, `xxh3_64` of its body, taken when first asked (`ident`): a read that
+    /// parses a batch compares none.
+    own: std::sync::OnceLock<u64>,
     /// Events stored with their payload (`kept`), counted as `parse` validates them.
     kept: u32,
     /// When it was accepted, if not now, here: a peer's replicate and a repair carry it, and a
@@ -172,8 +230,39 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// Events without dedup keys: format 1, which has no key or tombstone fields to write or check.
+    /// Whether the header names an identity other than the batch's own: a client's batch that
+    /// says it is a rewrite of another (`without`'s are the nodes' own). Hashes the body only
+    /// when the header names one.
+    pub fn names_another(&self) -> bool {
+        match (self.head, self.wide) {
+            (0, true) => false,
+            (h, _) => h != batch_ident(&self.bytes),
+        }
+    }
+
+    /// The batch's identity: the header's (`head`), or its own, `xxh3_64` of its body,
+    /// hashed the first time it is asked for (a format before 3: its CRC). One whose own is 0
+    /// is never rewritten (`without`).
+    pub fn ident(&self) -> u64 {
+        match (self.head, self.wide) {
+            (0, true) => *self.own.get_or_init(|| batch_ident(&self.bytes)),
+            (h, _) => h,
+        }
+    }
+
+    /// Events without dedup keys.
     pub fn encode(log: &LogId, first_seq: u64, events: &[(u64, &[u8])]) -> Result<Bytes> {
+        Self::encode_events(log, first_seq, 0, events, true, |&(t, p)| {
+            (t, Some((&b""[..], p)))
+        })
+    }
+
+    /// Events without dedup keys in format 1, the bytes of the release before format 3's
+    /// `encode`: a record a node builds again elsewhere or later under the same batch id (an
+    /// audit record, `audit_batch`; a delete's floor), which must be the bytes a node of that
+    /// release built (review of an earlier change). Limitation: format 3 once no release before it is a
+    /// peer and no such record is pending.
+    pub fn encode_v1(log: &LogId, first_seq: u64, events: &[(u64, &[u8])]) -> Result<Bytes> {
         ensure!(!events.is_empty(), "empty batch");
         ensure!(
             events.len() as u64 <= MAX_EVENTS_PER_BATCH as u64,
@@ -213,23 +302,42 @@ impl Batch {
         Ok(b.freeze())
     }
 
+    /// `encode_keyed` in format 2 (a 32-bit identity, its CRC), the bytes of the release before
+    /// format 3's `encode_keyed`: a node's own keyed records (a reader's position), which its
+    /// peers of that release take in a rollout. Limitation: format 3 once no release before it
+    /// is a peer.
+    pub fn encode_keyed_v2(
+        log: &LogId,
+        first_seq: u64,
+        events: &[(u64, &[u8], &[u8])],
+    ) -> Result<Bytes> {
+        Self::encode_events(log, first_seq, 0, events, false, |&(t, k, p)| {
+            (t, Some((k, p)))
+        })
+    }
+
     /// Events of `(time, dedup key, payload)`; an empty key is never deduplicated.
     pub fn encode_keyed(
         log: &LogId,
         first_seq: u64,
         events: &[(u64, &[u8], &[u8])],
     ) -> Result<Bytes> {
-        let events: Vec<RawEvent<'_>> = events.iter().map(|&(t, k, p)| (t, Some((k, p)))).collect();
-        Self::encode_events(log, first_seq, 0, &events)
+        Self::encode_events(log, first_seq, 0, events, true, |&(t, k, p)| {
+            (t, Some((k, p)))
+        })
     }
 
     /// `None` is a tombstone.
-    /// `ident` 0: the batch is its own identity.
-    fn encode_events(
+    /// `ident` 0: the batch is its own identity. Format 3, or 2 (a 32-bit identity) unless `wide`.
+    /// `events` each read as a raw event by `raw` (no vector of them first: `Batch::encode`
+    /// is the bench gate's `encode_batch`).
+    fn encode_events<'a, E>(
         log: &LogId,
         first_seq: u64,
-        ident: u32,
-        events: &[RawEvent<'_>],
+        ident: u64,
+        events: &'a [E],
+        wide: bool,
+        raw: impl Fn(&'a E) -> RawEvent<'a>,
     ) -> Result<Bytes> {
         ensure!(!events.is_empty(), "empty batch");
         ensure!(
@@ -247,20 +355,21 @@ impl Batch {
         first_seq
             .checked_add(events.len() as u64)
             .context("sequence overflow")?;
-        for (_, e) in events {
-            if let Some((k, p)) = e {
+        let mut payload = 0;
+        for e in events {
+            if let (_, Some((k, p))) = raw(e) {
                 ensure!(k.len() <= MAX_KEY, "dedup key too long");
                 ensure!(p.len() < TOMBSTONE as usize, "payload too large");
+                payload += k.len() + p.len();
             }
+            payload += 14;
         }
-        let payload: usize = events
-            .iter()
-            .map(|(_, e)| 14 + e.map_or(0, |(k, p)| k.len() + p.len()))
-            .sum();
-        let len = 4 + 2 + log.stream.len() + 2 + log.writer.len() + 8 + 8 + 4 + 4 + payload + 4;
+        let id_len = if wide { 8 } else { 4 };
+        let len =
+            4 + 2 + log.stream.len() + 2 + log.writer.len() + 8 + 8 + 4 + id_len + payload + 4;
         ensure!(len <= MAX_BATCH_BYTES, "batch too large ({len} bytes)");
         let mut b = BytesMut::with_capacity(len);
-        b.put_slice(BATCH_MAGIC);
+        b.put_slice(if wide { BATCH_MAGIC } else { BATCH_MAGIC_V2 });
         b.put_u16_le(log.stream.len() as u16);
         b.put_slice(log.stream.as_bytes());
         b.put_u16_le(log.writer.len() as u16);
@@ -268,16 +377,24 @@ impl Batch {
         b.put_u64_le(log.epoch);
         b.put_u64_le(first_seq);
         b.put_u32_le(events.len() as u32);
-        b.put_u32_le(ident);
-        for (t, e) in events {
-            b.put_u64_le(*t);
+        match wide {
+            true => b.put_u64_le(ident),
+            false => b.put_u32_le(ident as u32),
+        }
+        for e in events {
+            let (t, e) = raw(e);
             let (k, p) = e.unwrap_or((b"", b""));
-            b.put_u16_le(k.len() as u16);
-            b.put_u32_le(if e.is_some() {
+            let len = if e.is_some() {
                 p.len() as u32
             } else {
                 TOMBSTONE
-            });
+            };
+            // (an event's head in one write: time, key length, payload length)
+            let mut head = [0u8; 14];
+            head[..8].copy_from_slice(&t.to_le_bytes());
+            head[8..10].copy_from_slice(&(k.len() as u16).to_le_bytes());
+            head[10..].copy_from_slice(&len.to_le_bytes());
+            b.put_slice(&head);
             b.put_slice(k);
             b.put_slice(p);
         }
@@ -308,10 +425,14 @@ impl Batch {
     /// claiming more is charged no more than the most `parse` would take.
     pub fn raw_len_of(bytes: &[u8]) -> usize {
         // (magic, stream, writer, epoch, first seq, count, identity)
+        let Some((_, wide, Some(_))) = bytes.get(..4).and_then(format_of) else {
+            return 0;
+        };
         let names = Batch::stream_of(bytes).zip(Batch::writer_of(bytes));
-        let at = names.map_or(usize::MAX, |(s, w)| 4 + 2 + s.len() + 2 + w.len() + 24);
+        let head = if wide { 28 } else { 24 };
+        let at = names.map_or(usize::MAX, |(s, w)| 4 + 2 + s.len() + 2 + w.len() + head);
         match bytes.get(at..at.saturating_add(4)) {
-            Some(n) if bytes.starts_with(BATCH_MAGIC_Z) || bytes.starts_with(BATCH_MAGIC_ZSTD) => {
+            Some(n) => {
                 (u32::from_le_bytes(n.try_into().unwrap()) as usize).min(MAX_BATCH_BYTES * 4)
             }
             _ => 0,
@@ -326,17 +447,8 @@ impl Batch {
         let crc = u32::from_le_bytes(crc.try_into().unwrap());
         ensure!(crc32c::crc32c(body) == crc, "batch checksum mismatch");
         let mut c = body;
-        let v1 = &c[..4] == BATCH_MAGIC_V1;
-        let codec = match &c[..4] {
-            m if m == BATCH_MAGIC_Z => Some(BatchCodec::Lz4),
-            m if m == BATCH_MAGIC_ZSTD => Some(BatchCodec::Zstd),
-            _ => None,
-        };
+        let (v1, wide, codec) = format_of(&c[..4]).context("bad batch magic")?;
         let compressed = codec.is_some();
-        ensure!(
-            v1 || compressed || &c[..4] == BATCH_MAGIC,
-            "bad batch magic"
-        );
         c.advance(4);
         let stream = take_str(&mut c)?;
         let writer = take_str(&mut c)?;
@@ -344,14 +456,22 @@ impl Batch {
         let epoch = c.get_u64_le();
         let first_seq = c.get_u64_le();
         let count = c.get_u32_le();
-        let ident = if v1 {
-            0
-        } else {
-            ensure!(c.remaining() >= 4, "truncated header");
-            c.get_u32_le()
+        let ident = match (v1, wide) {
+            (true, _) => 0,
+            (false, true) => {
+                ensure!(c.remaining() >= 8, "truncated header");
+                c.get_u64_le()
+            }
+            (false, false) => {
+                ensure!(c.remaining() >= 4, "truncated header");
+                c.get_u32_le() as u64
+            }
         };
-        // (0 is the batch's own CRC: one whose CRC is 0 is never rewritten, `without`)
-        let ident = if ident == 0 { crc } else { ident };
+        // (0 is the batch's own identity, taken when asked in format 3: `ident`)
+        let head = match (ident, wide) {
+            (0, false) => crc as u64,
+            (i, _) => i,
+        };
         ensure!(
             count > 0 && count <= MAX_EVENTS_PER_BATCH,
             "bad event count"
@@ -402,9 +522,18 @@ impl Batch {
                     kept += 1;
                     n as usize
                 } else {
-                    let (k, n) = take_event(&mut c, false)?;
-                    kept += n.is_some() as u32;
-                    k + n.unwrap_or(0)
+                    // (`take_event`, written out: the bench gate's `parse_batch`)
+                    ensure!(c.remaining() >= 14, "truncated event");
+                    c.advance(8);
+                    let (k, n) = (c.get_u16_le() as usize, c.get_u32_le());
+                    ensure!(k <= MAX_KEY, "dedup key too long");
+                    if n == TOMBSTONE {
+                        ensure!(k == 0, "tombstone with a key");
+                        0
+                    } else {
+                        kept += 1;
+                        k + n as usize
+                    }
                 };
                 ensure!(c.remaining() >= n, "truncated payload");
                 c.advance(n);
@@ -424,8 +553,10 @@ impl Batch {
             bytes,
             events_off,
             v1,
+            wide,
             z,
-            ident,
+            head,
+            own: std::sync::OnceLock::new(),
             kept,
             accept_ms: None,
         })
@@ -456,7 +587,7 @@ impl Batch {
             .map(|&(t, k, p)| (t, k, p.len() as u32, false))
             .collect();
         Self::encode_z(
-            codec,
+            codec.magic(true),
             log,
             first_seq,
             0,
@@ -466,15 +597,17 @@ impl Batch {
         )
     }
 
+    /// `magic`: its codec's in its format (`BatchCodec::magic`).
     fn encode_z(
-        codec: BatchCodec,
+        magic: &[u8; 4],
         log: &LogId,
         first_seq: u64,
-        ident: u32,
+        ident: u64,
         cols: &[ZColumn<'_>],
         raw_len: u32,
         block: &[u8],
     ) -> Result<Bytes> {
+        let wide = format_of(magic).is_some_and(|f| f.1);
         ensure!(
             !cols.is_empty() && cols.len() <= MAX_EVENTS_PER_BATCH as usize,
             "bad event count"
@@ -491,7 +624,7 @@ impl Batch {
             .checked_add(cols.len() as u64)
             .context("sequence overflow")?;
         let mut b = BytesMut::with_capacity(64 + cols.len() * 24 + block.len());
-        b.put_slice(codec.magic());
+        b.put_slice(magic);
         for n in [&log.stream, &log.writer] {
             b.put_u16_le(n.len() as u16);
             b.put_slice(n.as_bytes());
@@ -499,7 +632,10 @@ impl Batch {
         b.put_u64_le(log.epoch);
         b.put_u64_le(first_seq);
         b.put_u32_le(cols.len() as u32);
-        b.put_u32_le(ident);
+        match wide {
+            true => b.put_u64_le(ident),
+            false => b.put_u32_le(ident as u32),
+        }
         b.put_u32_le(raw_len);
         for &(t, k, n, dropped) in cols {
             ensure!(
@@ -636,14 +772,17 @@ impl Batch {
         )
     }
 
-    /// This batch with the flagged events dropped (same identity and sequence numbers). A PCZ2
-    /// block is kept as it is: dropping never recompresses. A batch whose own CRC is 0 is kept
-    /// whole: a header names it as 0, which says "my own CRC", and its rewrite would be named
-    /// by the rewrite's CRC on the nodes it is copied to (its duplicates are stored instead,
-    /// one batch in 2^32).
+    /// This batch with the flagged events dropped (same identity and sequence numbers), in its
+    /// own format: 3, or 2 for one of a format before 3 (a keyless one of format 1 too, under
+    /// its 32-bit identity), which a node of a release before 3 still reads in a rollout. A compressed block is
+    /// kept as it is: dropping never recompresses. A batch whose own identity is 0 is kept
+    /// whole: a header names it as 0, which says "my own", and its rewrite would be named by
+    /// the rewrite's bytes on the nodes it is copied to (its duplicates are stored instead,
+    /// one batch in 2^64; of a format before 3, whose CRC is 0, in 2^32: the Identity model's
+    /// `whole`).
     pub fn without(&self, drop: &[bool]) -> Result<Bytes> {
         ensure!(drop.len() == self.count as usize, "one flag per event");
-        if !drop.contains(&true) || self.ident == 0 {
+        if !drop.contains(&true) || self.ident() == 0 {
             return Ok(self.bytes.clone());
         }
         if let Some((off, raw_len, codec)) = self.z {
@@ -653,10 +792,10 @@ impl Batch {
                 .map(|((t, k, n, d), &x)| (t, k, n, d || x))
                 .collect();
             return Self::encode_z(
-                codec,
+                codec.magic(self.wide),
                 &self.id.log,
                 self.id.first_seq,
-                self.ident,
+                self.ident(),
                 &cols,
                 raw_len,
                 &self.bytes[off..self.bytes.len() - 4],
@@ -667,7 +806,14 @@ impl Batch {
             .zip(drop)
             .map(|((t, e), &d)| (t, e.filter(|_| !d)))
             .collect();
-        Self::encode_events(&self.id.log, self.id.first_seq, self.ident, &events)
+        Self::encode_events(
+            &self.id.log,
+            self.id.first_seq,
+            self.ident(),
+            &events,
+            self.wide,
+            |&e| e,
+        )
     }
 
     /// Events stored with their payload: neither dropped as a duplicate nor a tombstone (a
@@ -1127,8 +1273,16 @@ pub struct Ack {
     pub copies: u8,
     /// Bitmask of node ids (< 32) that confirmed a durable copy.
     pub nodes: u32,
-    /// crc32c of the batch the replying node stored.
+    /// The identity of the batch the replying node stored, folded to 32 bits (`ack_crc`).
     pub crc: u32,
+}
+
+/// An identity (`Batch::ident`) as an ack names it: its two halves xored, the CRC itself for a
+/// batch of a format before 3 (as a release before 3 names it). Not what a retry is matched
+/// by: a node acknowledges a batch it holds under its whole identity (`Store::reserve`), and
+/// the ack's word only tells one batch's ack from another's.
+pub fn ack_crc(ident: u64) -> u32 {
+    (ident ^ (ident >> 32)) as u32
 }
 
 impl Ack {
@@ -1160,9 +1314,9 @@ impl Ack {
     pub fn is_success(&self) -> bool {
         matches!(self.status, AckStatus::Ok | AckStatus::Duplicate)
     }
-    /// Whether this is node `node`'s own word that it holds the batch with this crc durably.
-    pub fn confirms(&self, crc: u32, node: u32) -> bool {
-        self.is_success() && self.crc == crc && self.nodes == 1 << node
+    /// Whether this is node `node`'s own word that it holds the batch of this identity durably.
+    pub fn confirms(&self, ident: u64, node: u32) -> bool {
+        self.is_success() && self.crc == ack_crc(ident) && self.nodes == 1 << node
     }
 }
 
@@ -1220,10 +1374,29 @@ pub fn decode_record_key(mut b: &[u8]) -> Result<(LogId, bool)> {
     ))
 }
 
-/// The crc a batch ends with: 0 for bytes too short to hold one (a tenant's, not yet parsed).
-pub fn batch_crc(batch: &Bytes) -> u32 {
-    let at = batch.len().checked_sub(4);
-    at.map_or(0, |at| u32::from_le_bytes(batch[at..].try_into().unwrap()))
+/// A dedup id's digest for an index in this process's memory alone (a consumer's window, the
+/// batches a producer has in flight, the archive's and an export's ids): seeded by a secret
+/// drawn when the process starts, so no producer crafts two ids of one digest against it
+///. Never sent or stored: another process's digests differ.
+pub fn id_digest(key: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    static SEED: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| std::hash::RandomState::new().hash_one(0u8));
+    xxhash_rust::xxh3::xxh3_64_with_seed(key, *SEED)
+}
+
+/// A batch's own identity from its bytes, whatever its header names (`Batch::ident` of a batch
+/// whose header says 0): `xxh3_64` of what precedes its CRC, or its CRC in a format before 3.
+/// What an ack of bytes that may not parse names, without validating them (`parse` does). 0 for
+/// bytes too short to hold a CRC (a tenant's, not yet parsed).
+pub fn batch_ident(batch: &Bytes) -> u64 {
+    let Some(at) = batch.len().checked_sub(4) else {
+        return 0;
+    };
+    match batch.get(..4).and_then(format_of) {
+        Some((_, true, _)) => xxhash_rust::xxh3::xxh3_64(&batch[..at]),
+        _ => u32::from_le_bytes(batch[at..].try_into().unwrap()) as u64,
+    }
 }
 
 /// Hello body: JSON.
@@ -1485,7 +1658,7 @@ pub enum Control {
     /// the stream itself answers with an error: it vouches for nothing.
     Lacks {
         log: LogId,
-        batches: Vec<(u64, u32)>,
+        batches: Vec<(u64, u64)>,
     },
     /// Repair: the frontiers of the logs with a batch in this node's log from LSN `from`, at
     /// most `max` records of it (`Store::inventory`). `incarnation`: the boot of this node the
@@ -1694,7 +1867,7 @@ pub enum ControlResp {
         #[serde(flatten)]
         rules: Rules,
         /// The node has followed every peer of the list and handed off what it took from it
-        /// (`placement.json`'s `handed_off`): the control plane's leader replaces a node only
+        /// (the placement's `handed_off`, in streams.redb): the control plane's leader replaces a node only
         /// while every other answers so (`Node::replace`). A node of a version without it
         /// says nothing, which is false.
         #[serde(default)]
@@ -2059,13 +2232,13 @@ mod tests {
         // on every node: the rewritten batch carries the original's checksum as its identity.
         let b = Batch::encode_keyed(&log(), 0, &[(1, b"a", b"x"), (2, b"b", b"y")]).unwrap();
         let p = Batch::parse(b.clone()).unwrap();
-        assert_eq!(p.ident, batch_crc(&b));
+        assert_eq!(p.ident(), batch_ident(&b));
         let f = Batch::parse(p.without(&[true, false]).unwrap()).unwrap();
-        assert_ne!(batch_crc(&f.bytes), batch_crc(&b));
-        assert_eq!(f.ident, p.ident);
+        assert_ne!(batch_ident(&f.bytes), batch_ident(&b));
+        assert_eq!(f.ident(), p.ident());
         // dropping more from an already rewritten batch keeps the first identity
         let g = Batch::parse(f.without(&[false, true]).unwrap()).unwrap();
-        assert_eq!(g.ident, p.ident);
+        assert_eq!(g.ident(), p.ident());
     }
 
     fn trades(n: u64) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
@@ -2097,7 +2270,7 @@ mod tests {
         drop[0] = true;
         drop[199] = true;
         let f = Batch::parse(b.without(&drop).unwrap()).unwrap();
-        assert_eq!((f.ident, f.count), (b.ident, 200));
+        assert_eq!((f.ident(), f.count), (b.ident(), 200));
         let kept = f.try_events().unwrap();
         assert_eq!(kept.len(), 198);
         assert_eq!((kept[0].seq, &kept[0].payload[..]), (8, &evs[1].2[..]));
@@ -2337,31 +2510,55 @@ mod props {
         (reg ^ !crc32c::crc32c(data)).to_le_bytes()
     }
 
-    /// A batch of `events` whose own CRC is 0: the last payload's last 4 bytes forged.
-    fn crc_0(log: &LogId, z: bool, events: &mut [(u64, Vec<u8>, Vec<u8>)]) -> Bytes {
-        let enc = |evs: &[(u64, Vec<u8>, Vec<u8>)]| {
-            let evs: Vec<(u64, &[u8], &[u8])> =
-                evs.iter().map(|(t, k, p)| (*t, &k[..], &p[..])).collect();
-            match z {
-                true => Batch::encode_compressed(log, 0, &evs).unwrap(),
-                false => Batch::encode_keyed(log, 0, &evs).unwrap(),
-            }
+    /// `b`, of format 3, as a release before 3 wrote it: its magic of format 2 and its identity
+    /// field (0: its own) in 4 bytes, under its CRC again.
+    fn to_format_2(b: &Bytes) -> Bytes {
+        let magic: &[u8; 4] = match &b[..4] {
+            m if m == BATCH_MAGIC_Z => BATCH_MAGIC_Z_V2,
+            m if m == BATCH_MAGIC_ZSTD => BATCH_MAGIC_ZSTD_V2,
+            _ => BATCH_MAGIC_V2,
         };
-        // (a compressed batch's payloads are in its block: its last 4 bytes are the block's)
-        let b = enc(events);
-        let body = &b[..b.len() - 4];
-        let x = forge(&body[..body.len() - 4], 0);
-        if z {
-            let mut v = b.to_vec();
-            let n = v.len();
-            v[n - 8..n - 4].copy_from_slice(&x);
-            v[n - 4..].copy_from_slice(&0u32.to_le_bytes());
-            return Bytes::from(v);
-        }
-        let p = &mut events.last_mut().unwrap().2;
-        let n = p.len();
-        p[n - 4..].copy_from_slice(&x);
-        enc(events)
+        let at = 4
+            + 2
+            + Batch::stream_of(b).unwrap().len()
+            + 2
+            + Batch::writer_of(b).unwrap().len()
+            + 20;
+        let mut v = [&magic[..], &b[4..at + 4], &b[at + 8..b.len() - 4]].concat();
+        let crc = crc32c::crc32c(&v);
+        v.extend_from_slice(&crc.to_le_bytes());
+        Bytes::from(v)
+    }
+
+    /// A batch of `events` of format 2 (whose own identity is its CRC) whose CRC is 0.
+    fn crc_0(log: &LogId, z: bool, events: &mut [(u64, Vec<u8>, Vec<u8>)]) -> Bytes {
+        crc_to(log, z, events, 0, true)
+    }
+
+    /// A batch of `events` (of format 2 if `old`) whose CRC is `target`: its last 4 bytes
+    /// before the CRC forged, the last payload's (a compressed batch's: its block's, which
+    /// `parse` does not decompress).
+    fn crc_to(
+        log: &LogId,
+        z: bool,
+        events: &mut [(u64, Vec<u8>, Vec<u8>)],
+        target: u32,
+        old: bool,
+    ) -> Bytes {
+        let evs: Vec<(u64, &[u8], &[u8])> = events
+            .iter()
+            .map(|(t, k, p)| (*t, &k[..], &p[..]))
+            .collect();
+        let b = match z {
+            true => Batch::encode_compressed(log, 0, &evs).unwrap(),
+            false => Batch::encode_keyed(log, 0, &evs).unwrap(),
+        };
+        let mut v = if old { to_format_2(&b) } else { b }.to_vec();
+        let n = v.len();
+        let x = forge(&v[..n - 8], target);
+        v[n - 8..n - 4].copy_from_slice(&x);
+        v[n - 4..].copy_from_slice(&target.to_le_bytes());
+        Bytes::from(v)
     }
 
     proptest! {
@@ -2412,9 +2609,117 @@ mod props {
         ) {
             let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
             let mut b = Batch::encode_with(codec, &log, 0, &[(1, &b""[..], &b"x"[..])]).unwrap().to_vec();
-            let at = 4 + 2 + 1 + 2 + 1 + 24;
+            // (format 3: its identity is 8 bytes)
+            let at = 4 + 2 + 1 + 2 + 1 + 28;
             b[at..at + 4].copy_from_slice(&claim.to_le_bytes());
             prop_assert_eq!(Batch::raw_len_of(&b), (claim as usize).min(MAX_BATCH_BYTES * 4));
+        }
+
+        /// Why: a node of this release rewrites a batch it dedups (`without`) and sends
+        /// the rewrite to its peers, which in a rollout include nodes of the release before
+        /// format 3. A batch of format 2 is rewritten in format 2, under the identity it had,
+        /// which they read; one of format 3 stays of format 3.
+        #[test]
+        fn a_rewrite_keeps_the_batch_s_format_and_identity(
+            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..40), 2..6),
+            drop in prop::collection::vec(any::<bool>(), 6),
+            codec in prop::option::of(prop_oneof![Just(BatchCodec::Lz4), Just(BatchCodec::Zstd)]),
+            old in any::<bool>(),
+        ) {
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let evs: Vec<(u64, Vec<u8>, Vec<u8>)> = payloads.into_iter().enumerate()
+                .map(|(i, p)| (i as u64, vec![i as u8 + 1; 8], p)).collect();
+            let evs: Vec<(u64, &[u8], &[u8])> = evs.iter().map(|(t, k, p)| (*t, &k[..], &p[..])).collect();
+            let b = match codec {
+                Some(c) => Batch::encode_with(c, &log, 0, &evs).unwrap(),
+                None => Batch::encode_keyed(&log, 0, &evs).unwrap(),
+            };
+            let b = if old { to_format_2(&b) } else { b };
+            let b = Batch::parse(b).unwrap();
+            let drop = &drop[..b.count as usize];
+            prop_assume!(drop.contains(&true));
+            let back = Batch::parse(b.without(drop).unwrap()).unwrap();
+            prop_assert_eq!(&back.bytes[..4], &b.bytes[..4]);
+            prop_assert_eq!(back.ident(), b.ident());
+            prop_assert_eq!(back.ident() > u32::MAX as u64, !old && b.ident() > u32::MAX as u64);
+        }
+
+        /// Why: a log may hold batches of format 1 (no keys, no identity field), which
+        /// no encoder writes any more: one still parses, named by its CRC, its events as they
+        /// were, and is rewritten in format 2 under that identity.
+        #[test]
+        fn a_batch_of_format_1_still_reads_named_by_its_crc(
+            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..40), 1..5),
+            drop in prop::collection::vec(any::<bool>(), 5),
+        ) {
+            let mut b = b"PCB1".to_vec();
+            for n in ["s", "w"] {
+                b.extend_from_slice(&1u16.to_le_bytes());
+                b.extend_from_slice(n.as_bytes());
+            }
+            b.extend_from_slice(&1u64.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
+            for (t, p) in payloads.iter().enumerate() {
+                b.extend_from_slice(&(t as u64).to_le_bytes());
+                b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                b.extend_from_slice(p);
+            }
+            // (a magic of no format is refused, not read as format 1's)
+            let mut other = [&b"PCB9"[..], &b[4..]].concat();
+            other.extend_from_slice(&crc32c::crc32c(&other).to_le_bytes());
+            prop_assert!(Batch::parse(Bytes::from(other)).is_err());
+            let crc = crc32c::crc32c(&b);
+            b.extend_from_slice(&crc.to_le_bytes());
+            let p = Batch::parse(Bytes::from(b)).unwrap();
+            prop_assert_eq!(p.ident(), crc as u64);
+            let got: Vec<Vec<u8>> = p.events().map(|e| e.payload.to_vec()).collect();
+            prop_assert_eq!(&got, &payloads);
+            let drop = &drop[..payloads.len()];
+            prop_assume!(drop.contains(&true) && crc != 0);
+            let back = Batch::parse(p.without(drop).unwrap()).unwrap();
+            prop_assert_eq!((&back.bytes[..4], back.ident()), (&BATCH_MAGIC_V2[..], p.ident()));
+        }
+
+        /// Why: a node's own records are replicated to its peers, which in a rollout
+        /// include nodes of the release before format 3: they are written in format 2, named by
+        /// their CRC, and read back as written.
+        #[test]
+        fn a_node_s_own_records_are_of_format_2(
+            payload in prop::collection::vec(any::<u8>(), 0..64),
+            key in prop::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let log = LogId { stream: "__s".into(), writer: "n".into(), epoch: 1 };
+            let b = Batch::encode_keyed_v2(&log, 3, &[(1, &key[..], &payload[..])]).unwrap();
+            prop_assert_eq!(&b[..4], &BATCH_MAGIC_V2[..]);
+            let p = Batch::parse(b.clone()).unwrap();
+            prop_assert_eq!(p.ident(), batch_ident(&b));
+            prop_assert!(p.ident() <= u32::MAX as u64);
+            prop_assert_eq!(p.keyed().unwrap(), vec![(3, 1, key, Bytes::from(payload))]);
+        }
+
+        /// Why (the Identity model's `wide`): a retry is matched by its id and its
+        /// identity, and a batch of other bytes under the id is a conflict. Two batches whose
+        /// 32-bit CRCs are one (forged in four bytes, as anyone can) are two identities: the
+        /// identity is 64 bits, never the CRC.
+        #[test]
+        fn two_batches_of_one_crc_are_two_identities(
+            a in prop::collection::vec(prop::collection::vec(any::<u8>(), 4..40), 1..5),
+            b in prop::collection::vec(prop::collection::vec(any::<u8>(), 4..40), 1..5),
+            crc in any::<u32>(),
+            z in any::<bool>(),
+        ) {
+            prop_assume!(a != b);
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let evs = |p: Vec<Vec<u8>>| -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+                p.into_iter().enumerate().map(|(i, p)| (i as u64, vec![], p)).collect()
+            };
+            let (x, y) = (crc_to(&log, z, &mut evs(a), crc, false), crc_to(&log, z, &mut evs(b), crc, false));
+            prop_assume!(x != y);
+            let (x, y) = (Batch::parse(x).unwrap(), Batch::parse(y).unwrap());
+            let crc = |b: &Bytes| b[b.len() - 4..].to_vec();
+            prop_assert_eq!((x.id.clone(), crc(&x.bytes)), (y.id.clone(), crc(&y.bytes)));
+            prop_assert_ne!(x.ident(), y.ident());
         }
 
         /// Why: batch identity is what a retry is matched by on every node, and a dedup
@@ -2434,10 +2739,10 @@ mod props {
             let b = crc_0(&log, z, &mut evs);
             let b = Batch::parse(b).unwrap();
             prop_assert_eq!(crc32c::crc32c(&b.bytes[..b.bytes.len() - 4]), 0);
-            prop_assert_eq!(b.ident, 0);
+            prop_assert_eq!(b.ident(), 0);
             let drop = &drop[..b.count as usize];
             let back = Batch::parse(b.without(drop).unwrap()).unwrap();
-            prop_assert_eq!(back.ident, b.ident);
+            prop_assert_eq!(back.ident(), b.ident());
         }
 
         /// Why: every request of an owner carries `Control::Own`, and `gone` says something
@@ -2685,16 +2990,43 @@ mod props {
             prop_assert!(HASH_ONLY_REMOVED.contains("hash-only append") && HASH_ONLY_REMOVED.contains("removed"));
         }
 
-        /// Why: an append's ack names its batch by the crc in the batch's last 4 bytes, and a
-        /// node and the gateway take it from a tenant's bytes before the batch is parsed (a
-        /// refusal's ack): bytes too short to hold one panicked the request's task. Any bytes
-        /// give their last 4 as the crc, and fewer give 0.
+        /// Why: an append's ack names its batch by its own identity, and a node and the gateway
+        /// take it from a tenant's bytes before the batch is parsed (a refusal's ack): bytes
+        /// too short to hold a CRC panicked the request's task. Bytes of format 3's magic give
+        /// `xxh3_64` of all but their last 4, any others their last 4 as the CRC, and
+        /// fewer than 4 give 0.
         #[test]
-        fn a_batch_s_crc_is_its_last_4_bytes_and_shorter_bytes_give_0(
+        fn a_batch_s_own_identity_is_read_from_any_bytes_and_shorter_bytes_give_0(
+            wide in any::<bool>(),
             b in prop::collection::vec(any::<u8>(), 0..12),
         ) {
-            let want = b.len().checked_sub(4).map_or(0, |at| u32::from_le_bytes(b[at..].try_into().unwrap()));
-            prop_assert_eq!(batch_crc(&Bytes::from(b)), want);
+            let b = if wide { [&BATCH_MAGIC[..], &b].concat() } else { b };
+            let want = match b.len().checked_sub(4) {
+                None => 0,
+                Some(at) if wide => xxhash_rust::xxh3::xxh3_64(&b[..at]),
+                Some(at) => u32::from_le_bytes(b[at..].try_into().unwrap()) as u64,
+            };
+            prop_assert_eq!(batch_ident(&Bytes::from(b)), want);
+        }
+
+        /// Why: a release before format 3 acknowledges a batch by its CRC, and this one by its
+        /// identity folded (`ack_crc`): a batch of format 2, whose identity is its CRC, must be
+        /// named by the CRC itself, and two identities apart only in their high half by two
+        /// words. And an in-memory index tells ids apart by their digests (`id_digest`):
+        /// one id is one digest, two ids two (but by chance).
+        #[test]
+        fn an_ack_names_a_crc_as_itself_and_both_halves_of_an_identity(
+            lo in any::<u32>(),
+            hi in 1..=u32::MAX,
+            a in prop::collection::vec(any::<u8>(), 0..40),
+            b in prop::collection::vec(any::<u8>(), 0..40),
+        ) {
+            prop_assert_eq!(ack_crc(lo as u64), lo);
+            let wide = (hi as u64) << 32 | lo as u64;
+            prop_assert_eq!(ack_crc(wide), lo ^ hi);
+            prop_assert_eq!(id_digest(&a), id_digest(&a.clone()));
+            prop_assume!(a != b);
+            prop_assert_ne!(id_digest(&a), id_digest(&b));
         }
 
         /// Why: the origin encodes a frame straight from the replicates waiting for it (their
@@ -3047,7 +3379,7 @@ mod props {
                 assert_eq!(b.keyed().unwrap().len(), evs.len());
                 let drop: Vec<bool> = (0..b.count).map(|i| i % 2 == 0).collect();
                 let w = Batch::parse(b.without(&drop).unwrap()).unwrap();
-                assert_eq!((&w.id, w.count, w.ident), (&b.id, b.count, b.ident));
+                assert_eq!((&w.id, w.count, w.ident()), (&b.id, b.count, b.ident()));
                 evs.len()
             }
             Err(_) => {
@@ -3297,6 +3629,27 @@ mod props {
             }
             prop_assert!(parsed.readable().is_ok());
         }
+
+        /// Why (audit §1.1): the thread's zstd contexts are reused across calls, and what one
+        /// call leaves in them must not reach the next. Each frame is exactly what a fresh
+        /// one-shot context makes of the same bytes at the same level, and each side reads the
+        /// other's: batches and archive chunks written before pooling read after it, and the
+        /// other way.
+        #[test]
+        fn pooled_zstd_is_one_shot_zstd_both_ways(
+            raws in prop::collection::vec(prop::collection::vec(0u8..4, 0..5000), 1..6),
+        ) {
+            for raw in &raws {
+                let pooled = zstd_compress(raw);
+                prop_assert_eq!(&pooled, &zstd::bulk::compress(raw, ZSTD_LEVEL).unwrap());
+                prop_assert_eq!(&zstd::bulk::decompress(&pooled, raw.len()).unwrap(), raw);
+                prop_assert_eq!(&zstd_decompress(&pooled, raw.len()).unwrap(), raw);
+                // (a capacity short of the frame's content is refused, not cut)
+                if !raw.is_empty() {
+                    prop_assert!(zstd_decompress(&pooled, raw.len() - 1).is_err());
+                }
+            }
+        }
     }
 }
 
@@ -3393,6 +3746,83 @@ mod proofs {
                 at = r.end;
             }
             assert!(at == n);
+        }
+    }
+}
+
+/// A node's own records as the release before format 3 wrote them (review of an earlier change).
+#[cfg(test)]
+mod props_golden {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Why: a record a node builds again on another node (an audit record by whichever node
+    /// leads, `audit_batch`), or again after a restart, must be the bytes a node of the release
+    /// before built under the same batch id: other bytes are a conflict. These are those bytes,
+    /// from that release's `Batch::encode` (format 1) and `Batch::encode_keyed` (format 2).
+    #[test]
+    fn a_node_s_own_records_are_the_bytes_of_the_release_before() {
+        let log = LogId {
+            stream: "acme/_audit".into(),
+            writer: "audit".into(),
+            epoch: u64::MAX - 1,
+        };
+        let v1 = Batch::encode_v1(&log, 3, &[(5_000_000, br#"{"op":"x"}"#), (6, b"")]).unwrap();
+        assert_eq!(
+            hex(&v1),
+            "504342310b0061636d652f5f617564697405006175646974feffffffffffffff03000000000000000200\
+             0000404b4c00000000000a0000007b226f70223a2278227d060000000000000000000000269df2c6"
+        );
+        let keyed =
+            Batch::encode_keyed_v2(&log, 2, &[(7, b"g\0s", b"pos"), (8, b"", b"q")]).unwrap();
+        assert_eq!(
+            hex(&keyed),
+            "504342320b0061636d652f5f617564697405006175646974feffffffffffffff02000000000000000200\
+             0000000000000700000000000000030003000000670073706f7308000000000000000000010000007103\
+             d24fe6"
+        );
+        assert!(Batch::encode_v1(&log, 0, &[]).is_err());
+    }
+}
+
+/// A batch's identity read where it is compared, not by every parse (review of an earlier change, the bench
+/// gate's `parse_batch`).
+#[cfg(test)]
+mod props_lazy_ident {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: every read parses the batches it serves, and only an append, a replicate and a
+        /// repair compare a batch's identity. Its own identity, the hash of its whole body, is
+        /// taken the first time it is asked for, and is the same as `batch_ident` of its bytes;
+        /// a parse that is never asked takes none.
+        #[test]
+        fn a_batch_s_own_identity_is_taken_when_asked_and_once(
+            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 1..5),
+        ) {
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let events: Vec<(u64, &[u8])> = payloads.iter().map(|p| (1, &p[..])).collect();
+            let b = Batch::parse(Batch::encode(&log, 0, &events).unwrap()).unwrap();
+            prop_assert!(b.own.get().is_none(), "a parse hashed the body");
+            prop_assert_eq!(b.ident(), batch_ident(&b.bytes));
+            prop_assert_eq!(b.own.get().copied(), Some(b.ident()));
+            prop_assert_eq!(b.clone().ident(), b.ident());
+            // (a fresh batch names no other's identity, of format 3 or 2; a rewrite names
+            // the one it was rewritten from: `client_refuses` takes none from a client)
+            prop_assert!(!b.names_another());
+            let keyed: Vec<(u64, &[u8], &[u8])> =
+                payloads.iter().map(|p| (1, &b"k"[..], &p[..])).collect();
+            let v2 = Batch::parse(Batch::encode_keyed_v2(&log, 0, &keyed).unwrap()).unwrap();
+            prop_assert!(!v2.names_another());
+            let mut drop = vec![false; payloads.len()];
+            drop[0] = true;
+            prop_assume!(b.ident() != 0);
+            let rewritten = Batch::parse(b.without(&drop).unwrap()).unwrap();
+            prop_assert!(rewritten.names_another());
         }
     }
 }

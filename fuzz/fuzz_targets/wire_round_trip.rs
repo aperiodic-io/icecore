@@ -95,7 +95,7 @@ fuzz_target!(|i: Input| {
     let mut drop = i.drop;
     drop.resize(ev.len(), false);
     let q = Batch::parse(p.without(&drop).unwrap()).expect("a batch with events dropped parses");
-    assert!(q.id == p.id && q.ident == p.ident && q.count == p.count);
+    assert!(q.id == p.id && q.ident() == p.ident() && q.count == p.count);
     let kept: Vec<_> = want
         .into_iter()
         .zip(&drop)

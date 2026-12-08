@@ -89,6 +89,36 @@ layout, 338 B with interned logs and waiters only while pending, 6 B with sealed
 disk. The active segment's batches still cost ~340 B each: with 1 GiB segments and 2 KiB
 batches that is ~170 MB, independent of retention.
 
+## The write gate: refused before the disk is full
+
+A write or an fsync that fails is fatal ("ack means durable"): the log refuses every later
+write and the node exits for its supervisor to restart it (diskfull.feature). A disk that fills
+up must therefore not be how a node finds out it is full. The write gate (`icecore_node::gate`;
+the WriteGate model, `private:crates/models/src/gate.rs`) refuses new writes before then:
+
+- a client's append, and a peer's fresh replicate of one (a new write here too), is refused
+  while the data directory's volume has less than `disk_reserve_bytes` free (default: two
+  segments, what a roll that finds no spare ready, its seal's index and the checkpoints take),
+  as the node looks at it every 100 ms, less what was written since and what the writes
+  admitted and not yet written will take (`count_pending`), or while the
+  memory available is under `memory_reserve_bytes` (the cgroup's limit less what the node
+  holds resident; default a tenth of the limit, none without one). The refusal comes before any
+  side effect and is the answer a client retries (`Unknown`, no copy: the SDK fails over and
+  retries until its deadline); the origin of a refused replicate answers its client `Unknown`
+  as for any copy short, so an ack still means `copies` durable copies (`short_is_unknown`);
+- repair and a hand-off's copies (of what is acknowledged already) pass the gate, and wait
+  only if their copy would leave less than half the reserve, counted as an admission is
+  (`repair_floor`): what is under it is for retention, which
+  needs room to copy forward and write its checkpoint;
+- retention and deletes are never refused, and free what reopens the gate.
+
+The model checks that no write finds the disk full while another writer on the volume takes
+no more than the margin between the reserve and the floor (`MC_gate`), and that each rule is
+needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
+batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
+gate is closed and what it refused, by resource (`icecore_write_gate_closed`,
+`icecore_write_gate_refused_total`). `0` turns either half off.
+
 ## Dormant streams
 
 A stream's metadata in RAM costs ~1.6 KB (its logs, their frontiers, its totals per segment), so
@@ -529,7 +559,9 @@ summary only when its stream changes, so a data directory from before an earlier
 dormant streams' summaries of 2 or 3: each is refused when its stream is read, and a walk of
 every summary (repair's inventory, retention's cut) visits the rest and logs each it passed
 over (`Db::each`). Remove `streams.redb` before upgrading such a node: the start rebuilds
-every summary from the log in the current format.
+every summary from the log in the current format. (From format 11 on, `streams.redb` also holds
+the owned streams' fences and a cluster's adopted list, which no log rebuilds: a node with
+either is replaced empty instead, and a rebuild that finds owner logs is refused.)
 
 Limits.
 - **Bytes stay on disk until their segments are dropped** (the node cap or age limit): a delete
@@ -1019,7 +1051,7 @@ event was acknowledged on two nodes that held 54 bytes of it).
 - **On the wire and on disk, a large event is several events** of its writer log, in sequence,
   each at most 512 KiB (`CHUNK_BYTES`) with a one-byte tag in front: whole, first, middle or
   last chunk. The broker stores, replicates, repairs and trims them as any events. A chunked
-  producer sends what it has buffered as batches of about 1 MiB, up to 8 in flight.
+  producer sends what it has buffered as batches of about 1 MiB, up to 128 (8 MiB) in flight.
 - **A chunked consumer yields an event only whole**, with its first chunk's sequence and time.
   Chunks whose first it did not see are passed over (it started inside the event, or retention
   cut it), and an event with a chunk missing is dropped (a producer that died between two
@@ -1328,7 +1360,7 @@ whole (`crates/gateway/src/http.rs`).
   whole and its client comes back with its last id (`Last-Event-ID`), so a held tail, read
   or not, gives its place back. A client that takes none of an answer's bytes for
   `write_timeout_ms` (30 s) once its buffers are full has its connection dropped, and gives
-  back its place and its tail's (`conn::Stalled`), whatever the HTTP route (the frames door
+  back its place and its tail's (`icecore_node::stalled::Stalled`), whatever the HTTP route (the frames door
   has no such timeout). A reader whose own sink pauses that long is dropped too, by design.
   A client of an idle tail fills its buffers only with the 1 B/s keep-alives, so one that
   never reads is held for days: `tail_max_ms` bounds it, as it does one that reads.
@@ -1398,7 +1430,7 @@ more ([`QUICKSTART.md`](QUICKSTART.md)):
   (the HTTP door, above), sends the same request again after no answer, 429, 502 or 503,
   sends an append that still failed again before the next one, and goes on in a new log
   (the next epoch, from a reset) after a 409. Its bytes are the Rust encoder's
-  (`clients/codec/fixture.json`, which both SDKs' tests check). The Python wheels carry the
+  (`clients/fixtures/codec.json`, which both SDKs' tests check). The Python wheels carry the
   library, one per platform (`clients/python/setup.py`, CI's `wheels`); not on PyPI yet.
 - **An `append` is sent again only after 429.** The door gives an append no identity, and
   refuses over the rate before it stores anything. After any other failure (503, a lost
@@ -1794,7 +1826,8 @@ the nodes the list adds, and off the nodes it leaves out.
 - **A list has a version**, one above the newest any node goes by. A node goes by the newest
   list it has seen: the operator's command sends it to every node, and a node it did not reach
   takes it from a peer in its next repair pass. Of two lists given one version, every node
-  ends on the same one. The list is in `<data_dir>/placement.json` (format 2) before a node
+  ends on the same one. The list is in `<data_dir>/streams.redb` (format 2, `Db::placement`;
+  `placement.json` before streams.redb 11, carried into it at the first start) before a node
   goes by it, and replaces the peers of its config from then on, across restarts.
 - **A list says how it places streams** (`proto::Rules`): `target_copies`, the `copies` of
   each class, and the number of its placement scheme (1: `placement::nodes_of`). They no
@@ -1829,7 +1862,7 @@ the nodes the list adds, and off the nodes it leaves out.
   delete of the stream still holds, and what the node keeps of the stream outside its log
   goes too (dedup ids, a compacted stream's values). A crash before the next checkpoint may
   bring back what the checkpoint held: the node finds it at its start and hands it off
-  again, because `placement.json` says it is done only after a checkpoint that has what was
+  again, because the placement says it is done only after a checkpoint that has what was
   given up, and after a repair pass that followed every peer under the list with no error.
   Until then every start looks through the streams and follows the peers from their start.
 - **The stream is given up under the list it was handed off under**: a newer list adopted
@@ -2025,7 +2058,9 @@ The release rule:
    streams again.
 3. **Rolling a node back across a format change needs that format's file rebuilt.** For the
    stream summaries: remove the node's `streams.redb` and start it; the older release rebuilds
-   the summaries from its log (they are a cache of it) and serves. A change to the segment,
+   the summaries from its log (they are a cache of it) and serves. Not across format 11:
+   `streams.redb` then holds the owned streams' fences and the adopted list too, which no log
+   rebuilds, so such a node is replaced empty instead. A change to the segment,
    index or manifest format cannot be rolled back this way: such a change ships in one release
    that reads it before the release that writes it, so that the release before can still be
    returned to.
@@ -2048,6 +2083,17 @@ The release rule:
    Once producers write them, a node rolled back to a release before them cannot read the
    zstd batches it holds: roll back the producers first (`set_batch_codec(Lz4)`), and
    the nodes only once retention has taken every zstd batch.
+   Batch format 3 (`PCB3`, `PCZ4`, `PCZ5`: a 64-bit identity) is one too, with no
+   rollback: a node before it refuses one (`bad batch magic`), and its log of segment format 3
+   (a record's 64-bit tag) is refused by a node before it, by name. Roll every node, then the
+   producers. A node of this release reads the batches and records of formats before it, each
+   named by its 32-bit identity as it was.
+   The SDKs of the same release send a dedup id as itself (up to 1 KiB; a longer one as its
+   16-byte xxh3), where those before sent its 8-byte xxh3: the two are other keys to a
+   node, so an event an SDK before sent and one of this release sends again under the same id
+   are both stored, and nothing says so. Switch a producer's SDK once nothing it sent is still
+   to be retried: drain it (`sync`, every send acknowledged) and stop it, or wait out the
+   stream's dedup window (`dedup_window_ms`), before it starts on the new SDK.
 5. **A config section renamed is read under its old name for one release.** `archive`,
    merged into `object_store` (the design notes, U5), is read as `object_store`
    field for field (its `pack` dropped: the store always packs), and the node warns `archive:
@@ -2170,7 +2216,8 @@ The nodes of a cluster are in one place. The archive is what is left when the cl
 "object_store": {
   "url": "s3://backups/icecore-prod",
   "destinations": { "eu": { "url": "s3://acme-eu/icecore" } },
-  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000, "compact_grace_ms": 60000
+  "interval_ms": 5000, "timeout_ms": 10000, "takeover_ms": 30000, "compact_grace_ms": 60000,
+  "split_stream_bytes": 2097152, "upload_bytes_per_sec": 52428800, "upload_burst_bytes": 16777216
 }
 ```
 
@@ -2210,12 +2257,30 @@ node with no cluster (the Community node) puts its streams' durable batches in p
 same layout by passes of its own (`interval_ms`), and records each chunk in `REMOTE`, a table
 of `streams.redb` (the log, the chunk's end: its pack's number in `PACK_NAMES`, its range and
 offset, its generation, when its last batch was accepted), only once its pack reads back. It
-looks at all the store holds at its first pass and an hour apart: a replaced node, and a pack
-whose answer a crash took, are taken into `REMOTE` from the packs whose index reads and whose
-chunks decode. A delete and retention are marks in its next pack, their rows dropped once it
-reads back, and the packs holding those logs are compacted at once; an old pack goes
+looks at all the store holds at its first pass, after a PUT it does not know landed (torn, or
+its answer lost), and an hour apart: a replaced node, and a pack whose answer a crash or the
+network took, are taken into `REMOTE` from the packs whose index reads and whose chunks decode,
+and the rows of a pack whose index no longer reads go (what it held is put again). A delete and
+retention are marks in its next pack, their rows dropped once it reads back; a pack the delete
+leaves holding the deleted log's bytes is put again at once, one with nothing live left goes at
+once, and one put again for space alone waits for the look at everything; an old pack goes
 `compact_grace_ms` (60 s) after `REMOTE` moved to its rewrite. A backup of the node's disk
 says the store is not in it.
+
+**One sync loop** (the design notes §6.2; the `SyncLoop` model,
+`private:crates/models/src/sync.rs`, written first). A node alone's passes and a cluster's
+destinations' are one loop (`tier::Sync`): each log, the packs it fills, the compaction its
+marks call for, the old packs reaped; what differs is the owner (`tier::Owner`): a node alone
+owns every log of its one store, a destination the streams it is the first fresh node of,
+within its look, and drops a copy of a dedup id it holds. **Stream splitting** (§7.2): a
+stream that puts at least `split_stream_bytes` (2 MiB; 0: never) in a pass's pack goes to a
+pack of its own, marked so in its head (`PCAP` 3, `SPLIT`; a pack of 2 still reads, as shared),
+which compaction never puts again for space: the stream's retention removes it whole, and the
+quiet streams' packs are left as they were. **The upload limit** (§7.2): every background PUT
+of the node (packs, compaction, the export's files) keeps to `upload_bytes_per_sec` past a
+burst of `upload_burst_bytes` (two chunks), so a backlog does not take ingest's disk and
+network; it is lifted while the disk write gate is closed, as a tiered stream's disk then
+drains only by uploading. None (the default): no limit.
 
 **In a cluster** (U5) the archive's pass is the uploader: the first fresh node of each
 stream's list puts it, and the node's own uploader puts nothing (`LocalNode::uploads`; it

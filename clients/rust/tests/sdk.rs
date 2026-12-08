@@ -318,8 +318,8 @@ async fn a_producer_keeps_several_batches_in_flight_and_sync_waits_for_all() {
     for i in 0..200u64 {
         p.send(i, format!("id{i}").as_bytes(), format!("t{i}").as_bytes());
         if i % 10 == 9 {
-            p.flush().await.unwrap(); // queues the batch; at most 8 wait for their acks
-            assert!(p.in_flight() <= 8);
+            p.flush().await.unwrap(); // queues the batch; at most the window waits for acks
+            assert!(p.in_flight() <= icecore_client::MAX_IN_FLIGHT);
         }
     }
     p.sync().await.unwrap();
@@ -339,19 +339,23 @@ async fn a_producer_keeps_several_batches_in_flight_and_sync_waits_for_all() {
     );
 }
 
+/// A dedup id travels as itself up to 1 KiB (the nodes hash it by their own secrets);
+/// a longer one as its 16-byte xxh3; none, never deduplicated.
 #[test]
-fn dedup_ids_travel_as_8_byte_hashes() {
+fn dedup_ids_travel_as_themselves_and_long_ones_as_16_bytes() {
+    let id = b"binance-futures-p3-123456";
+    assert_eq!(icecore_client::dedup_key(id), id.to_vec());
+    let most = vec![7u8; 1024];
+    assert_eq!(icecore_client::dedup_key(&most), most);
+    let long = vec![7u8; 1025];
+    assert_eq!(icecore_client::dedup_key(&long).len(), 16);
     assert_eq!(
-        icecore_client::dedup_key(b"binance-futures-p3-123456").len(),
-        8
-    );
-    assert_eq!(
-        icecore_client::dedup_key(b"a"),
-        icecore_client::dedup_key(b"a")
+        icecore_client::dedup_key(&long),
+        icecore_client::dedup_key(&long)
     );
     assert_ne!(
-        icecore_client::dedup_key(b"a"),
-        icecore_client::dedup_key(b"b")
+        icecore_client::dedup_key(&long),
+        icecore_client::dedup_key(&[8u8; 1025])
     );
     assert!(
         icecore_client::dedup_key(b"").is_empty(),

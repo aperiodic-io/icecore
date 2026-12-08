@@ -98,5 +98,5 @@ fuzz_target!(|i: Input| {
         .without(&drop)
         .expect("a parsed batch drops any of its events");
     let q = Batch::parse(w).expect("a batch with events dropped parses");
-    assert!(q.id == p.id && q.count == p.count && q.ident == p.ident);
+    assert!(q.id == p.id && q.count == p.count && q.ident() == p.ident());
 });

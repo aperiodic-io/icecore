@@ -99,9 +99,34 @@ code keeps working.
 | Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
 
 The types worth keeping around are `icecore_client::{LogId, Cursor, Error}`: a writer log's id, a
-reader's position and what a call failed with (`Error::refused` says an owner was refused). A
-producer's `sync` that fails with `Error::append_refused` stored none of that batch and does not
-send it again: send those events again. Any other failed append is sent again for you.
+reader's position and what a call failed with (`Error::refused` says an owner was refused; a
+producer's failed batches, below).
+
+## When an append fails
+
+A producer keeps up to 128 batches (8 MiB) in flight and tells you their outcomes oldest first,
+through `flush` and `sync`. A batch's ack is told only once every batch before it has settled: one that has
+not holds the acks of those after it (head-of-line, as Kafka's acks are). A failed batch is one of
+three:
+
+- **Refused** (`Error::append_refused`): nothing of it is stored, for example because its key was revoked. The
+  producer goes on in a new epoch of its writer. The batches you sent after it in the old epoch
+  are told refused too, even ones a node stored: they lie past its gap, and no reader reads them.
+  Send their events again if you still may, under the same dedup ids or new ones: a copy stored
+  past the gap is never read, and its ids leave the nodes' dedup windows once the writer's new
+  epoch arrives.
+- **Outcome unknown, not sent again** (`Error::outcome_unknown`): refused after an attempt whose outcome was not
+  known, which may have stored it; or sent after such a batch in its epoch. The producer does not
+  send it again, and goes on in a new epoch. Its events may be read once already, or never (past a
+  gap): sending them again may store them twice. Which matters more is yours to decide.
+- **Still in flight** (`Error::still_in_flight`): the oldest batch's outcome is unknown at its append deadline (no
+  node settled it: every node down, or full). The producer sends it again in its place; call
+  `sync` again to wait for it.
+
+Every attempt carries the batch's very bytes, so a retry is stored once. Each round of attempts
+over the nodes waits longer than the one before (25 ms, doubled to 1 s, with jitter), so a node
+that answers "not now" is not flooded.
+
 
 <!-- agents -->
 ### Recipe: AI agents (mailboxes, request/reply, checkpoints)

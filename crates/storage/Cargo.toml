@@ -20,9 +20,12 @@ crc32c = "0.6"
 # sees it (tests/acceptance/lostwrites.c)
 rustix = { version = "1", features = ["fs", "use-libc"] }
 thiserror = "2"
+# the clock (`clock::tokio_now`, and `now` under `sim`)
+tokio = { version = "1", features = ["time"] }
 turmoil = { version = "0.7.2", optional = true, features = ["unstable-fs"] }
 
 [dev-dependencies]
+serde_json = "1"
 gungraun = "0.19.4"
 proptest = "1"
 rand = "0.9"

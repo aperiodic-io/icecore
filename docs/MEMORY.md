@@ -32,7 +32,7 @@ How to read the last column:
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
 | Reads by cursor, by id, repair's `FetchLog`, a feed's `tail` | the bytes asked for | `max_bytes` capped at 8 MiB, plus one batch | a shorter page |
-| `frontiers(None)`, `live_start(None)`, `Status` | every writer log on the node, dormant ones included (a read of every summary) | nothing | **unbounded**; a `Status` of more than ~150k logs does not fit a frame, so the node builds it and the client drops the connection (finding 7) |
+| `frontiers(None)`, `live_start(None)`, `Status` | every writer log on the node, dormant ones included (a read of every summary) | nothing; `Status` and `/metrics` run `ADMIN_READS` (2) at once, on blocking threads, each holding its place to the end of its walk (a scrape cut short too) | **unbounded** in size; a `Status` of more than ~150k logs does not fit a frame, so the node builds it and the client drops the connection (finding 7). A flood of them waits for its own places, not the data reads' |
 | `inventory` (repair's page) | 256 records a page (`INVENTORY_PAGE`); wakes each record's stream | the page; the woken streams by the first row | a next page |
 | The cleaner's picks (`retain_segments`: `keep`, `class_streams`) | batches retained in the segments being dropped (24 B each), their streams' names | the segments' records | **weak** (a segment's worth) |
 | The streams a retention pass wakes (to trim a class's streams, to pick and to copy what they retain) | streams with batches in the segments being dropped | `hot_streams_bytes`, an eighth over | **evicted** within the pass (`relieve_in_pass`). Before: all of them stayed until the pass ended |
@@ -43,8 +43,8 @@ How to read the last column:
 |---|---|---|---|
 | A frame being read (`read_frame`) | the length it claims | `MAX_FRAME_BYTES` (16 MiB), checked before the buffer is reserved; reserved on the claim, resident only as bytes arrive | **refused** (the connection is closed) over the limit. Before authentication too: any client may hold 16 MiB for the 5 s the hello may take |
 | Requests in flight | before: 4,096 a connection and 16,384 appends a node, counted in requests of up to 16 MiB each (64 GiB a connection). Now: `inflight_bytes` (256 MiB) of request bodies for clients, and as much for peers. A client's append is charged its compressed batches' raw lengths too (the node decompresses each once to refuse a block that does not read, `client_refuses`): before, a ~1 KiB block of zeros held 32 MiB on a charge of its frame | `inflight_bytes` | **waits**: the connection is not read until there is room (finding 2) |
-| Connections | clients | nothing | **unbounded**: each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
-| A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (32 MiB) | `CONN_OUT_BYTES` | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3) |
+| Connections | clients (a peer's connection gives its place back after its hello) | `max_conns` (16,384) | **refused**: past it a new connection is closed at once. Each costs its tasks, a 64 KiB read buffer, and at most one frame not yet admitted |
+| A connection's answers and pushes queued for its socket | before: 4,096 frames of up to 16 MiB. Now: `CONN_OUT_BYTES` (32 MiB) | `CONN_OUT_BYTES`; `write_timeout_ms` (5 min) | **waits**: a handler or a feed holds nothing while it waits its turn (finding 3). A client that takes none of it for `write_timeout_ms` is dropped, and gives it all back |
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
 | A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
@@ -54,13 +54,13 @@ How to read the last column:
 | A peer's link (`RpcClient`: 4,096 frames queued, `pending`) | replicates in flight to it | the requests in flight | waits |
 | The WAL's queue (`wal.rs`, an unbounded channel) | batches submitted and not yet written | the requests in flight (above) | by admission only |
 | The log's group buffer | the largest group | `MAX_GROUP` (32 MiB) | refused (`Error::Invalid`) |
-| `/metrics` connections (`serve_http`) | connections that never finish their request | 8 KiB each, no timeout | **unbounded** in connections |
+| `/metrics` connections (`serve_http`) | connections that never finish their request | `METRICS_CONNS` (64), each 8 KiB for at most `METRICS_WAIT` (5 s) | **refused** past the bound; let go after the wait |
 
 ### What the node keeps besides the log
 
 | Structure | Grows with | Bound | At the bound |
 |---|---|---|---|
-| Dedup ids (`dedup::Streams`) | ids per stream within the window, and streams with any (~200 B a stream with one id) | `dedup_max_entries` per stream (8,000,000: ~224 MB for one stream); `dedup_window_ms` (unset by default: dedup off, no ids) | the stream's window shortens (oldest quarter dropped). Across streams: **unbounded** (streams × ids within the window) |
+| Dedup ids (`dedup::Streams`) | ids per stream within the window, and streams with any (~200 B a stream with one id) | `dedup_max_entries` per stream (8,000,000: ~224 MB for one stream); `dedup_max_total_entries` across them (the memory plan's eighth of the limit, or 32,000,000 without one); `dedup_window_ms` (unset by default: dedup off, no ids) | the stream's window shortens (oldest quarter dropped); past the total, every stream's (`Streams::capped`). The current second's ids are kept whatever the cap (soft within a second). Before: **unbounded** across streams (streams × ids within the window): 4,000 streams of 2,000 ids took a node past 256 MiB |
 | Compacted streams (`Node::compact`): every key's newest value, in RAM | keys × value size of each stream the config names `compacted` | nothing (a class cannot be compacted: only named streams) | **unbounded** in keys: an operator's choice per stream. A value pins the batch it came in (up to 32 MiB decompressed). The snapshot is encoded whole, in RAM, every retention pass (twice the map, transient). `Control::Latest` answers with all of it in one frame (finding 10) |
 | Reader positions (`__positions`, a compacted stream) | (group, stream) pairs; each at most `MAX_POSITION_BYTES` (1 MiB) | a stream's age limit expires its positions; none without one | **unbounded** in groups: a token that may only read can commit under any group name (finding 11) |
 | Metrics (`trimmed`, `forced`, `traffic`) | the config's stream keys and tokens | the config | bounded |
@@ -104,6 +104,28 @@ How to read the last column:
 | The scan after a list changes (`hand_off`): `frontiers(None)` | every writer log on the node | nothing | **unbounded**, as `Status` is |
 | The hand-off's pages (`HAND_OFF_PAGE`) | 4,096 batch ids a page | the constant | a next page |
 | `Control::Lacks { batches }` | the ids in one request | the frame (about a million) | by the frame |
+
+## The memory plan
+
+A node under a cgroup memory limit (a pod's, `systemd`'s) reads it at its start (its own
+cgroup's or the lowest above it: v2 `memory.max`, v1 `memory.limit_in_bytes`; `gate::cgroup_limit`)
+and takes each budget the config leaves unset as a part of it, never more than its fixed
+default (the plan shrinks budgets to fit a small limit; it does not grow them past what is
+measured under a large one):
+
+| Budget | Part of the limit | Without a limit |
+|---|---|---|
+| `tail_cache_bytes` | a sixteenth | 64 MiB |
+| `inflight_bytes` (clients', and as much for peers) | a sixteenth each | 256 MiB each |
+| `dedup_max_total_entries` (~28 bytes an id) | an eighth | 32,000,000 ids |
+| `memory_reserve_bytes` (the write gate's memory half) | a tenth | none |
+
+The rest (`hot_streams_bytes`, `summary_cache_bytes`, `CONN_OUT_BYTES`) keeps its fixed default.
+The start logs what the budgets come to (`memory plan: limit ... MiB; ...`), and warns when they
+add up to more than the limit: a config that sets them by hand past it. The write gate's memory
+half (docs/ARCHITECTURE.md, "The write gate") refuses clients' appends while the limit less what
+the node holds resident is under its reserve, so a node near its limit refuses new writes, with
+the answer a client retries, rather than be killed by the kernel with them in flight.
 
 ## Findings
 

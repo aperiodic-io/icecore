@@ -30,10 +30,10 @@
 
 use crate::archive::{
     Chunk, Entry, Held, Item, Name, PACK_HEAD, Stored, decode_chunk, encode_chunk, encode_pack,
-    pack_index, pack_index_len, rewrite_items, scope,
+    pack_index, pack_index_len, pack_split, rewrite_items, scope,
 };
 use crate::node::LocalNode;
-use crate::obj::Bucket;
+use crate::obj::{self, Bucket};
 use crate::proto::{Batch, LogId};
 use crate::store::Store;
 use crate::summary::{Db, Remote};
@@ -101,6 +101,19 @@ pub struct ObjectStoreConfig {
     /// of it under way meanwhile still finds it.
     #[serde(default = "compact_grace_ms")]
     pub compact_grace_ms: u64,
+    /// A stream that puts at least this many bytes in a pass's pack of its scope is put in a
+    /// pack of its own (audit §7.2): its retention then removes that pack whole, never puts
+    /// the quiet streams' again. 0: never.
+    #[serde(default = "split_stream_bytes")]
+    pub split_stream_bytes: u64,
+    /// The bytes a second the node's background PUTs (packs, compaction, the export) may
+    /// take, past a burst (`obj::Uploads`): ingest keeps the disk and the network while a
+    /// backlog uploads. None: no limit. Lifted while the disk write gate is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes_per_sec: Option<u64>,
+    /// What the upload limit saves up while idle, and puts at once.
+    #[serde(default = "upload_burst_bytes")]
+    pub upload_burst_bytes: u64,
     /// Enterprise: a node whose heartbeat in a destination is older than this is taken for
     /// gone, and the next node of each of its streams' lists puts them. Longer than a pass
     /// takes. None: 30 s.
@@ -134,6 +147,12 @@ fn pack_live_percent() -> u8 {
 }
 fn compact_grace_ms() -> u64 {
     60_000
+}
+fn split_stream_bytes() -> u64 {
+    PACK_BYTES as u64 / 4
+}
+fn upload_burst_bytes() -> u64 {
+    2 * CHUNK_BYTES as u64
 }
 
 /// Counted since the node started, for one store.
@@ -269,7 +288,12 @@ pub struct Pack {
     /// The node that put it, by its name (`Packer::put_pack`).
     pub owner: Option<u32>,
     pub entries: Vec<(LogId, Entry)>,
+    /// One stream's alone (`archive::SPLIT`): never put again for space.
+    pub split: bool,
 }
+
+/// A pack's index as read: its entries, and whether it is split (`archive::SPLIT`).
+pub type Index = (Vec<(LogId, Entry)>, bool);
 
 impl Pack {
     /// Where in this pack its chunk `c` of `log` is: its offset and length.
@@ -291,7 +315,7 @@ impl Pack {
 }
 
 impl Packs {
-    pub fn add(&mut self, path: Path, size: u64, entries: Vec<(LogId, Entry)>) -> usize {
+    pub fn add(&mut self, path: Path, size: u64, (entries, split): Index) -> usize {
         let id = self.all.len();
         for (log, entry) in &entries {
             Self::hold(&mut self.view, log, entry, id);
@@ -302,6 +326,7 @@ impl Packs {
             size,
             owner,
             entries,
+            split,
         }));
         id
     }
@@ -340,7 +365,7 @@ impl Packs {
     /// A pack put, known from here on as the store holds it.
     pub fn note(&mut self, path: Path, pack: &Bytes) -> Result<usize> {
         let index = pack_index(pack, pack.len() as u64)?;
-        Ok(self.add(path, pack.len() as u64, index))
+        Ok(self.add(path, pack.len() as u64, (index, pack_split(pack))))
     }
 
     /// Of pack `id`'s entries, those compaction keeps (icecore-models `archive_pack`: a chunk
@@ -418,6 +443,31 @@ impl Pending {
         items.push((log.clone(), item));
     }
 
+    /// A scope's `items` as packs (audit §7.2, stream splitting): each stream whose chunks are
+    /// at least `split` bytes in a pack of its own (`archive::SPLIT`), with its marks; the
+    /// others in one shared pack. Each in the order put. 0: none split.
+    pub fn split(items: Vec<(LogId, Item)>, split: u64) -> Vec<(Vec<(LogId, Item)>, bool)> {
+        let mut bytes: BTreeMap<&str, u64> = BTreeMap::new();
+        for (log, item) in &items {
+            if let Item::Chunk { bytes: b, .. } = item {
+                *bytes.entry(&log.stream).or_default() += b.len() as u64;
+            }
+        }
+        let hot: BTreeSet<String> = (bytes.into_iter())
+            .filter(|b| split > 0 && b.1 >= split)
+            .map(|b| b.0.to_string())
+            .collect();
+        let (mut own, mut shared) = (BTreeMap::<String, Vec<_>>::new(), vec![]);
+        for (log, item) in items {
+            match hot.contains(&log.stream) {
+                true => own.entry(log.stream.clone()).or_default().push((log, item)),
+                false => shared.push((log, item)),
+            }
+        }
+        let shared = Some((shared, false)).filter(|s| !s.0.is_empty());
+        own.into_values().map(|o| (o, true)).chain(shared).collect()
+    }
+
     /// Whether the log's scope holds something, and with `item` its pack would pass
     /// `PACK_BYTES`: it is put first, and no pack is larger than that, or than one chunk.
     pub fn full(&self, log: &LogId, item: &Item) -> bool {
@@ -456,11 +506,7 @@ pub fn owner_of(path: &Path) -> Option<u32> {
 
 /// The index of the pack at `path` in `bucket`, by a read of its head and index alone
 /// (`pack_index`).
-async fn index_of(
-    bucket: &(impl Bucket + ?Sized),
-    path: &Path,
-    size: u64,
-) -> Result<Vec<(LogId, Entry)>> {
+async fn index_of(bucket: &(impl Bucket + ?Sized), path: &Path, size: u64) -> Result<Index> {
     let get = |n: u64| bucket.call("GET", bucket.store().get_range(path, 0..n));
     let mut b = get(size.min(INDEX_READ)).await?;
     let need = pack_index_len(&b[..PACK_HEAD.min(b.len())]).with_context(|| format!("{path}"))?;
@@ -468,7 +514,8 @@ async fn index_of(
         ensure!(need as u64 <= size, "{path}: an index past the pack's end");
         b = get(need as u64).await?;
     }
-    pack_index(&b, size).with_context(|| format!("{path}"))
+    let index = pack_index(&b, size).with_context(|| format!("{path}"))?;
+    Ok((index, pack_split(&b)))
 }
 
 /// One of `Uploader::dests`, a tenant's own destination, called with the uploader's deadline.
@@ -504,25 +551,33 @@ pub trait Packer: Bucket {
     fn live_percent(&self) -> u64;
     /// How long a pack compaction put again stays (`compact_grace_ms`).
     fn grace(&self) -> Duration;
+    /// `split_stream_bytes`.
+    fn split_bytes(&self) -> u64;
     /// Refused: a call that puts or removes may not be made now (the archive's Deadline).
     fn may_write(&self, _until: Option<Instant>) -> Result<()> {
         Ok(())
     }
 
-    /// Puts a pack of `items` under the scope (icecore-models `archive_pack`, `confirm`): the
+    /// Puts a pack of `items` (`split`: one stream's alone) under the scope (icecore-models
+    /// `archive_pack`, `confirm`): the
     /// logs' chunks and marks in it count only once the store gives these bytes back under its
     /// name, which says who put it, when, and how long it is.
     async fn put_pack(
         &self,
         me: u32,
         scope: &str,
-        items: &[(LogId, Item)],
+        (items, split): (&[(LogId, Item)], bool),
         until: Option<Instant>,
     ) -> Result<(Path, Bytes)> {
-        let pack = Bytes::from(encode_pack(items));
+        let pack = Bytes::from(encode_pack(items, split));
         let n = self.named().fetch_add(1, Relaxed);
         let file = format!("{:013}-{me}-{n}.{}", crate::store::now_ms(), pack.len());
         let path = (self.prefix().clone().join(scope).join("pack")).join(file.as_str());
+        // (its turn under the upload limit first, then the look asked: a turn that comes after
+        // the look stops holding puts nothing, `deadline`)
+        if let Some(u) = self.uploads() {
+            u.admit(pack.len() as u64).await;
+        }
         self.may_write(until)?;
         #[cfg(any(test, feature = "test-util"))]
         gate(self.faults(), "pack").await;
@@ -530,14 +585,22 @@ pub trait Packer: Bucket {
         #[cfg(any(test, feature = "test-util"))]
         let (sent, unanswered) = {
             let mut f = self.faults().lock();
-            let sent = if std::mem::take(&mut f.tear) {
+            let late = match f.tear_after.as_mut() {
+                Some(0) => f.tear_after.take().is_some(),
+                Some(n) => {
+                    *n -= 1;
+                    false
+                }
+                None => false,
+            };
+            let sent = if std::mem::take(&mut f.tear) || late {
                 Bytes::new()
             } else {
                 sent
             };
             (sent, std::mem::take(&mut f.unanswered))
         };
-        self.put_object(&path, sent, PutMode::Create).await?;
+        self.put_now(&path, sent, PutMode::Create).await?;
         #[cfg(any(test, feature = "test-util"))]
         ensure!(!unanswered, "the PUT's answer was lost (a test's fault)");
         let there = self.get_object(&path, MAX_PACK).await?.map(|got| got.1);
@@ -550,7 +613,7 @@ pub trait Packer: Bucket {
     }
 
     /// A pack's index, by a read of its head and index alone (`index_of`).
-    async fn read_index(&self, path: &Path, size: u64) -> Result<Vec<(LogId, Entry)>> {
+    async fn read_index(&self, path: &Path, size: u64) -> Result<Index> {
         index_of(self, path, size).await
     }
 
@@ -564,8 +627,9 @@ pub trait Packer: Bucket {
     }
 
     /// Compacts packs `ids` of `packs`: one with nothing kept is removed; one that drops a
-    /// deleted log's chunk, or keeps fewer live bytes than `live_percent` of its size, is put
-    /// again with what it keeps (read back whole, `compact_confirms`). The old ones go to
+    /// deleted log's chunk, or (on a `whole` view, the look at everything) keeps fewer live
+    /// bytes than `live_percent` of its size, is put again with what it keeps (read back whole,
+    /// `compact_confirms`). The old ones go to
     /// `packs.doomed`, removed `grace` from now (`reap`). Returns each pack it removed from
     /// the view, with its rewrite's id if it has one.
     async fn compact(
@@ -580,12 +644,16 @@ pub trait Packer: Bucket {
         for id in ids {
             let pack = packs.all[id].as_ref().expect("a pack");
             let (kept, live, gone) = packs.kept(me, id, pack, whole);
-            let (path, size, owner) = (pack.path.clone(), pack.size, pack.owner);
+            let (path, size, owner, split) = (pack.path.clone(), pack.size, pack.owner, pack.split);
             let entries = pack.entries.clone();
             if kept.len() == entries.len() {
                 continue;
             }
-            if !kept.is_empty() && !gone && live * 100 >= size * self.live_percent() {
+            // (between looks, `whole` false, only a delete's: a rewrite for space waits for the
+            // look at everything, an hour apart, not a GET and a PUT of each pack a pass marks)
+            // (nor ever a split pack: it goes whole once nothing in it is live, audit §7.2)
+            let full = live * 100 >= size * self.live_percent();
+            if !kept.is_empty() && !gone && (full || !whole || split) {
                 continue;
             }
             let mut new = None;
@@ -604,7 +672,7 @@ pub trait Packer: Bucket {
                     }
                 }
                 let scope = scope(&items[0].0.stream).to_string();
-                let (at, bytes) = self.put_pack(me, &scope, &items, until).await?;
+                let (at, bytes) = self.put_pack(me, &scope, (&items, split), until).await?;
                 new = Some(packs.note(at, &bytes)?);
             }
             packs.remove(id);
@@ -616,6 +684,7 @@ pub trait Packer: Bucket {
                 size,
                 owner,
                 entries,
+                split,
             };
             out.push((old, new));
         }
@@ -646,6 +715,8 @@ pub struct Uploader {
     pub interval: Duration,
     grace: Duration,
     live_percent: u64,
+    /// `split_stream_bytes`.
+    split: u64,
     named: AtomicU64,
     pass: tokio::sync::Mutex<Pass>,
     /// Logs appended to since a pass put them.
@@ -664,10 +735,18 @@ pub struct Uploader {
     /// Held while `REMOTE` names packs (`Db::next_pack` to `Db::remote_commit`): a cluster's
     /// destinations, its cold reads and its deletes name them each from a task of its own.
     naming: tokio::sync::Mutex<()>,
+    /// The upload limit, shared with the archive's destinations and the export.
+    pub uploads: Option<Arc<obj::Uploads>>,
     /// Enterprise: the tenants' destinations' stores, by name, for a cold read of a chunk
     /// `REMOTE` names there (`pack_key`).
     dests: BTreeMap<String, (Arc<dyn ObjectStore>, Path)>,
+    /// Cold reads' GETs, one for every read of a chunk at once: by destination, pack, range and
+    /// lane (a cursor's read never waits in the export's lane for a GET it joined).
+    cold: obj::Inflight<(String, Path, u64, u64, usize), ColdGet>,
 }
+
+/// A cold read's GET, as each read that waited for it gets it.
+type ColdGet = Result<Bytes, Arc<object_store::Error>>;
 
 #[derive(Default)]
 struct Pass {
@@ -676,6 +755,9 @@ struct Pass {
     /// The packs compaction put again, waiting out their grace (nothing else of the store
     /// is held here between passes: `REMOTE` is).
     doomed: Vec<(Instant, Path)>,
+    /// Per log, the sequence below which nothing is unaccounted for (`Owner::since`).
+    // Limitation: an entry per log this node put since it started
+    since: BTreeMap<LogId, (u64, bool)>,
 }
 
 impl Bucket for Uploader {
@@ -696,9 +778,11 @@ impl Bucket for Uploader {
                 return Err(lost());
             }
         }
-        tokio::time::timeout(self.deadline, f)
-            .await
-            .unwrap_or_else(|_| Err(lost()))
+        obj::bounded(&obj::BACKGROUND, self.deadline, f).await
+    }
+
+    fn uploads(&self) -> Option<&obj::Uploads> {
+        self.uploads.as_deref()
     }
 }
 
@@ -720,6 +804,9 @@ impl Packer for Uploader {
     }
     fn grace(&self) -> Duration {
         self.grace
+    }
+    fn split_bytes(&self) -> u64 {
+        self.split
     }
 }
 
@@ -768,6 +855,10 @@ pub fn next_run(
 
 impl Uploader {
     pub fn open(cfg: &ObjectStoreConfig) -> Result<Uploader> {
+        ensure!(
+            cfg.upload_bytes_per_sec != Some(0),
+            "object_store.upload_bytes_per_sec: 0 lets no upload through; leave it out for no limit"
+        );
         let (store, prefix) = crate::obj::open_store(&cfg.url, &cfg.options)?;
         let mut dests = BTreeMap::new();
         for (name, d) in &cfg.destinations {
@@ -780,6 +871,8 @@ impl Uploader {
             interval: Duration::from_millis(cfg.interval_ms.max(1)),
             grace: Duration::from_millis(cfg.compact_grace_ms),
             live_percent: cfg.pack_live_percent as u64,
+            split: cfg.split_stream_bytes,
+            uploads: obj::Uploads::new(cfg.upload_bytes_per_sec, cfg.upload_burst_bytes),
             named: AtomicU64::new(0),
             pass: Default::default(),
             dirty: Dirty::default(),
@@ -790,7 +883,16 @@ impl Uploader {
             adopted: AtomicBool::new(false),
             naming: Default::default(),
             dests,
+            cold: Default::default(),
         })
+    }
+
+    /// The upload limit lifted while the node's disk write gate is closed (`obj::Uploads`): a
+    /// pass's, for the pass.
+    pub fn lift(&self, node: &LocalNode) {
+        if let Some(u) = &self.uploads {
+            u.lifted.store(node.gate.closed().is_some(), Relaxed);
+        }
     }
 
     /// The stream was deleted here below some epoch, at `at` (ms): the next pass follows it.
@@ -803,10 +905,11 @@ impl Uploader {
         self.deleted.all().into_iter().map(|d| d.1).min()
     }
 
-    /// One pass (the Tiered model's Pass, Confirm and compaction): the logs appended to, and
-    /// those of a stream deleted since, as far as the node holds them durable, put in packs a
-    /// scope at a time; each pack's chunks then recorded in `REMOTE`, the rows its marks make
-    /// dead dropped, and the packs holding those logs compacted. At its first pass, and an
+    /// One pass of the node alone's (the SyncLoop model's Pass, Confirm and compaction; the
+    /// one loop, `Sync`): the logs appended to, and those of a stream deleted since, as far as
+    /// the node holds them durable, put in packs a scope at a time; each pack's chunks then
+    /// recorded in `REMOTE`, the rows its marks make dead dropped, and the packs holding those
+    /// logs compacted. At its first pass, after a PUT not known put (`look_after_fail`), and an
     /// hour apart, it looks at all the store holds first (`adopt`), and at every log `REMOTE`
     /// names.
     pub async fn pass(&self, node: &LocalNode, now: u64) -> Result<()> {
@@ -819,6 +922,7 @@ impl Uploader {
 
     async fn pass_inner(&self, node: &LocalNode, now: u64) -> Result<()> {
         let mut p = self.pass.lock().await;
+        self.lift(node);
         // (what waits before the sync: a batch noted once it returned is past it, and waits on;
         // a stream deleted again during the pass waits on too)
         let (noted, deleted) = (self.dirty.noted(), self.deleted.noted());
@@ -829,8 +933,8 @@ impl Uploader {
         let db = node.store.db();
         let mut logs: BTreeSet<LogId> = noted.1.keys().cloned().collect();
         let sweep = p.swept.is_none_or(|at| crate::clock::elapsed(at) >= SWEEP);
-        // (an earlier change's rule: what the store holds is taken before anything is put, at the first
-        // pass after a start above all: a node behind it puts none of what it holds already)
+        // (an earlier change's rule, `look_first`: what the store holds is taken before anything is put, at
+        // the first pass after a start above all: a node behind it puts none of what it holds)
         if sweep {
             self.adopt(node, &mut p.doomed, &self.prefix).await?;
             // (and every log the node holds: what was appended before a restart and not put
@@ -843,113 +947,26 @@ impl Uploader {
             let of = db.remote_logs(&of_stream(stream));
             logs.extend(of.map_err(anyhow::Error::msg)?);
         }
-        let me = node.cfg.id;
-        let (mut pending, mut work) = (Pending::default(), Work::default());
-        for log in &logs {
-            // (a pass awaits the store only once a pack is full: it gives the runtime back
-            // between logs)
-            tokio::task::yield_now().await;
-            self.upload_log(node, log, (synced, now), &mut pending, &mut work)
-                .await?;
+        let mut sync = Sync::new(node, self, synced, now);
+        let mut owner = Alone {
+            up: self,
+            p: &mut p,
+        };
+        // (a pass that stopped has nothing left to put: the PUT that failed took its pack)
+        let ran = sync.run(&mut owner, logs).await;
+        sync.flush(&mut owner).await?;
+        sync.finish(&mut owner).await?;
+        // (a log held with a hole is done with too: no repair fills a node alone's)
+        self.dirty.settle(ran.done.iter().chain(&ran.held), &noted);
+        if let Some(e) = ran.error {
+            return Err(e);
         }
-        self.flush(node, &mut pending, &mut work).await?;
-        self.compact_marked(
-            self,
-            node,
-            (me, None),
-            &work.marked,
-            |_| true,
-            &mut p.doomed,
-        )
-        .await?;
-        self.reap_doomed(&mut p.doomed).await?;
-        self.dirty.settle(&logs, &noted);
         self.deleted.settle(deleted.1.keys(), &deleted);
         // (only a pass that went through: the logs a look at everything found wait for the
         // next otherwise)
         if sweep {
             p.swept = Some(crate::clock::now());
             self.stats.sweeps.fetch_add(1, Relaxed);
-        }
-        Ok(())
-    }
-
-    /// One writer log: a tomb if it is deleted and `REMOTE` names chunks of it, a floor if
-    /// retention dropped a chunk `REMOTE` names, and what the node holds durable past the
-    /// last chunk `REMOTE` names, from where the log begins here (each chunk's `begin`). Of a
-    /// tier log, where it begins is the store's, its remote floor (`remote_floor`), not the
-    /// node's (`now`: remote retention's clock, ms).
-    async fn upload_log(
-        &self,
-        node: &LocalNode,
-        log: &LogId,
-        (synced, now): (icecore_storage::Lsn, u64),
-        pending: &mut Pending,
-        work: &mut Work,
-    ) -> Result<()> {
-        let db = node.store.db();
-        let ends = db.remote_ends(log).map_err(anyhow::Error::msg)?;
-        let (local, deleted_below) = node.store.begins(log);
-        if log.epoch < deleted_below {
-            if ends.is_some() {
-                self.pend(node, log, Item::Tomb, pending, work).await?;
-            }
-            return Ok(());
-        }
-        // (all below `contiguous` is here, or was trimmed; past it the node waits for repair)
-        let held = node.store.frontiers(Some(&log.stream));
-        let held = held.into_iter().find(|f| f.log == *log);
-        let contiguous = held.as_ref().map_or(0, |f| f.contiguous);
-        let floor = floor_of(node, log, held.is_some(), now)?;
-        if ends.is_some_and(|(first, _)| first <= floor) {
-            self.pend(node, log, Item::Floor(floor), pending, work)
-                .await?;
-        }
-        let mut at = ends.map_or(0, |e| e.1);
-        while let Some((from, to, run)) = next_run(node, log, (at, local, contiguous), synced)? {
-            let begin = floor.min(from);
-            let times: Vec<u64> = run.iter().map(|b| b.1.unwrap_or(0)).collect();
-            let run: Vec<Bytes> = run.into_iter().map(|b| b.0.bytes).collect();
-            let chunk = encode_chunk(log, from, to, begin, &run, &times);
-            work.accepted
-                .insert((log.clone(), to), times.last().copied().unwrap_or(0));
-            let item = Item::Chunk {
-                from,
-                to,
-                begin,
-                era: 0,
-                bytes: chunk.into(),
-            };
-            self.pend(node, log, item, pending, work).await?;
-            at = to;
-        }
-        Ok(())
-    }
-
-    /// `item` of `log` to wait for its pack, what waits put first if the item would take its
-    /// pack past `PACK_BYTES`.
-    async fn pend(
-        &self,
-        node: &LocalNode,
-        log: &LogId,
-        item: Item,
-        pending: &mut Pending,
-        work: &mut Work,
-    ) -> Result<()> {
-        if pending.full(log, &item) {
-            self.flush(node, pending, work).await?;
-        }
-        pending.add(log, item);
-        Ok(())
-    }
-
-    /// Puts what waits in packs, a scope at a time (`confirm`), each recorded once it reads
-    /// back (`record`). A pack that is not known put records nothing: the next pass puts its
-    /// logs again from what `REMOTE` names.
-    async fn flush(&self, node: &LocalNode, pending: &mut Pending, work: &mut Work) -> Result<()> {
-        for (scope, (items, _)) in std::mem::take(&mut pending.0) {
-            let (path, pack) = self.put_pack(node.cfg.id, &scope, &items, None).await?;
-            self.record(self, node, &items, &path, &pack, work).await?;
         }
         Ok(())
     }
@@ -1185,16 +1202,6 @@ impl Uploader {
         Ok(())
     }
 
-    async fn reap_doomed(&self, doomed: &mut Vec<(Instant, Path)>) -> Result<()> {
-        let mut packs = Packs {
-            doomed: std::mem::take(doomed),
-            ..Default::default()
-        };
-        let reaped = self.reap(&mut packs, None).await;
-        *doomed = packs.doomed;
-        reaped
-    }
-
     /// What a look at `packer`'s store found (`packs`: its packs and their indexes) recorded in
     /// `REMOTE` (the Tiered model's Adopt, rule `reads`): of each log `keep` says, every live
     /// chunk `REMOTE` does not reach yet, once it decodes. A row that names a pack the look
@@ -1256,6 +1263,43 @@ impl Uploader {
         Ok(())
     }
 
+    /// The packs `listed` in `packer`'s store (a look's), by their indexes: one whose index
+    /// does not read names nothing, and the rows `REMOTE` has of it go, so what it held is put
+    /// again from what the node holds (a cold read of it, or a delete's look, would fail on
+    /// it). What the node alone's look (`adopt`) and a destination's (`Dest::sweep`) take.
+    pub async fn view(
+        &self,
+        packer: &impl Packer,
+        node: &LocalNode,
+        listed: Vec<(Path, u64)>,
+    ) -> Result<Packs> {
+        let (mut packs, mut unread) = (Packs::default(), BTreeSet::new());
+        for (path, size) in listed {
+            match passed(packer.read_index(&path, size).await, true)? {
+                Some(index) => drop(packs.add(path, size, index)),
+                None => drop(unread.insert(pack_key(packer.dest(), &path))),
+            }
+        }
+        if !unread.is_empty() {
+            let db = node.store.db();
+            let names = db.pack_names().map_err(anyhow::Error::msg)?;
+            let ids: BTreeSet<u32> = (names.into_iter())
+                .filter(|n| unread.contains(&n.1))
+                .map(|n| n.0)
+                .collect();
+            let mut rows = vec![];
+            for log in db.remote_logs(b"").map_err(anyhow::Error::msg)? {
+                for (to, r) in db.remote_rows(&log).map_err(anyhow::Error::msg)? {
+                    if ids.contains(&r.pack) {
+                        rows.push((log.clone(), to, None));
+                    }
+                }
+            }
+            self.commit(db, packer.dest(), vec![], rows, None).await?;
+        }
+        Ok(packs)
+    }
+
     /// The look at everything (the Tiered model's Adopt, rule `reads`): the store's packs
     /// listed, every one's index read, and what they hold taken into `REMOTE` (`take`): all of
     /// it for a node replaced with nothing recorded, the packs of a PUT whose answer a crash
@@ -1283,14 +1327,7 @@ impl Uploader {
             }
         }
         listed.sort();
-        let mut packs = Packs::default();
-        for (path, size) in listed {
-            // (an index that does not read names nothing: its chunks are put again)
-            let Some(index) = passed(self.read_index(&path, size).await, true)? else {
-                continue;
-            };
-            packs.add(path, size, index);
-        }
+        let mut packs = self.view(self, node, listed).await?;
         let keep = |l: &LogId| alone || node.tier_class(&l.stream);
         self.take(self, node, &packs, keep).await?;
         if alone {
@@ -1303,9 +1340,20 @@ impl Uploader {
                     .store(live_permille(me, &packs), Relaxed);
             }
             let ids = (0..packs.all.len()).collect();
-            let moved = Packer::compact(self, me, &mut packs, ids, true, None).await?;
-            self.moved(self, node.store.db(), &packs, moved).await?;
-            doomed.append(&mut packs.doomed);
+            match Packer::compact(self, me, &mut packs, ids, true, None).await {
+                Ok(moved) => {
+                    self.moved(self, node.store.db(), &packs, moved).await?;
+                    doomed.append(&mut packs.doomed);
+                }
+                // a scope's look (a delete's, `epochs`, or a cold read's) has what it came
+                // for once the packs are taken: a compaction that failed (a torn rewrite) moves
+                // nothing and dooms no pack, as a pass that fails, and the next pass compacts
+                // again (the Tiered model's Delete and Read never compact)
+                Err(e) if within != &self.prefix => {
+                    tracing::warn!("object store: compacting {within}: {e:#}; the next pass will")
+                }
+                Err(e) => return Err(e),
+            }
         }
         if within == &self.prefix {
             node.store.db().set_adopted().map_err(anyhow::Error::msg)?;
@@ -1340,11 +1388,14 @@ impl Uploader {
     /// one read). One `REMOTE` still names is looked for in the store (`adopt` of the log's
     /// scope), once. None: `REMOTE` names nothing of the log past `seq`. An error: the store
     /// did not answer, or no pack holds the chunk. (After `adopted`, as `REMOTE` is then whole.)
+    /// Its GETs are in `lane`'s room (`obj::FOREGROUND`: a cursor's; `obj::BACKGROUND`: the
+    /// export's).
     pub async fn read_cold(
         &self,
         node: &LocalNode,
         log: &LogId,
         seq: u64,
+        lane: &'static tokio::sync::Semaphore,
     ) -> Result<Option<Chunk>> {
         let db = node.store.db();
         let (mut tried, mut looked) = (None, false);
@@ -1371,18 +1422,10 @@ impl Uploader {
             }
             #[cfg(any(test, feature = "test-util"))]
             gate(&self.faults, "read").await;
-            let read = match dest {
-                "" => {
-                    let chunk = Name {
-                        from: row.from,
-                        to,
-                        len: row.len,
-                    };
-                    self.get_packed(log, &chunk, &path, row.off).await
-                }
-                dest => self.get_other(dest, &path, log, (row.from, to), row).await,
-            };
-            match read {
+            match self
+                .get_cold(dest, &path, log, (row.from, to), row, lane)
+                .await
+            {
                 Ok(chunk) => return Ok(Some(chunk)),
                 Err(e) if store_error(&e) => return Err(e),
                 Err(e) => tracing::warn!("object store: {e:#}; looked up again"),
@@ -1391,26 +1434,67 @@ impl Uploader {
         }
     }
 
-    /// The chunk `row` names in destination `dest`'s pack at `path`: a ranged GET, decoded.
-    async fn get_other(
+    /// The chunk `row` names in destination `dest`'s pack at `path` (""; the node's own store):
+    /// a ranged GET in `lane`'s room, one for all the reads that ask for it at once, decoded.
+    async fn get_cold(
         &self,
         dest: &str,
         path: &Path,
         log: &LogId,
         (from, to): (u64, u64),
         row: Remote,
+        lane: &'static tokio::sync::Semaphore,
     ) -> Result<Chunk> {
-        let store = self.dests.get(dest).map(|d| &d.0);
-        let store = store.with_context(|| format!("no destination {dest:?} in object_store"))?;
-        let range = row.off..row.off + row.len;
-        let bytes = self.call("GET", store.get_range(path, range)).await?;
+        let store = match dest {
+            "" => &self.store,
+            _ => {
+                &(self.dests.get(dest))
+                    .with_context(|| format!("no destination {dest:?} in object_store"))?
+                    .0
+            }
+        };
+        let key = (
+            dest.to_string(),
+            path.clone(),
+            row.off,
+            row.len,
+            lane as *const _ as usize,
+        );
+        let (store, at, deadline) = (store.clone(), path.clone(), self.deadline);
+        #[cfg(any(test, feature = "test-util"))]
+        let faults = self.faults.clone();
+        let bytes = self.cold.get(key, move || async move {
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                gate(&faults, "cold-get").await;
+                let f = faults.lock();
+                if f.down || f.get_down {
+                    return Err(Arc::new(lost()));
+                }
+            }
+            let range = row.off..row.off + row.len;
+            obj::bounded(lane, deadline, store.get_range(&at, range))
+                .await
+                .map_err(Arc::new)
+        });
+        // (each read gets the GET's error as it was: a pack gone, or the store's)
+        let bytes = bytes.await.map_err(|e| match *e {
+            object_store::Error::NotFound { .. } => object_store::Error::NotFound {
+                path: path.to_string(),
+                source: Box::new(e),
+            },
+            _ => object_store::Error::Generic {
+                store: "archive",
+                source: Box::new(e),
+            },
+        })?;
         decode_chunk(&bytes, log, from, to).with_context(|| format!("{path} at {}", row.off))
     }
 
     /// The epochs of stream's logs the store holds (the Tiered model's Delete, `ask_on_delete`):
     /// the stream's scope looked at first (`adopt`), then `REMOTE`'s logs of it, and those the
     /// packs of the scope in each tenant's own destination name (a tenant's log may be in one
-    /// alone, `get_other`, which a node replaced empty has not looked at). An error: a store
+    /// alone, `get_cold`, which a node replaced empty has not looked at). An error: a store
     /// did not answer, and a floor picked without them could leave a log of the store's at or
     /// above it, to be read again.
     pub async fn epochs(&self, node: &LocalNode, stream: &str) -> Result<Vec<u64>> {
@@ -1435,7 +1519,10 @@ impl Uploader {
                 }
                 // (an index that does not read names no chunk a node can read)
                 let index = passed(index_of(&other, &m.location, m.size).await, true)?;
-                let of = index.into_iter().flatten().filter(|e| e.0.stream == stream);
+                let of = index
+                    .into_iter()
+                    .flat_map(|i| i.0)
+                    .filter(|e| e.0.stream == stream);
                 epochs.extend(of.map(|e| e.0.epoch));
             }
         }
@@ -1469,6 +1556,9 @@ impl Uploader {
             None => 0.0,
             Some(since) => now.saturating_sub(since).max(1) as f64 / 1000.0,
         };
+        if let Some(u) = &self.uploads {
+            u.metrics(out);
+        }
         let ratio = self.stats.live_permille.load(Relaxed) as f64 / 1000.0;
         out.push_str(&format!(
             "# TYPE icecore_archive_lag_seconds gauge\n\
@@ -1576,6 +1666,360 @@ pub struct Work {
     /// Rows to drop with the next pack of their log (a replaced batch's chunks, put again a
     /// generation on).
     pub dropped: BTreeMap<LogId, Vec<u64>>,
+    /// A PUT of this pass was not known put (`Owner::forget`).
+    pub forgot: bool,
+}
+
+/// Where a log is known to begin as a node first sees it at `floor` (`Owner::since`): from 0
+/// its whole beginning is known; past it, what lay below may or may not have been put.
+pub fn first_seen(floor: u64) -> (u64, bool) {
+    (floor, floor == 0)
+}
+
+/// What decides, of the one sync loop (`Sync`), what is no node alone's business: a
+/// destination's ownership and what it does to a batch. A node alone (`Alone`, Core) owns every
+/// log of its one store; a cluster's destination (icecore-cluster's `Dest`, Enterprise) owns the
+/// streams it is the first fresh node of, within its look, and drops a copy of a dedup id it
+/// holds. The SyncLoop model (crates/models/src/sync.rs) is the loop with both.
+#[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
+pub trait Owner {
+    type Packer: Packer;
+    fn packer(&self) -> &Self::Packer;
+    /// Rule `deadline`: when the owner's look stops holding (a call that writes is made only if
+    /// it ends before); None, a node alone's, whose look always holds.
+    fn until(&self) -> Option<Instant> {
+        None
+    }
+    /// Rule `look_after_fail`: a PUT not known put (torn, its answer lost) may have landed: the
+    /// owner looks at all the store holds before it puts again.
+    fn forget(&mut self);
+    /// Whether this node compacts `pack` (icecore-models `archive_pack`, `owners`).
+    fn compacts(&self, _pack: &Pack) -> bool {
+        true
+    }
+    /// Where `REMOTE`'s chunks of `log` in this destination end, the first and the last.
+    async fn ends(&mut self, node: &LocalNode, log: &LogId) -> Result<Option<(u64, u64)>> {
+        node.store.db().remote_ends(log).map_err(anyhow::Error::msg)
+    }
+    /// The lowest sequence of `log` replaced by other bytes since its chunks were put, as the
+    /// pass began; the owner then forgets it (it is put again a generation on).
+    fn again(&mut self, _log: &LogId) -> Option<u64> {
+        None
+    }
+    /// Per log, the sequence below which nothing is unaccounted for here (what `skipped`
+    /// counts from), and whether that is known (`first_seen`).
+    fn since(&mut self) -> &mut BTreeMap<LogId, (u64, bool)>;
+    /// Before `log`'s batches are read: what `bytes` needs of the store (the dedup ids).
+    async fn prepare(&mut self, _node: &LocalNode, _log: &LogId) -> Result<()> {
+        Ok(())
+    }
+    /// The bytes a chunk holds of batch `b` of `log`, taken by the node at `came` (ms).
+    fn bytes(&mut self, _log: &LogId, b: Batch, _came: Option<u64>) -> Result<Bytes> {
+        Ok(b.bytes)
+    }
+    /// The packs compaction put again, waiting out their grace.
+    fn doomed(&mut self) -> &mut Vec<(Instant, Path)>;
+}
+
+/// The node alone's ownership: every log, in its one store.
+pub struct Alone<'a> {
+    up: &'a Uploader,
+    p: &'a mut Pass,
+}
+
+impl Owner for Alone<'_> {
+    type Packer = Uploader;
+    fn packer(&self) -> &Uploader {
+        self.up
+    }
+    fn forget(&mut self) {
+        self.p.swept = None;
+    }
+    fn since(&mut self) -> &mut BTreeMap<LogId, (u64, bool)> {
+        &mut self.p.since
+    }
+    fn doomed(&mut self) -> &mut Vec<(Instant, Path)> {
+        &mut self.p.doomed
+    }
+}
+
+/// What `Sync::run` did of its logs.
+#[derive(Default)]
+pub struct Ran {
+    /// Put as far as the node holds them (or deleted).
+    pub done: Vec<LogId>,
+    /// Held with a hole the node waits on repair for: put up to it.
+    pub held: Vec<LogId>,
+    /// To look at again at the next pass: those that failed, and those left when the pass
+    /// stopped.
+    pub retry: Vec<LogId>,
+    /// The first error.
+    pub error: Option<anyhow::Error>,
+    /// The pass stopped at `error`: the store did not answer, or a PUT was not known put.
+    pub stopped: bool,
+}
+
+/// The one object-store sync loop (the design notes §6.2; the SyncLoop model,
+/// crates/models/src/sync.rs): what a node alone's pass (`Uploader::pass`) and a cluster
+/// destination's (icecore-cluster's `Dest::pass`) both do of each log, then of the packs it
+/// fills, then of what their marks killed. Its rules, and the function that keeps each:
+///
+///   confirm          `flush`: a chunk is recorded once its pack reads back (`Packer::put_pack`)
+///   look_after_fail  `flush`: a PUT not known put, or put and not recorded, sends the owner to
+///                    look first (`Owner::forget`)
+///   settle_by_count  the caller's `Dirty::settle` (`Ran::done`, and a node alone's `held`)
+///   moved_first      `compact`: `REMOTE` moved (`Uploader::moved`) before `reap` removes
+///   deadline         `Packer::put_pack`: the look asked once the upload limit gives the turn
+///   look_first, deadline, handover: the owner's (`Uploader::pass`'s `adopt`, `Dest::pass`)
+pub struct Sync<'a> {
+    node: &'a LocalNode,
+    up: &'a Uploader,
+    synced: icecore_storage::Lsn,
+    /// Remote retention's clock (ms).
+    now: u64,
+    pending: Pending,
+    work: Work,
+}
+
+impl<'a> Sync<'a> {
+    pub fn new(
+        node: &'a LocalNode,
+        up: &'a Uploader,
+        synced: icecore_storage::Lsn,
+        now: u64,
+    ) -> Self {
+        Sync {
+            node,
+            up,
+            synced,
+            now,
+            pending: Pending::default(),
+            work: Work::default(),
+        }
+    }
+
+    /// Each of `logs` (`log`), the runtime given back between them. The store not answering,
+    /// or a PUT not known put, stops it (nor will the next log do better); any other error
+    /// is the log's, and the others go on.
+    pub async fn run<O: Owner>(&mut self, o: &mut O, logs: impl IntoIterator<Item = LogId>) -> Ran {
+        let mut ran = Ran::default();
+        let mut logs = logs.into_iter();
+        while let Some(log) = logs.next() {
+            // (a pass awaits the store only once a pack is full: it gives the runtime back
+            // between logs, or the appends that wait on it stall behind it, 33 → 52 ms p99 at
+            // 50k quiet streams)
+            tokio::task::yield_now().await;
+            match self.log(o, &log).await {
+                Ok(true) => ran.done.push(log),
+                Ok(false) => ran.held.push(log),
+                Err(e) => {
+                    let stop =
+                        e.downcast_ref::<object_store::Error>().is_some() || self.work.forgot;
+                    ran.retry.push(log.clone());
+                    ran.error.get_or_insert(e.context(format!("{log:?}")));
+                    if stop {
+                        // (what this pass packed and did not put is in no `REMOTE` row: the
+                        // next pass puts it)
+                        ran.retry.extend(logs);
+                        ran.stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ran
+    }
+
+    /// One writer log, as far as the node holds it durable, from where `REMOTE` says the
+    /// store's chunks of it end (`Owner::ends`): a tomb if it is deleted (and `REMOTE` names a
+    /// chunk of it), those from the one that holds a replaced batch put again a generation on
+    /// (`Owner::again`: their rows go with the new chunks' pack), a floor if retention dropped
+    /// a chunk `REMOTE` names (of a tier log, its remote floor, `floor_of`), and what the node
+    /// holds past the last chunk. False: the node holds the log with a hole (it waits for
+    /// repair), and what lies past it is not put.
+    pub async fn log<O: Owner>(&mut self, o: &mut O, log: &LogId) -> Result<bool> {
+        #[cfg(any(test, feature = "test-util"))]
+        if o.packer().faults().lock().fail_log.as_ref() == Some(log) {
+            anyhow::bail!("a test's fault: {log:?} does not read");
+        }
+        let (node, db) = (self.node, self.node.store.db());
+        let mut ends = o.ends(node, log).await?;
+        let (local, deleted_below) = node.store.begins(log);
+        // (where the store's chunks of the log ended, before what was trimmed goes)
+        if let Some((_, ended)) = ends {
+            o.since().insert(log.clone(), (ended, true));
+        }
+        if log.epoch < deleted_below {
+            if ends.is_some() {
+                self.pend(o, log, Item::Tomb).await?;
+            }
+            // (and a replaced batch of it is put again no more)
+            o.again(log);
+            o.since().remove(log);
+            return Ok(true);
+        }
+        let last = |to: u64| db.remote_row(log, to).map_err(anyhow::Error::msg);
+        let mut era = match ends {
+            Some((_, end)) => last(end)?.map_or(0, |r| r.era),
+            None => 0,
+        };
+        // (the highest first: what is left is the log's chunks up to the replaced batch, and
+        // the log is put again from there by what follows; a pack's bytes stay, and a restore
+        // takes the newest of each sequence, icecore-models `archive_pack` `era_wins`)
+        if let Some(seq) = o.again(log) {
+            let rows = db.remote_rows(log).map_err(anyhow::Error::msg)?;
+            let later: Vec<u64> = rows.iter().map(|r| r.0).filter(|&to| to > seq).collect();
+            if !later.is_empty() {
+                (o.packer().stats().pruned).fetch_add(later.len() as u64, Relaxed);
+                era = rows.iter().map(|r| r.1.era).max().unwrap_or(0) + 1;
+                let kept = rows.iter().rev().find(|r| r.0 <= seq);
+                ends = kept.map(|k| (rows[0].0, k.0));
+                self.work
+                    .dropped
+                    .entry(log.clone())
+                    .or_default()
+                    .extend(later);
+            }
+        }
+        // (all below `contiguous` is here, or was trimmed; past it the node waits for repair)
+        let held = node.store.frontiers(Some(&log.stream));
+        let held = held.into_iter().find(|f| f.log == *log);
+        let (contiguous, high) = held.as_ref().map_or((0, 0), |f| (f.contiguous, f.high));
+        let floor = floor_of(node, log, held.is_some(), self.now)?;
+        if ends.is_some_and(|(first, _)| first <= floor) {
+            self.pend(o, log, Item::Floor(floor)).await?;
+        }
+        // (a log this node had trimmed before it first looked, with nothing in the store: from
+        // where it holds it, not known to be the log's beginning)
+        let (mut since, mut known) = *o.since().entry(log.clone()).or_insert(first_seen(local));
+        o.prepare(node, log).await?;
+        let mut at = ends.map_or(0, |e| e.1);
+        // Bound: only what the pass's sync made durable (the Archive model); under write
+        // caching a batch written since may be taken back by a crash, and is put at the next
+        // pass. A batch that does not read fails the log's pass: what follows it is no chunk
+        while let Some((from, to, run)) = next_run(node, log, (at, local, contiguous), self.synced)?
+        {
+            let (mut batches, mut times) = (vec![], vec![]);
+            for (b, came) in run {
+                batches.push(o.bytes(log, b, came)?);
+                times.push(came.unwrap_or(0));
+            }
+            let begin = floor.min(from);
+            let chunk = encode_chunk(log, from, to, begin, &batches, &times);
+            let accepted = times.last().copied().unwrap_or(0);
+            self.work.accepted.insert((log.clone(), to), accepted);
+            let item = Item::Chunk {
+                from,
+                to,
+                begin,
+                era,
+                bytes: chunk.into(),
+            };
+            self.pend(o, log, item).await?;
+            // Count: sequences dropped here before any chunk held them, above where nothing
+            // was unaccounted for (the store's last chunk, or where the node first held the
+            // log); a start not known to be the log's is counted as that
+            let stats = o.packer().stats();
+            stats.skipped.fetch_add(from.saturating_sub(since), Relaxed);
+            if !known {
+                stats.unknown_starts.fetch_add(1, Relaxed);
+            }
+            (since, known) = (to, true);
+            o.since().insert(log.clone(), (since, known));
+            at = to;
+        }
+        // (done: held whole to its end, `contiguous`, with no hole to wait on, and nothing past
+        // what was put but what retention took, as a batch it took before any pass, the store
+        // away; a batch durable past the pass's sync waits for the next)
+        let left = (node.store)
+            .log_batches_below(log, at.max(local), 1, icecore_storage::Lsn::MAX)
+            .map_err(anyhow::Error::msg)?;
+        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
+    }
+
+    /// `item` of `log` to wait for its pack, what waits put first if the item would take its
+    /// pack past `PACK_BYTES`: a chunk or a mark, so no pack is larger than the bound, or than
+    /// one chunk (marks of many logs at once took one past it, and past `MAX_PACK` its
+    /// read-back was refused, again every pass).
+    pub async fn pend<O: Owner>(&mut self, o: &mut O, log: &LogId, item: Item) -> Result<()> {
+        if self.pending.full(log, &item) {
+            self.flush(o).await?;
+        }
+        self.pending.add(log, item);
+        Ok(())
+    }
+
+    /// Puts what waits in packs, a scope at a time (`confirm`), each recorded in `REMOTE` once
+    /// it reads back (`Uploader::record`). A pack that is not known put records nothing, and
+    /// the owner looks at all the store holds before it puts again (`look_after_fail`): the
+    /// PUT may have landed whole, and its logs would be put twice.
+    pub async fn flush<O: Owner>(&mut self, o: &mut O) -> Result<()> {
+        let me = self.node.cfg.id;
+        let packs = std::mem::take(&mut self.pending.0).into_iter();
+        let split = o.packer().split_bytes();
+        let packs = packs.flat_map(|(scope, (items, _))| {
+            Pending::split(items, split)
+                .into_iter()
+                .map(move |p| (scope.clone(), p))
+        });
+        for (scope, (items, split)) in packs.collect::<Vec<_>>() {
+            let put = (o.packer())
+                .put_pack(me, &scope, (&items, split), o.until())
+                .await;
+            let recorded = match put {
+                Ok((path, pack)) => {
+                    (self.up)
+                        .record(o.packer(), self.node, &items, &path, &pack, &mut self.work)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            // (put and not recorded is as good as not known put: the owner looks first)
+            if let Err(e) = recorded {
+                o.forget();
+                self.work.forgot = true;
+                return Err(e);
+            }
+            // (its marks' dead chunks compacted now, a delete's within the deletion bound: a
+            // later PUT of the pass that fails would leave them to the look at everything)
+            self.compact(o).await?;
+        }
+        Ok(())
+    }
+
+    /// The packs holding the logs whose marks were recorded compacted (those the owner
+    /// compacts: a delete the store now holds rids them of the log's bytes at once, the
+    /// deletion bound's), `REMOTE` moved first (`moved_first`).
+    async fn compact<O: Owner>(&mut self, o: &mut O) -> Result<()> {
+        let marked = std::mem::take(&mut self.work.marked);
+        let mut doomed = vec![];
+        let at = (self.node.cfg.id, o.until());
+        let compacts = |pack: &Pack| o.compacts(pack);
+        (self.up)
+            .compact_marked(o.packer(), self.node, at, &marked, compacts, &mut doomed)
+            .await?;
+        o.doomed().append(&mut doomed);
+        Ok(())
+    }
+
+    /// The end of a pass: the packs compaction put again whose grace is out removed (`reap`).
+    pub async fn finish<O: Owner>(&mut self, o: &mut O) -> Result<()> {
+        self.compact(o).await?;
+        reap_doomed(o).await
+    }
+}
+
+/// Removes the packs compaction put again whose grace is out (`Packer::reap`), each within
+/// the owner's look (`deadline`).
+pub async fn reap_doomed<O: Owner>(o: &mut O) -> Result<()> {
+    let until = o.until();
+    let mut packs = Packs {
+        doomed: std::mem::take(o.doomed()),
+        ..Default::default()
+    };
+    let reaped = o.packer().reap(&mut packs, until).await;
+    *o.doomed() = packs.doomed;
+    reaped
 }
 
 /// A test's faults of a store; nothing outside tests.
@@ -1596,6 +2040,10 @@ pub struct Faults {
     /// The next PUT of a pack leaves an object that holds nothing under its name, and is
     /// answered as written (the Archive model, Tear).
     pub tear: bool,
+    /// As `tear`, after so many more PUTs of a pack go through.
+    pub tear_after: Option<u32>,
+    /// A pass fails this log alone, as one whose batch does not read (`Sync::log`).
+    pub fail_log: Option<LogId>,
     /// This node put no heartbeat for longer than the bound, until its next.
     pub away: bool,
     /// A listing of the whole destination does not answer; any other call does.
@@ -1859,6 +2307,62 @@ mod model_tiered {
     }
 }
 
+/// Stream splitting's partition of a scope's items (`Pending::split`).
+#[cfg(test)]
+mod props_split {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why (audit §7.2): a hot stream's pack holds that stream alone, so its expiry removes
+        /// it whole; the shared pack holds no stream at the bound; nothing is lost, doubled, or
+        /// put out of its order (a pack's index is recorded in its items' order).
+        #[test]
+        fn a_scope_s_items_split_by_stream_at_the_bound_each_once_in_order(
+            items in prop::collection::vec((0u8..4, 0usize..300, any::<bool>()), 0..20),
+            bound in 0u64..600,
+        ) {
+            let items: Vec<(LogId, Item)> = items.iter().enumerate().map(|(i, &(s, n, chunk))| {
+                let log = LogId { stream: format!("s{s}"), writer: "w".into(), epoch: 1 };
+                let item = match chunk {
+                    true => Item::Chunk { from: i as u64, to: i as u64 + 1, begin: 0, era: 0, bytes: vec![0; n].into() },
+                    false => Item::Floor(i as u64),
+                };
+                (log, item)
+            }).collect();
+            let key = |(l, i): &(LogId, Item)| (l.stream.clone(), match i {
+                Item::Chunk { from, .. } => *from,
+                Item::Floor(f) => *f,
+                Item::Tomb => u64::MAX,
+            });
+            let want: Vec<_> = items.iter().map(key).collect();
+            let bytes = |s: &str| items.iter().filter(|(l, _)| l.stream == s).map(|(_, i)| match i {
+                Item::Chunk { bytes, .. } => bytes.len() as u64,
+                _ => 0,
+            }).sum::<u64>();
+            let packs = Pending::split(items.clone(), bound);
+            let mut got = vec![];
+            for (p, split) in &packs {
+                prop_assert!(!p.is_empty());
+                let streams: BTreeSet<&str> = p.iter().map(|(l, _)| &*l.stream).collect();
+                for s in &streams {
+                    prop_assert_eq!(*split, bound > 0 && bytes(s) >= bound, "{}", s);
+                }
+                prop_assert!(!split || streams.len() == 1);
+                let keys: Vec<_> = p.iter().map(key).collect();
+                let mut order = want.iter().filter(|k| keys.contains(k));
+                prop_assert!(keys.iter().all(|k| order.next() == Some(k)), "in order");
+                got.extend(keys);
+            }
+            prop_assert!(packs.iter().filter(|p| !p.1).count() <= 1);
+            got.sort();
+            let mut want = want;
+            want.sort();
+            prop_assert_eq!(got, want);
+        }
+    }
+}
+
 /// The object store's config: one for a node alone and for a cluster, whose Enterprise fields
 /// a Community node refuses by name.
 #[cfg(test)]
@@ -1890,7 +2394,7 @@ mod props_config {
             prop_assert_eq!(c.takeover_ms, takeover);
             prop_assert_eq!(c.destinations.len(), dests.len());
             prop_assert_eq!(serde_json::to_value(&c).unwrap().as_object().unwrap().len(),
-                6 + takeover.is_some() as usize + !dests.is_empty() as usize);
+                8 + takeover.is_some() as usize + !dests.is_empty() as usize);
             let again: ObjectStoreConfig =
                 serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
             prop_assert_eq!(&again, &c);
@@ -2021,7 +2525,7 @@ mod props_tier {
                 era: 0,
                 bytes: chunk,
             };
-            let mut pack = encode_pack(&[(log(w), item)]);
+            let mut pack = encode_pack(&[(log(w), item)], false);
             if let Some(at) = damage {
                 let at = if at < 0 { pack.len() as i64 + at } else { at } as usize;
                 pack[at] ^= 1;
@@ -2211,8 +2715,133 @@ mod props_tier {
             c.compact_grace_ms,
         );
         assert_eq!(got, (10_000, 5_000, 50, 60_000));
+        assert_eq!(c.split_stream_bytes, PACK_BYTES as u64 / 4);
+        assert_eq!(
+            (c.upload_bytes_per_sec, c.upload_burst_bytes),
+            (None, 2 * CHUNK_BYTES as u64)
+        );
+        // (a limit of nothing a second is refused at the start, not taken for a byte)
+        let none = r#"{"url": "file:///s", "upload_bytes_per_sec": 0}"#;
+        let none: ObjectStoreConfig = serde_json::from_str(none).unwrap();
+        let e = Uploader::open(&none).err().unwrap().to_string();
+        assert!(e.contains("upload_bytes_per_sec"), "{e}");
         let typo = r#"{"url": "s3://b/p", "intervl_ms": 1}"#;
         assert!(serde_json::from_str::<ObjectStoreConfig>(typo).is_err());
+    }
+
+    /// Why (audit §7.2, stream splitting): a stream that puts at least `split_stream_bytes` in
+    /// a pack goes to a pack of its own, so its retention removes that pack whole: the pack of
+    /// the quiet streams it would have shared is not put again for it, at a pass or at the look
+    /// at everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hot_stream_s_expiry_leaves_the_quiet_streams_pack_as_it_is() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cfg = alone(d.path(), store.path());
+        let aged = crate::node::StreamConfig {
+            retention_ms: Some(3_600_000),
+            ..Default::default()
+        };
+        cfg.streams.insert("hot".into(), aged);
+        let node = LocalNode::open(cfg).await.unwrap();
+        let hot = LogId {
+            stream: "hot".into(),
+            ..log("w")
+        };
+        let big: Vec<u8> = (0..12_000).map(|_| rand::random()).collect();
+        let b = Batch::encode(&hot, 0, &[(0, &big[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let b = Batch::encode(&log("q"), 0, &[(0, &b"quiet"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.upload_pass().await.unwrap();
+        let put = files(store.path());
+        assert_eq!(put.len(), 2, "the hot stream's pack, and the quiet one's");
+        let quiet = node
+            .store
+            .db()
+            .remote_at(&log("q"), 0)
+            .unwrap()
+            .unwrap()
+            .1
+            .pack;
+        let quiet = node.store.db().pack_name(quiet).unwrap().unwrap();
+        let read = std::fs::read(format!("/{quiet}")).unwrap();
+        assert!(!pack_split(&read), "the quiet streams' pack is shared");
+        // the hot stream's batch expires; its floor goes in the next pack
+        node.apply_retention_at(crate::store::now_ms() + 7_200_000)
+            .await
+            .unwrap();
+        let b = Batch::encode(&hot, 1, &[(1, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.upload_pass().await.unwrap();
+        let u = node.uploader.as_ref().unwrap();
+        u.pass.lock().await.swept = None;
+        node.upload_pass().await.unwrap();
+        assert!(
+            std::path::Path::new(&format!("/{quiet}")).exists(),
+            "the quiet pack as it was"
+        );
+        assert_eq!(
+            node.store
+                .db()
+                .remote_at(&log("q"), 0)
+                .unwrap()
+                .unwrap()
+                .1
+                .pack,
+            node.store
+                .db()
+                .pack_names()
+                .unwrap()
+                .iter()
+                .find(|n| n.1 == quiet)
+                .unwrap()
+                .0
+        );
+        assert_eq!(
+            u.stats.compacted.load(Relaxed),
+            1,
+            "the hot pack removed whole"
+        );
+    }
+
+    /// Why (audit §7.2, the upload limit): a node's background PUTs keep to
+    /// `upload_bytes_per_sec`, so a backlog cannot take ingest's disk and network; the wait is
+    /// in `/metrics`; and the limit is lifted while the disk write gate is closed, when a tier
+    /// stream's disk drains only by uploading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uploads_wait_for_their_rate_and_not_while_the_disk_is_short() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cfg = alone(d.path(), store.path());
+        let o = cfg.object_store.as_mut().unwrap();
+        (o.upload_bytes_per_sec, o.upload_burst_bytes) = (Some(40_000), 0);
+        let node = LocalNode::open(cfg).await.unwrap();
+        let put = |seq: u64| {
+            let big: Vec<u8> = (0..10_000).map(|_| rand::random()).collect();
+            Batch::encode(&log("w"), seq, &[(seq, &big[..])]).unwrap()
+        };
+        assert!(node.append(1, put(0)).await.is_success());
+        node.upload_pass().await.unwrap();
+        // (the first pack paid for at the rate: the next waits about a quarter second)
+        assert!(node.append(1, put(1)).await.is_success());
+        let t = crate::clock::now();
+        node.upload_pass().await.unwrap();
+        assert!(crate::clock::elapsed(t) >= Duration::from_millis(150));
+        let m = node.metrics();
+        let waited = m
+            .lines()
+            .find_map(|l| l.strip_prefix("icecore_upload_waited_seconds_total "))
+            .unwrap();
+        assert!(waited.parse::<f64>().unwrap() >= 0.15, "{m}");
+        assert!(m.contains("icecore_upload_limit_lifted 0\n"));
+        // the disk short: the write gate closed, and the pass's PUT waits for nothing
+        node.gate.look(Some(0), None);
+        // (an append is refused now: a repair's batch is taken)
+        node.take(&[Batch::parse(put(2)).unwrap()]).await.unwrap();
+        let u = node.uploader.as_ref().unwrap().uploads.clone().unwrap();
+        let before = u.waited_ns.load(Relaxed);
+        node.upload_pass().await.unwrap();
+        assert!(node.metrics().contains("icecore_upload_limit_lifted 1\n"));
+        assert_eq!(u.waited_ns.load(Relaxed), before);
     }
 
     /// Each row of `log` names a pack whose chunk at the row's place decodes as the row's.
@@ -2293,6 +2922,315 @@ mod props_tier {
         node.upload_pass().await.unwrap();
         assert_eq!(rows_read(&node, &log("w")), 1);
         assert_eq!(u.stats.packs.load(Relaxed), 1, "the torn one is no pack");
+    }
+
+    /// Why (the SyncLoop model, `look_after_fail`; `MC_sync_core_before` was this loop): a
+    /// PUT whose answer was lost may have landed whole, so the node looks at the store before it
+    /// puts again, and takes that pack: the log's bytes are in the store once, not twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_whose_answer_is_lost_is_looked_for_not_put_again() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        // (a first pass, its look at everything done: the next looks again only an hour on)
+        node.upload_pass().await.unwrap();
+        let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let u = node.uploader.as_ref().unwrap();
+        u.faults.lock().unanswered = true;
+        assert!(node.upload_pass().await.is_err());
+        node.upload_pass().await.unwrap();
+        assert_eq!(rows_read(&node, &log("w")), 1);
+        assert_eq!(files(store.path()).len(), 1, "one pack holds the log");
+    }
+
+    /// Why (the deletion bound; the review's find): a delete's tomb recorded rids this node's
+    /// packs of the deleted log's bytes at once, at that flush, not at the end of a pass that may
+    /// stop at a later PUT (and the next pass would not mark them again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_s_packs_are_compacted_though_a_later_put_of_the_pass_fails() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let of = |s: &str| LogId {
+            stream: s.into(),
+            ..log("w")
+        };
+        for s in ["s", "t"] {
+            let b = Batch::encode(&of(s), 0, &[(0, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        node.upload_pass().await.unwrap();
+        let db = node.store.db();
+        let was = db.remote_at(&of("t"), 0).unwrap().unwrap().1.pack;
+        node.delete_stream("s").await.unwrap();
+        // (another scope's pack, put after the tomb's and the rewrite it calls for, torn)
+        let b = Batch::encode(&of("acme/x"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let u = node.uploader.as_ref().unwrap();
+        u.faults.lock().tear_after = Some(2);
+        assert!(node.upload_pass().await.is_err());
+        let now = db.remote_at(&of("t"), 0).unwrap().unwrap().1.pack;
+        assert_ne!(now, was, "t's chunk put again without s's");
+    }
+
+    /// Why (`Sync::run`, the destination's rule kept): a log that fails by itself fails the pass
+    /// and is looked at again at the next, and holds up no other log; the store not answering
+    /// at a PUT of the pass stops it there, and the next pass puts what it had not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_that_fails_holds_up_no_other_and_a_store_down_stops_the_pass() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        node.upload_pass().await.unwrap();
+        let u = node.uploader.as_ref().unwrap();
+        let db = node.store.db();
+        for w in ["a", "b"] {
+            let b = Batch::encode(&log(w), 0, &[(0, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        u.faults.lock().fail_log = Some(log("a"));
+        assert!(node.upload_pass().await.is_err());
+        assert_eq!(db.remote_ends(&log("a")).unwrap(), None);
+        assert_eq!(db.remote_ends(&log("b")).unwrap(), Some((1, 1)), "b put");
+        u.faults.lock().fail_log = None;
+        node.upload_pass().await.unwrap();
+        assert_eq!(
+            db.remote_ends(&log("a")).unwrap(),
+            Some((1, 1)),
+            "a looked at again"
+        );
+        // (two logs whose chunks pass a pack: the first pack's PUT mid-pass, the store down)
+        let big = || (0..20_000).map(|_| rand::random()).collect::<Vec<u8>>();
+        for w in ["a", "b"] {
+            let b = Batch::encode(&log(w), 1, &[(1, &big()[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        u.faults.lock().down = true;
+        assert!(node.upload_pass().await.is_err());
+        u.faults.lock().down = false;
+        node.upload_pass().await.unwrap();
+        for w in ["a", "b"] {
+            assert_eq!(db.remote_ends(&log(w)).unwrap(), Some((1, 2)), "{w}");
+        }
+    }
+
+    /// Why (the review's find): a batch made durable after the pass's sync (its LSN past it) is
+    /// not put by that pass, and its log is not done with: the next pass puts it. A log is done
+    /// only once nothing of it is left past what the pass put but what retention took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_with_a_batch_past_the_pass_s_sync_is_not_done_with() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let synced = node.wal.sync().await.unwrap();
+        // (another log's batch first: the next of `w` lies strictly past the sync)
+        let b = Batch::encode(&log("v"), 0, &[(0, &b"v"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let b = Batch::encode(&log("w"), 1, &[(1, &b"y"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        assert_eq!(run_w(&node, synced).await, (vec![], vec![log("w")]));
+        // (synced again: nothing of it left past what was put, and done with)
+        let synced = node.wal.sync().await.unwrap();
+        assert_eq!(run_w(&node, synced).await, (vec![log("w")], vec![]));
+    }
+
+    /// One run of the node alone's loop over log `w` as of `synced`: what it was done with,
+    /// and what it holds with something left.
+    async fn run_w(node: &LocalNode, synced: icecore_storage::Lsn) -> (Vec<LogId>, Vec<LogId>) {
+        let u = node.uploader.as_ref().unwrap();
+        let mut p = u.pass.lock().await;
+        let mut sync = Sync::new(node, u, synced, crate::store::now_ms());
+        let mut owner = Alone { up: u, p: &mut p };
+        let ran = sync.run(&mut owner, [log("w")]).await;
+        sync.flush(&mut owner).await.unwrap();
+        assert!(ran.error.is_none());
+        (ran.done, ran.held)
+    }
+
+    /// An owner that replays a replaced batch of `log` (a cluster's `Owner::again`), as a node
+    /// alone otherwise.
+    struct Again<'a>(Alone<'a>, Option<u64>);
+
+    impl Owner for Again<'_> {
+        type Packer = Uploader;
+        fn packer(&self) -> &Uploader {
+            self.0.packer()
+        }
+        fn forget(&mut self) {
+            self.0.forget()
+        }
+        fn since(&mut self) -> &mut BTreeMap<LogId, (u64, bool)> {
+            self.0.since()
+        }
+        fn doomed(&mut self) -> &mut Vec<(Instant, Path)> {
+            self.0.doomed()
+        }
+        fn again(&mut self, _: &LogId) -> Option<u64> {
+            self.1.take()
+        }
+    }
+
+    /// Why (`Owner::again`, the destination's replaced batch, now in the one loop's
+    /// `Sync::log`; the diff's mutants): a log's chunks from the one holding a replaced batch
+    /// are put again a generation on, their old rows dropped with the new chunk's pack and
+    /// counted pruned, and the chunks below it kept; what is counted skipped is nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_batch_s_chunks_are_put_again_a_generation_on() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        for seq in 0..3 {
+            let b = Batch::encode(&log("w"), seq, &[(seq, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+            node.upload_pass().await.unwrap();
+        }
+        let db = node.store.db();
+        let rows = |db: &Db| -> Vec<(u64, u64, u32)> {
+            let rows = db.remote_rows(&log("w")).unwrap();
+            rows.into_iter()
+                .map(|(to, r)| (r.from, to, r.era))
+                .collect()
+        };
+        assert_eq!(rows(db), [(0, 1, 0), (1, 2, 0), (2, 3, 0)]);
+        let u = node.uploader.as_ref().unwrap();
+        let synced = node.wal.sync().await.unwrap();
+        let mut p = u.pass.lock().await;
+        let mut sync = Sync::new(&node, u, synced, crate::store::now_ms());
+        let mut owner = Again(Alone { up: u, p: &mut p }, Some(1));
+        let ran = sync.run(&mut owner, [log("w")]).await;
+        sync.flush(&mut owner).await.unwrap();
+        assert!(ran.error.is_none());
+        assert_eq!(rows(db), [(0, 1, 0), (1, 3, 1)]);
+        assert_eq!(u.stats.pruned.load(Relaxed), 2);
+        assert_eq!(u.stats.skipped.load(Relaxed), 0);
+        assert_eq!(u.stats.unknown_starts.load(Relaxed), 0);
+    }
+
+    /// Why (`Owner::since`, the destination's count, now a node alone's too; the diff's
+    /// mutants): what retention drops of a log before any chunk holds it (the store away) is
+    /// counted skipped, from where the store's chunks of it ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_retention_drops_before_a_chunk_holds_it_is_counted_skipped() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cfg = alone(d.path(), store.path());
+        let aged = crate::node::StreamConfig {
+            retention_ms: Some(3_600_000),
+            ..Default::default()
+        };
+        cfg.streams.insert("s".into(), aged);
+        let node = LocalNode::open(cfg).await.unwrap();
+        let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.upload_pass().await.unwrap();
+        let u = node.uploader.as_ref().unwrap();
+        u.faults.lock().down = true;
+        for seq in 1..3 {
+            let b = Batch::encode(&log("w"), seq, &[(seq, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        node.apply_retention_at(crate::store::now_ms() + 7_200_000)
+            .await
+            .unwrap();
+        let b = Batch::encode(&log("w"), 3, &[(3, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        u.faults.lock().down = false;
+        node.upload_pass().await.unwrap();
+        // (the store's log now ends at 4: its first chunk dead below the floor mark)
+        assert_eq!(
+            node.store.db().remote_ends(&log("w")).unwrap(),
+            Some((4, 4))
+        );
+        assert_eq!(u.stats.skipped.load(Relaxed), 2, "sequences 1 and 2");
+        assert_eq!(u.stats.unknown_starts.load(Relaxed), 0);
+    }
+
+    /// Why (`look_after_fail`; the diff's mutants): a PUT not known put mid-pass stops the
+    /// pass there: nothing more is put until a look at the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_puts_nothing_after_a_put_it_does_not_know_landed() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        node.upload_pass().await.unwrap();
+        // (three logs whose chunks pass a pack each: the first pack's PUT mid-pass, torn)
+        let big = || (0..20_000).map(|_| rand::random()).collect::<Vec<u8>>();
+        for w in ["a", "b", "c"] {
+            let b = Batch::encode(&log(w), 0, &[(0, &big()[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        let u = node.uploader.as_ref().unwrap();
+        u.faults.lock().tear = true;
+        assert!(node.upload_pass().await.is_err());
+        assert_eq!(node.store.db().remote_logs(b"").unwrap(), vec![]);
+        assert_eq!(u.stats.packs.load(Relaxed), 0, "nothing put after it");
+    }
+
+    /// Why (the destination's look did, the node alone's did not: one look, `Uploader::view`):
+    /// a pack whose index no longer reads names nothing at the look at everything, and the
+    /// rows `REMOTE` had of it go, so the next pass puts the log again from the disk rather
+    /// than leave a cold read and the delete's look on a pack that does not read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_of_a_pack_whose_index_does_not_read_go_at_the_look_and_are_put_again() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        node.upload_pass().await.unwrap();
+        let put = files(store.path());
+        let mut bytes = std::fs::read(&put[0]).unwrap();
+        bytes[PACK_HEAD + 2] ^= 0xff;
+        std::fs::write(&put[0], bytes).unwrap();
+        let u = node.uploader.as_ref().unwrap();
+        u.pass.lock().await.swept = None;
+        node.upload_pass().await.unwrap();
+        let db = node.store.db();
+        let rows = db.remote_rows(&log("w")).unwrap();
+        assert_eq!(rows.len(), 1);
+        let name = db.pack_name(rows[0].1.pack).unwrap().unwrap();
+        let b = std::fs::read(format!("/{name}")).unwrap();
+        assert!(pack_index(&b, b.len() as u64).is_ok(), "{name} reads");
+    }
+
+    /// Why: a scope's look (a delete's, a cold read's) goes through a torn compaction, the
+    /// next pass compacting; the look at all the store fails on one, so it is not taken to
+    /// have adopted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torn_compaction_fails_the_look_at_all_the_store() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        // (`s` and `t` in one pack)
+        for w in ["s", "t"] {
+            let l = LogId {
+                stream: w.into(),
+                ..log("w")
+            };
+            let b = Batch::encode(&l, 0, &[(0, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        node.upload_pass().await.unwrap();
+        node.delete_stream("s").await.unwrap();
+        let u = node.uploader.as_ref().unwrap();
+        // (the delete's tomb is put, its answer lost: the pass fails before it compacts)
+        u.faults.lock().unanswered = true;
+        assert!(node.upload_pass().await.is_err());
+        assert_eq!(files(store.path()).len(), 2);
+        u.faults.lock().tear = true;
+        let mut doomed = vec![];
+        assert!(u.adopt(&node, &mut doomed, &u.prefix).await.is_err());
+        assert!(doomed.is_empty());
     }
 
     /// Why: a store that lists and does not answer a GET says nothing of what its packs hold:
@@ -2386,7 +3324,7 @@ mod props_tier {
                 node.uploader
                     .as_ref()
                     .unwrap()
-                    .read_cold(&node, &log("w"), 0)
+                    .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
                     .await
             }
         });
@@ -2424,7 +3362,7 @@ mod props_tier {
                 node.uploader
                     .as_ref()
                     .unwrap()
-                    .read_cold(&node, &log("w"), 0)
+                    .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
                     .await
             }
         });
@@ -2435,6 +3373,69 @@ mod props_tier {
         g.go.notify_one();
         assert_eq!(reading.await.unwrap().unwrap().unwrap().batches, vec![b]);
         assert_eq!(u.stats.compacted.load(Relaxed), 0);
+    }
+
+    /// Why (audit §7.1): cursors that read one cold chunk at once make one GET of it, and each
+    /// gets the chunk (`obj::Inflight`); and a node's background calls (a pass's, compaction's,
+    /// the export's), however many wait for room, never hold a cursor's cold read up: their lane
+    /// is `obj::BACKGROUND`, a cursor's `obj::FOREGROUND`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_reads_of_one_chunk_make_one_get_and_go_while_background_calls_wait() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (node, b) = tiered(d.path(), store.path(), 0).await;
+        let u = node.uploader.as_ref().unwrap();
+        let g = Gate::default();
+        u.faults.lock().gates.insert("cold-get", g.clone());
+        let read = || {
+            let node = node.clone();
+            tokio::spawn(async move {
+                let u = node.uploader.as_ref().unwrap();
+                u.read_cold(&node, &log("w"), 0, &obj::FOREGROUND).await
+            })
+        };
+        let first = read();
+        g.reached.notified().await;
+        // (a GET of its own would pass the gate, taken, and answer at once)
+        let second = read();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !second.is_finished(),
+            "the second read made a GET of its own"
+        );
+        // every background call waits for room from here: the reads still go. (The lanes are
+        // the process's: under `cargo test` this binary's other tests wait the second this holds
+        // them, within their 10 s deadline; nextest runs each test in a process of its own.)
+        let room = obj::BACKGROUND.acquire_many(32).await.unwrap();
+        let more = Batch::encode(&log("v"), 0, &[(0, &b"warm"[..])]).unwrap();
+        assert!(node.append(1, more).await.is_success());
+        let pass = tokio::spawn({
+            let node = node.clone();
+            async move { node.upload_pass().await }
+        });
+        g.go.notify_one();
+        for r in [first, second] {
+            let chunk = r.await.unwrap().unwrap().expect("a chunk");
+            assert_eq!(chunk.batches, vec![b.clone()]);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!pass.is_finished(), "a pass's PUT took no room");
+        // (an earlier change's review) an export's cold read of the chunk waits for room meanwhile; a
+        // cursor's read of the same chunk does not wait with it
+        let export = tokio::spawn({
+            let node = node.clone();
+            async move {
+                let u = node.uploader.as_ref().unwrap();
+                u.read_cold(&node, &log("w"), 0, &obj::BACKGROUND).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cursor = tokio::time::timeout(Duration::from_secs(5), read()).await;
+        let cursor = cursor.expect("the cursor's read waited in the export's lane");
+        assert_eq!(cursor.unwrap().unwrap().unwrap().batches, vec![b.clone()]);
+        assert!(!export.is_finished(), "the export's read took no room");
+        drop(room);
+        pass.await.unwrap().unwrap();
+        assert_eq!(export.await.unwrap().unwrap().unwrap().batches, vec![b]);
     }
 
     /// Why (the Tiered model, `read_retry` with `reads`): a pack `REMOTE` names may be gone with
@@ -2454,7 +3455,11 @@ mod props_tier {
             .unwrap()
             .join(format!("9999999999999-7-0.{len}"));
         std::fs::rename(&put[0], &copy).unwrap();
-        let chunk = u.read_cold(&node, &log("w"), 0).await.unwrap().unwrap();
+        let chunk = u
+            .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(chunk.batches, vec![b]);
         let db = node.store.db();
         let row = db.remote_at(&log("w"), 0).unwrap().unwrap().1;
@@ -2473,14 +3478,25 @@ mod props_tier {
         );
         // (and the store away: its error, not a look elsewhere)
         u.faults.lock().get_down = true;
-        let e = u.read_cold(&node, &log("w"), 0).await.unwrap_err();
+        let e = u
+            .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
+            .await
+            .unwrap_err();
         assert!(e.downcast_ref::<object_store::Error>().is_some(), "{e:#}");
         u.faults.lock().get_down = false;
         std::fs::remove_file(&copy).unwrap();
-        let e = u.read_cold(&node, &log("w"), 0).await.unwrap_err();
+        let e = u
+            .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("no other pack holds it"), "{e:#}");
         // (past the log's chunks, nothing)
-        assert!(u.read_cold(&node, &log("w"), 1).await.unwrap().is_none());
+        assert!(
+            u.read_cold(&node, &log("w"), 1, &obj::FOREGROUND)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Why (a cluster's tenants' destinations, U5): a mark can kill a row naming another
@@ -2890,13 +3906,17 @@ mod props_tier {
     }
 
     /// Why (`pack_live_percent`, `compact_grace_ms`): retention's mark makes most of a pack dead,
-    /// so it is put again with what is live in it, and `REMOTE` moves there at once; the old
-    /// pack stays until its grace is out, for a read that took it before the move.
+    /// so at the next look at everything (a rewrite for space waits for it: the one loop's rule,
+    /// the destination's before) it is put again with what is live in it, and `REMOTE` moves
+    /// there at once; the old pack stays until its grace is out, for a read that took it before
+    /// the move.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pack_mostly_dead_is_put_again_and_the_old_one_stays_its_grace() {
         let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut cfg = alone(d.path(), store.path());
-        cfg.object_store.as_mut().unwrap().compact_grace_ms = 60_000;
+        let o = cfg.object_store.as_mut().unwrap();
+        // (one pack of both: `s` is not split to a pack of its own)
+        (o.compact_grace_ms, o.split_stream_bytes) = (60_000, 0);
         let aged = crate::node::StreamConfig {
             retention_ms: Some(3_600_000),
             ..Default::default()
@@ -2922,6 +3942,10 @@ mod props_tier {
         node.apply_retention_at(later).await.unwrap();
         let b = Batch::encode(&log("w"), 1, &[(1, &b"x"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
+        node.upload_pass().await.unwrap();
+        let mark = node.store.db().remote_at(&t, 0).unwrap().unwrap().1.pack;
+        assert_eq!(mark, was, "no rewrite between looks");
+        node.uploader.as_ref().unwrap().pass.lock().await.swept = None;
         node.upload_pass().await.unwrap();
         assert_eq!(rows_read(&node, &t), 1);
         let now = node.store.db().remote_at(&t, 0).unwrap().unwrap().1.pack;
@@ -3425,6 +4449,28 @@ mod model_tier_reads {
             }
             Ok(())
         })
+    }
+
+    /// The case the mutants' baseline run of an earlier change found (shrunk): a delete after a torn PUT,
+    /// the store up.
+    #[test]
+    fn a_delete_after_a_torn_put_with_the_store_up() {
+        use Op::*;
+        let ops = vec![
+            Append(1, 1),
+            Append(0, 1),
+            Append(2, 1),
+            Append(0, 1),
+            Pass(false),
+            Trim,
+            Append(2, 1),
+            Pass(false),
+            Delete(0),
+            Pass(false),
+            Tear,
+            Delete(0),
+        ];
+        run(ops).unwrap();
     }
 
     proptest! {

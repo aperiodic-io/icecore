@@ -7,3 +7,4 @@
 cc 6c407fb96038d4d1a40b4cb06a3e5b4f6b0f687ce410bb3be0de85ff5e44c9f7 # shrinks to logs = [([2], true)]
 cc 3171964eb622c459431852b542433b66af7570db1bf9f290054d477bb1dcfd11 # shrinks to logs = [([4, 60, 222506, 260579, 39, 15, 290519], true), ([18], true)], at = Index(8634536652158642180), flip = 120
 cc d0cc327b4299d7f59bc0abc38b619e2ca46949108cdea62d1a5252be54e451f2 # shrinks to logs = [([21, 245306, 47], false)]
+cc c3c6b904339be3eb0e8929a22839aab89c3a618d9243127610a72e8a36748328 # shrinks to logs = [([262134, 271862], false)], at = Index(18195053250945958520), flip = 89
