@@ -69,6 +69,19 @@ func (r *Refused) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("icecore: a refusal of %s", b)
 }
 
+// notTaken is the error of an append fewer than need of the stream's nodes took: a refusal only
+// when every node refused it or was sent nothing (down: notSent), and one refused, for then
+// none holds it and no takeover can keep it. A node that took it, or was sent it and did not
+// answer, may hold it, and a newer owner's takeover may take that copy as the best and
+// acknowledge it: the outcome is unknown (RefusedNotAcked, crates/models/src/owned.rs, rule
+// refuse_unheld; found by the Jepsen suite; Rust's not_taken).
+func notTaken(why []*Refused, unsent, nodes, got, need int) error {
+	if len(why) > 0 && len(why)+unsent == nodes {
+		return refused(why, got, need)
+	}
+	return fmt.Errorf("icecore: %d of the %d nodes needed took the log, %d of %d refused it: outcome unknown", got, need, len(why), nodes)
+}
+
 // refused is a node's refusal at a majority as its error: of several, a delete before a fence,
 // and the newer epoch of two.
 func refused(why []*Refused, got, need int) error {
@@ -205,7 +218,7 @@ func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*O
 	}
 	need := len(r.Nodes)/2 + 1
 	promise, _ := json.Marshal(ownReq{Op: "promise", Stream: stream, Epoch: epoch})
-	answers, err := cl.copies(ctx, promise)
+	answers, _, err := cl.copies(ctx, promise)
 	if err != nil {
 		return nil, err
 	}
@@ -284,9 +297,11 @@ func (o *Owner) Epoch() uint64 { return o.epoch }
 func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
-// the stream's nodes hold the log through it. An owner superseded at a majority is refused (a
-// *Refused of kind fenced) and stores nothing a reader will read. An outcome that is not known
-// leaves the owner to take over again (a new Owner).
+// the stream's nodes hold the log through it. An append every node refused or could not be
+// dialled for (a newer owner promised them, or the stream was deleted; a node down) is refused
+// (a *Refused) and stores nothing a reader will read. Any other failure, one node's refusal
+// among them while another took the batch or was sent it and did not answer, is an outcome not
+// known, which leaves the owner to take over again (a new Owner).
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
@@ -430,12 +445,16 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 		return 0, err
 	}
 	end := seq + uint64(len(events))
-	// (a refusal of the request, said as itself unless a majority took the batch all the same)
-	answers, err := o.cl.copies(ctx, o.own(b))
-	got, why := 0, []*Refused(nil)
+	// (a refusal of the request is said as itself, unless a majority took the batch all the same)
+	answers, errs, err := o.cl.copies(ctx, o.own(b))
+	got, why, unsent := 0, []*Refused(nil), 0
 	for i, a := range answers {
+		var ns notSent
 		switch {
 		case a == nil:
+			if errors.As(errs[i], &ns) {
+				unsent++
+			}
 		case a.Refused != nil:
 			why = append(why, a.Refused)
 		default:
@@ -467,7 +486,7 @@ func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uin
 		if err != nil {
 			return 0, err
 		}
-		return 0, refused(why, got, o.need)
+		return 0, notTaken(why, unsent, len(o.held), got, o.need)
 	}
 	o.len, o.acked = end, end
 	if ckpt {
@@ -555,6 +574,8 @@ type fetchLog struct {
 	} `json:"log"`
 	FromSeq  uint64 `json:"from_seq"`
 	MaxBytes uint32 `json:"max_bytes"`
+	// End is the end of what sync takes what the node lacks below as gone.
+	End uint64 `json:"end"`
 }
 
 // own is the owner's Control::Own, with batch if any.
@@ -617,9 +638,9 @@ func (cl *Client) ask(ctx context.Context, node int, body []byte) (*controlResp,
 }
 
 // copies asks every node at once: each one's copy as it answered (nil: no answer, or not one
-// of the stream's), and the request's own refusal (a door's, a token's), said as it is, not as
+// of the stream's), each one's error, and the request's own refusal (a door's, a token's), said as it is, not as
 // nodes that did not answer.
-func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, error) {
+func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, []error, error) {
 	out := make([]*controlResp, len(cl.addrs))
 	errs := make([]error, len(cl.addrs))
 	var wg sync.WaitGroup
@@ -633,10 +654,10 @@ func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, erro
 	wg.Wait()
 	for _, err := range errs {
 		if err != nil && strings.Contains(err.Error(), "forbidden") {
-			return out, err
+			return out, errs, err
 		}
 	}
-	return out, nil
+	return out, errs, nil
 }
 
 // fetched is a batch of the log as a node sent it.
@@ -660,7 +681,7 @@ func (o *Owner) fetch(ctx context.Context, from int, seq uint64, maxBytes uint32
 		return nil, fmt.Errorf("icecore: %d is below the log, which starts at %d", seq, o.log[0][1])
 	}
 	epoch, end := fetchBound(o.log, o.len, seq)
-	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes}
+	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes, End: end}
 	req.Log.Stream, req.Log.Writer, req.Log.Epoch = o.stream, ownerWriter, epoch
 	body, _ := json.Marshal(req)
 	f, err := o.cl.call(ctx, from, kindControl, body)
@@ -811,7 +832,7 @@ const forkBatchBytes = 256 << 10
 func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (*Owner, error) {
 	owned := func(stream string) ([]nodeCopy, error) {
 		req, _ := json.Marshal(map[string]string{"op": "owned", "stream": stream})
-		answers, err := cl.copies(ctx, req)
+		answers, _, err := cl.copies(ctx, req)
 		var cs []nodeCopy
 		for n, a := range answers {
 			if a != nil && a.Refused == nil && fromZero(a.Log) {

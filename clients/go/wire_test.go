@@ -360,6 +360,9 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if err := json.Unmarshal([]byte(g.Responses["cursor"]), &r); err != nil || r.Op != "cursor" || r.Cursor == nil || len(*r.Cursor) != 2 || (*r.Cursor)[0] != cur[0] {
 		t.Errorf("cursor: %+v %v", r, err)
 	}
+	if o := r.Order; len(o) != 1 || o[0] != (latestOrder{9, "w", 1, 2}) {
+		t.Errorf("cursor's order: %+v", o)
+	}
 	r = controlResp{}
 	if err := json.Unmarshal([]byte(g.Responses["no_cursor"]), &r); err != nil || r.Cursor != nil {
 		t.Errorf("no_cursor: %+v %v", r, err)

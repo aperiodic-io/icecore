@@ -165,7 +165,7 @@ impl Store {
         }
         inner.index(&self.reader, lsn, ix, first, e, time);
         inner.settle(&self.db, &self.reader, &id.log, lsn, || Some(b.clone()));
-        inner.advance_contiguous(&self.watchers);
+        inner.advance_contiguous(&self.watchers, Some((lsn, b)));
     }
 
     /// The append time the log gave the record at `lsn`: what retention by age, a seek by time
@@ -223,7 +223,7 @@ impl Store {
         inner.index(&self.reader, lsn, ix, first, e, time);
         // as any batch that becomes durable: its log may have been deleted since `replaceable`
         inner.settle(&self.db, &self.reader, &b.id.log, lsn, || Some(b.clone()));
-        inner.advance_contiguous(&self.watchers);
+        inner.advance_contiguous(&self.watchers, None);
     }
 
     pub fn mark_failed(&self, id: &BatchId) {

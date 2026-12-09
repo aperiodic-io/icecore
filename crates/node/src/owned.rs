@@ -443,6 +443,22 @@ impl Copies {
         Ok(Some(r.map(|x| (x, c))))
     }
 
+    /// The stream given up: its copy keeps its fence alone, stored before this returns
+    /// (`LocalNode::released`). Unless `wait`, none if that would wait on the disk (`update`):
+    /// most streams given up are no owned stream's, and store nothing.
+    pub fn forget(&self, stream: &str, wait: bool) -> Result<Option<()>> {
+        let f = |c: &mut Copy| {
+            let fence = Copy {
+                fence: c.fence,
+                ..Default::default()
+            };
+            Ok(std::mem::replace(c, fence) != *c)
+        };
+        Ok(self
+            .update(stream, f, |&changed| changed, |_| (), wait)?
+            .map(|_| ()))
+    }
+
     /// `Copy::promise` of the stream's copy, stored before it returns: the copy handed over.
     pub fn promise(&self, stream: &str, epoch: u64, floor: u64) -> Result<Result<Copy, Refused>> {
         Ok(self
@@ -779,6 +795,36 @@ mod props_owned {
             d[at..].copy_from_slice(&sum.to_le_bytes());
             assert_eq!(Copy::decode(&d), None, "count {n}");
         }
+    }
+
+    /// Why: a node that gave the stream up says it holds none of it, and a superseded
+    /// owner stays fenced (crates/models/src/owned.rs, OwnedLists rule `release_forgets`).
+    #[test]
+    fn a_copy_given_up_keeps_its_fence_alone_through_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let c = Copies::open_dir(dir.path()).unwrap();
+            let told = (&[(1, 0), (3, 2)][..], 4, Some(1), 3);
+            let keeps = (|_| true, |_| true);
+            assert!(
+                c.accept_now("s", 3, told, 0, true, keeps, |_| ())
+                    .unwrap()
+                    .is_ok()
+            );
+            assert_eq!(c.forget("s", false).unwrap(), None, "it waits on the disk");
+            assert_eq!(c.forget("s", true).unwrap(), Some(()));
+            assert_eq!(
+                c.forget("s", false).unwrap(),
+                Some(()),
+                "nothing more to store"
+            );
+        }
+        let c = Copies::open_dir(dir.path()).unwrap();
+        let fence = Copy {
+            fence: 3,
+            ..Default::default()
+        };
+        assert_eq!(c.get("s").unwrap(), fence);
     }
 
     /// Why: an owner counts the promise and the log a node took; a restart must not hand

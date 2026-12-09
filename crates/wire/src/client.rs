@@ -414,7 +414,10 @@ impl MeshClient {
     /// included: for a caller that passes the answer on (`gateway`). An error is a node that
     /// did not answer (`Link::ask`).
     pub async fn raw(&self, node: usize, kind: Kind, body: Bytes) -> Result<Frame> {
-        let c = self.link(node).await?;
+        let c = self
+            .link(node)
+            .await
+            .map_err(|e| anyhow::Error::new(NotSent(e)))?;
         // (a request's bytes: an answer's size is not known here)
         let t = crate::rpc::deadline(self.rpc_timeout, body.len());
         let link = self.links.read()[node].clone();
@@ -737,6 +740,24 @@ impl MeshClient {
 
 /// An append the cluster refused (`AckStatus::Conflict`, `Rejected`): nothing of it is
 /// stored, where any other failed append may be (its outcome is not known).
+/// A request's error when the node could not be dialled: it was sent nothing (`raw`; found
+/// with `e.downcast_ref::<NotSent>()`), unlike one sent and not answered, which it may have
+/// applied. It says the dial's error as it was.
+#[derive(Debug)]
+pub struct NotSent(pub anyhow::Error);
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NotSent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[derive(Debug)]
 pub struct Refused(pub crate::proto::Ack);
 
@@ -1033,7 +1054,12 @@ mod props {
                             let cursor = (stream == "s").then(|| vec![("w".into(), 1, 7)]);
                             (
                                 Kind::ControlResp,
-                                ControlResp::Cursor { cursor }.encode().unwrap(),
+                                ControlResp::Cursor {
+                                    order: vec![],
+                                    cursor,
+                                }
+                                .encode()
+                                .unwrap(),
                             )
                         }
                     };
@@ -2279,7 +2305,11 @@ mod model_nodes {
             dedup: Some((60_000, 7)),
         };
         let live = node(says).await;
-        let wrong = node(ControlResp::Cursor { cursor: None }).await;
+        let wrong = node(ControlResp::Cursor {
+            order: vec![],
+            cursor: None,
+        })
+        .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
         // (from 0: the dead node, the wrong one, then the one that says: index 2, and the
         // other node learned as index 3)
@@ -2291,5 +2321,25 @@ mod model_nodes {
         assert_eq!(c.nodes_of("s", 2).await.unwrap(), [(2, 4), (3, 5)]);
         let none = MeshClient::new(vec![dead], String::new()).unwrap();
         assert!(none.nodes_and_dedup("s", 0).await.is_err());
+    }
+
+    /// Why: a request to a node that could not be dialled was sent nothing (`NotSent`, which
+    /// an owner's append counts with the refusers: `not_taken`); one the node was sent and
+    /// answered is not.
+    #[tokio::test]
+    async fn a_request_a_node_could_not_be_dialled_for_is_not_sent() {
+        let dead: Addr = "tcp://127.0.0.1:1".parse().unwrap();
+        let live = node(ControlResp::Cursor {
+            order: vec![],
+            cursor: None,
+        })
+        .await;
+        let c = MeshClient::new(vec![dead, live], String::new()).unwrap();
+        let q = Control::Stored { prefix: "s".into() };
+        let e = c.control(0, &q).await.unwrap_err();
+        assert!(e.downcast_ref::<NotSent>().is_some(), "{e:#}");
+        // (said as the dial's error was: a caller that reads the message reads the same)
+        assert!(e.to_string().contains("connect to"), "{e:#}");
+        assert!(c.control(1, &q).await.is_ok());
     }
 }

@@ -162,10 +162,17 @@ impl LocalNode {
 
     /// A reader group's committed position in a stream, if it has one.
     pub fn position(&self, group: &str, stream: &str) -> Option<Cursor> {
+        self.position_ordered(group, stream).map(|(_, c)| c)
+    }
+
+    /// `position`, with the order the node keeps its record by (`apply_compacted`'s): a client
+    /// keeps the newest of several nodes' by it (`ControlResp::Cursor`'s `order`).
+    pub fn position_ordered(&self, group: &str, stream: &str) -> Option<(Order, Cursor)> {
         let g = self.compact.lock();
-        let (_, _, p) = g.get(POSITIONS)?.get(&position_key(group, stream))?;
+        let (order, _, p) = g.get(POSITIONS)?.get(&position_key(group, stream))?;
         let entries: Vec<(String, u64, u64)> = serde_json::from_slice(p).ok()?;
-        Some(
+        Some((
+            order.clone(),
             entries
                 .into_iter()
                 .map(|(writer, epoch, s)| {
@@ -179,7 +186,7 @@ impl LocalNode {
                     )
                 })
                 .collect(),
-        )
+        ))
     }
 
     /// A compacted stream's newest value of every key, by key.

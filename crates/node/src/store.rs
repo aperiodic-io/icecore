@@ -376,11 +376,28 @@ struct Inner {
 /// before its read, which takes the store's lock, is woken by any change after that read).
 type Watchers = HashMap<String, Watched>;
 
-/// A stream's feeds: those of it alone (`Store::watch`, counted) and the feeds of several
-/// streams it is a member of (`Store::watch_many`).
+/// Capacity of a watched stream's direct-multicast broadcast ring (`Watched::live`).
+/// A caught-up single-stream feed (`cursor_feed`) receives newly contiguous batches straight
+/// from `Store::mark_durable` without re-locking `Store::inner` or reading the tail cache; a
+/// slow subscriber that falls further behind gets `RecvError::Lagged` and catches up from
+/// `Store` without blocking ingest.
+pub const LIVE_BROADCAST_CAP: usize = 256;
+
+/// A newly contiguous batch multicast directly to caught-up single-stream feeds (`Watch::live`).
+#[derive(Clone, Debug)]
+pub struct LiveBatch {
+    pub log: LogId,
+    pub first_seq: u64,
+    pub end_seq: u64,
+    pub bytes: bytes::Bytes,
+}
+
+/// A stream's feeds: those of it alone (`Store::watch`, counted, and their ring while there
+/// are any) and the feeds of several streams it is a member of (`Store::watch_many`).
 #[derive(Default)]
 struct Watched {
     notify: Arc<tokio::sync::Notify>,
+    live: Option<tokio::sync::broadcast::Sender<LiveBatch>>,
     feeds: usize,
     many: Vec<Arc<ManyWake>>,
 }
@@ -390,6 +407,18 @@ impl Watched {
     /// member of, with the stream marked ready there.
     fn fire(&self, stream: &str) {
         self.notify.notify_waiters();
+        for m in &self.many {
+            m.ready(stream);
+        }
+    }
+
+    /// Multicasts a newly contiguous batch directly to caught-up single-stream feeds, and marks
+    /// multi-stream feeds ready. Does not fire `notify`, so caught-up feeds stay on `live`
+    /// without re-reading `Store`.
+    fn push(&self, stream: &str, batch: LiveBatch) {
+        if let Some(live) = &self.live {
+            let _ = live.send(batch);
+        }
         for m in &self.many {
             m.ready(stream);
         }
@@ -1025,6 +1054,7 @@ pub struct Watch<'a> {
     store: &'a Store,
     stream: String,
     pub notify: Arc<tokio::sync::Notify>,
+    pub live: tokio::sync::broadcast::Receiver<LiveBatch>,
 }
 
 impl Drop for Watch<'_> {
@@ -1035,8 +1065,11 @@ impl Drop for Watch<'_> {
         // saw the other's)
         if let Some(w) = g.get_mut(&self.stream) {
             w.feeds -= 1;
-            if w.feeds == 0 && w.many.is_empty() {
-                g.remove(&self.stream);
+            if w.feeds == 0 {
+                w.live = None;
+                if w.many.is_empty() {
+                    g.remove(&self.stream);
+                }
             }
         }
     }
@@ -1155,10 +1188,14 @@ impl Store {
         let w = g.entry(stream.into()).or_default();
         w.feeds += 1;
         let notify = w.notify.clone();
+        let live = (w.live)
+            .get_or_insert_with(|| tokio::sync::broadcast::channel(LIVE_BROADCAST_CAP).0)
+            .subscribe();
         Watch {
             store: self,
             stream: stream.into(),
             notify,
+            live,
         }
     }
 
@@ -1414,7 +1451,7 @@ impl Store {
             inner.order.insert(lsn, (ix, len, m.first_seq));
             new.push(lsn);
         }
-        inner.advance_contiguous(&self.watchers);
+        inner.advance_contiguous(&self.watchers, None);
         let c = inner.contiguous;
         inner.copied.extend(new.into_iter().filter(|&l| l >= c));
     }

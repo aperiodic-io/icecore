@@ -455,7 +455,10 @@ class Icecore:
     def writer(self, stream: str, writer: str | None = None, epoch: int | None = None) -> Writer:
         """A writer of `stream` that encodes its events itself and sends what each adds to
         what its writer log holds: see `Writer`. `writer` and `epoch` name the log (a random
-        name and now, in nanoseconds; an epoch of 0 is one like any other)."""
+        name and now, in nanoseconds; an epoch of 0 is one like any other). Two writers never
+        share a writer and epoch. A writer resumed at an `epoch` saved before must send an
+        event whose outcome was unknown again with the same bytes, or take a new epoch: other
+        bytes at the same sequence are a conflict, and the nodes may keep either."""
         epoch = time.time_ns() if epoch is None else epoch
         return Writer(self, stream, writer or f"sdk-{uuid.uuid4().hex[:16]}", epoch)
 

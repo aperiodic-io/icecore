@@ -207,6 +207,11 @@ enum Job {
     Scrub(bool),
 }
 
+tokio::task_local! {
+    /// Set while a task polls a frame's first poll under `Wal::held` (`Wal::is_held`).
+    static HELD: ();
+}
+
 #[derive(Clone)]
 pub struct Wal {
     tx: mpsc::Sender<Req>,
@@ -380,12 +385,13 @@ impl Wal {
                 meta(&batch, replaces, stamp(&self.stats)),
                 batch.bytes.clone(),
             )];
-            if !log.rolls(&item) {
+            // (a slow step, a roll or a sync, goes to the thread: the WalGate model's `Rolls`)
+            if !log.rolls(&item) && !log.would_sync(&item) {
                 drop(gate);
                 let _ = done.send(self.write(log, &item));
                 return Ok(rx);
             }
-            **g = true; // the WAL thread rolls; the batches after this one queue behind it
+            **g = true; // the WAL thread rolls or syncs; the batches after this one queue behind it
         }
         self.tx
             .send(Req::Append {
@@ -412,6 +418,13 @@ impl Wal {
         Hold(self)
     }
 
+    /// Whether the calling task is in `Wal::held`'s first poll (a frame's batches submitting
+    /// as one group): its own, not another task's (`Node::replicate_to` coalesces the frame's
+    /// replicates then).
+    pub fn is_held(&self) -> bool {
+        HELD.try_with(|_| ()).is_ok()
+    }
+
     /// `f`'s first poll under a hold scope: the batches it submits then are one group, and the
     /// rest of `f` runs without one (a frame of appends or replicates: each submits before its
     /// first wait).
@@ -419,7 +432,10 @@ impl Wal {
         let mut f = std::pin::pin!(f);
         let first = {
             let _h = self.hold();
-            futures::poll!(f.as_mut())
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(HELD.sync_scope((), || f.as_mut().poll(cx)))
+            })
+            .await
         };
         match first {
             std::task::Poll::Ready(v) => v,
@@ -467,9 +483,9 @@ impl Wal {
         let items: Vec<(Meta, bytes::Bytes)> = (stash.iter())
             .map(|(b, replaces, _)| (meta(b, *replaces, t), b.bytes.clone()))
             .collect();
-        if log.rolls(&items) {
+        if log.rolls(&items) || log.would_sync(&items) {
             drop(log);
-            *gated = true; // the WAL thread rolls; what comes after queues behind the stash
+            *gated = true; // the WAL thread rolls or syncs; what comes after queues behind the stash
             return queue(stash);
         }
         match self.write(log, &items) {
@@ -486,10 +502,9 @@ impl Wal {
         }
     }
 
-    /// Write caching: appends a batch that does not roll on the calling thread, and wakes the WAL
-    /// thread only when the flush deadline moves (the first unsynced write, or `flush_bytes`
-    /// crossed). Limitation: past twice `flush_bytes` unsynced the append syncs here, on the caller
-    /// (an fsync of at most that much); queue it too if p99 shows it.
+    /// Write caching: appends a batch that neither rolls nor crosses twice `flush_bytes` on the
+    /// calling thread, and wakes the WAL thread only when the flush deadline moves (the first
+    /// unsynced write, or `flush_bytes` crossed).
     fn write(
         &self,
         mut log: MutexGuard<'_, icecore_storage::Log>,
@@ -1141,6 +1156,38 @@ mod model_hold {
 mod tests {
     use super::*;
     use crate::proto::{LogId, decode_record_key};
+
+    /// Why: a batch `submit` takes is one its caller has admitted (`inflight_bytes` holds its
+    /// bytes until the ack, docs/MEMORY.md) and may have claimed dedup ids for: refused here, the
+    /// node fences (`begin_local`). However long the disk stalls, every batch queues and commits,
+    /// in order; the queue's bound is `inflight_bytes`, in bytes, not a count here.
+    #[tokio::test]
+    async fn a_stalled_disk_queues_every_admitted_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = Arc::new(std::sync::Mutex::new(()));
+        let mut c = Config::new(dir.path());
+        c.failpoints.hold_data_sync = Some(sync.clone());
+        let wal = Wal::open(c).unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let held = sync.lock().unwrap();
+        let rxs: Vec<_> = (0..70_000)
+            .map(|seq| {
+                let b = Batch::parse(Batch::encode(&log, seq, &[(1, b"e")]).unwrap()).unwrap();
+                wal.submit(b).unwrap()
+            })
+            .collect();
+        drop(held);
+        let mut last = None;
+        for rx in rxs {
+            let lsn = Wal::durable(rx).await.unwrap();
+            assert!(last < Some(lsn), "in submit order");
+            last = Some(lsn);
+        }
+    }
 
     #[tokio::test]
     async fn only_a_replacement_is_logged_with_a_replacing_key() {
@@ -2348,6 +2395,92 @@ mod props_steps {
         assert!(wal.fatal.load(Ordering::Acquire), "not fenced");
         assert!(wal.sync().await.is_err(), "a second sync retried the fsync");
         assert!(wal.append(at(1, 64)).await.is_err(), "appended after it");
+    }
+
+    /// Why: a frame's stash that crosses twice `flush_bytes` is queued to the WAL thread at its
+    /// hold's end (`Wal::drain`), not synced on the caller under the log's lock, with the gate
+    /// down as it is when nothing else is queued (the test above reaches `drain` gated).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_held_frame_past_twice_flush_bytes_queues_off_caller_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let wal = wal(dir.path(), |c| {
+            (c.flush_delay_ms, c.flush_bytes) = (60_000, 256);
+            c.failpoints.hold_data_sync = Some(hold.clone());
+        });
+        let held = hold.lock().unwrap();
+        let w = wal.clone();
+        let rx = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _h = w.hold();
+                w.submit(at(0, 1024)).unwrap()
+            }),
+        )
+        .await
+        .expect("drain blocked the caller thread in fdatasync")
+        .unwrap();
+        drop(held);
+        assert_eq!(Wal::durable(rx).await.unwrap(), 0);
+    }
+
+    /// Why: a frame's replicates coalesce while its own first poll holds the WAL
+    /// (`Node::replicate_to` reads `is_held`); a node-wide flag deferred every other task's
+    /// replicates too while any frame was polled (on a multi-thread runtime: no inline send,
+    /// one sender per peer), so the hold is the polling task's alone, and ends with the poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_frame_being_polled_sees_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal(dir.path(), |c| c.flush_delay_ms = 100);
+        let (mine, other) = wal
+            .held(async {
+                let other = std::thread::scope(|s| s.spawn(|| wal.is_held()).join().unwrap());
+                (wal.is_held(), other)
+            })
+            .await;
+        assert!(mine, "the frame's own poll does not see its hold");
+        assert!(!other, "another thread sees a hold it is not in");
+        assert!(!wal.is_held(), "the hold outlived its poll");
+    }
+
+    /// Why: under write caching, an append (single or held frame) that crosses `2 * flush_bytes`
+    /// must queue to the WAL thread rather than calling `sync_active()` synchronously on the
+    /// Tokio runtime thread while holding `log.lock()`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_write_caching_append_past_twice_flush_bytes_queues_off_caller_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        let wal = wal(dir.path(), |c| {
+            (c.flush_delay_ms, c.flush_bytes) = (60_000, 256);
+            c.failpoints.hold_data_sync = Some(hold.clone());
+        });
+        let held = hold.lock().unwrap();
+        // Single submit path (`submit_as`)
+        let w = wal.clone();
+        let rx0 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || w.submit(at(0, 1024)).unwrap()),
+        )
+        .await
+        .expect("submit_as blocked caller thread in fdatasync")
+        .unwrap();
+        // Held frame path (`drain`)
+        let w = wal.clone();
+        let rx1 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _h = w.hold();
+                w.submit(at(1, 1024)).unwrap()
+            }),
+        )
+        .await
+        .expect("drain blocked caller thread in fdatasync")
+        .unwrap();
+        drop(held);
+        assert_eq!(Wal::durable(rx0).await.unwrap(), 0);
+        assert_eq!(Wal::durable(rx1).await.unwrap(), 1);
     }
 }
 

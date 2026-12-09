@@ -936,7 +936,7 @@ impl Uploader {
         // (an earlier change's rule, `look_first`: what the store holds is taken before anything is put, at
         // the first pass after a start above all: a node behind it puts none of what it holds)
         if sweep {
-            self.adopt(node, &mut p.doomed, &self.prefix).await?;
+            self.adopt(node, &mut p.doomed, &self.prefix, true).await?;
             // (and every log the node holds: what was appended before a restart and not put
             // waits in no dirty set)
             let held = node.store.frontiers(None).into_iter().map(|f| f.log);
@@ -1308,12 +1308,15 @@ impl Uploader {
     /// archive's (`Dest::sweep`), and this look takes the tier streams' chunks alone.
     ///
     /// `within`: the prefix looked at, all the store's or a scope's (a cold read's or a
-    /// delete's).
+    /// delete's). `pass`: the look is a pass's, whose compaction failing fails it; any other
+    /// look (a read's or a delete's, of a scope or of everything at a first cold read) has
+    /// what it came for once the packs are taken.
     pub async fn adopt(
         &self,
         node: &LocalNode,
         doomed: &mut Vec<(Instant, Path)>,
         within: &Path,
+        pass: bool,
     ) -> Result<()> {
         let alone = node.alone();
         let all = self.list_objects(within).await?;
@@ -1345,11 +1348,11 @@ impl Uploader {
                     self.moved(self, node.store.db(), &packs, moved).await?;
                     doomed.append(&mut packs.doomed);
                 }
-                // a scope's look (a delete's, `epochs`, or a cold read's) has what it came
-                // for once the packs are taken: a compaction that failed (a torn rewrite) moves
+                // a look not a pass's (a delete's, `epochs`, or a cold read's, `adopted`'s of
+                // everything included) has what it came for once the packs are taken: a compaction that failed (a torn rewrite) moves
                 // nothing and dooms no pack, as a pass that fails, and the next pass compacts
                 // again (the Tiered model's Delete and Read never compact)
-                Err(e) if within != &self.prefix => {
+                Err(e) if !pass => {
                     tracing::warn!("object store: compacting {within}: {e:#}; the next pass will")
                 }
                 Err(e) => return Err(e),
@@ -1373,7 +1376,7 @@ impl Uploader {
         if !self.adopted.load(Relaxed) {
             let mut p = self.pass.lock().await;
             if !self.adopted.load(Relaxed) {
-                self.adopt(node, &mut p.doomed, &self.prefix).await?;
+                self.adopt(node, &mut p.doomed, &self.prefix, false).await?;
             }
         }
         Ok(())
@@ -1417,7 +1420,7 @@ impl Uploader {
                 looked = true;
                 let within = self.prefix.clone().join(scope(&log.stream));
                 let mut p = self.pass.lock().await;
-                self.adopt(node, &mut p.doomed, &within).await?;
+                self.adopt(node, &mut p.doomed, &within, false).await?;
                 continue;
             }
             #[cfg(any(test, feature = "test-util"))]
@@ -1499,7 +1502,7 @@ impl Uploader {
     /// above it, to be read again.
     pub async fn epochs(&self, node: &LocalNode, stream: &str) -> Result<Vec<u64>> {
         let within = self.prefix.clone().join(scope(stream));
-        self.adopt(node, &mut self.pass.lock().await.doomed, &within)
+        self.adopt(node, &mut self.pass.lock().await.doomed, &within, false)
             .await?;
         let logs = node.store.db().remote_logs(&of_stream(stream));
         let mut epochs: Vec<u64> = (logs.map_err(anyhow::Error::msg)?.into_iter())
@@ -3229,7 +3232,7 @@ mod props_tier {
         assert_eq!(files(store.path()).len(), 2);
         u.faults.lock().tear = true;
         let mut doomed = vec![];
-        assert!(u.adopt(&node, &mut doomed, &u.prefix).await.is_err());
+        assert!(u.adopt(&node, &mut doomed, &u.prefix, true).await.is_err());
         assert!(doomed.is_empty());
     }
 
@@ -4469,6 +4472,27 @@ mod model_tier_reads {
             Pass(false),
             Tear,
             Delete(0),
+        ];
+        run(ops).unwrap();
+    }
+
+    /// The case test-community found on main (seed `016412c5...` in
+    /// proptest-regressions/tier.txt, shrunk): a node replaced empty, alone, looks at all the
+    /// store holds at its first cold read (`adopted`), and that look compacts; a torn rewrite
+    /// failed the read ("did not answer; try again") with the store up. The Tiered model's
+    /// Read never compacts: a read has what it came for once the packs are taken.
+    #[test]
+    fn a_first_cold_read_after_a_replace_is_not_failed_by_a_torn_compaction() {
+        use Op::*;
+        let ops = vec![
+            Append(0, 1),
+            Append(1, 1),
+            Append(0, 1),
+            Replace,
+            Pass(true),
+            Replace,
+            Tear,
+            Read(0),
         ];
         run(ops).unwrap();
     }

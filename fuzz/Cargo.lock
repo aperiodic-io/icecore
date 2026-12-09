@@ -703,6 +703,7 @@ dependencies = [
  "icecore-wire",
  "serde_json",
  "tokio",
+ "tracing",
  "xxhash-rust",
 ]
 

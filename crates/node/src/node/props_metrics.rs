@@ -180,6 +180,34 @@ proptest! {
     }
 }
 
+/// Why: a group reopens from several nodes' positions and keeps the newest by the order each
+/// node keeps its record by (the client's `newest_position`, the Resume model's
+/// `quorum_read`): a node answers a position with that order, the newest commit's, and a
+/// group with none with neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    write(&node, "named", 3).await;
+    let ask = |group: &str| Control::Position {
+        group: group.into(),
+        stream: "named".into(),
+    };
+    let answer = async |group: &str| match node.control(ask(group), Ident::Client).await {
+        Ok(ControlResp::Cursor { cursor, order }) => (cursor, order),
+        r => panic!("{r:?}"),
+    };
+    for at in [1, 2] {
+        commit(&node, "g", "named", at).await;
+        let kept = node.compact.lock()[POSITIONS][&position_key("g", "named")]
+            .0
+            .clone();
+        let want = (Some(vec![("w".to_string(), 1, at)]), vec![kept]);
+        assert_eq!(answer("g").await, want);
+    }
+    assert_eq!(answer("h").await, (None, vec![]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle_stream() {
     // Why: `/metrics` is read every few seconds. Its size must not grow with the sessions,
@@ -233,6 +261,16 @@ fn a_path_gone_since_it_was_listed_holds_nothing_and_has_no_volume() {
     let gone = std::path::Path::new("/nonexistent/icecore");
     assert_eq!(du(gone), 0);
     assert_eq!(volume(gone), None);
+}
+
+/// Why (found by the Jepsen suite, jepsen/README.md): a filesystem with no statfs (LazyFS
+/// 0.3.0, some FUSE ones) reports a volume of 0 blocks; taken as 0 bytes free it closed the
+/// write gate for good. A volume of no size is not known (the gate's disk half then open).
+#[test]
+fn a_volume_of_no_size_is_not_known() {
+    assert_eq!(volume_of(0, 0, 4096), None);
+    assert_eq!(volume_of(0, 10, 4096), Some((0, 40960)));
+    assert_eq!(volume_of(3, 10, 512), Some((1536, 5120)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

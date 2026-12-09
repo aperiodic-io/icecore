@@ -85,7 +85,8 @@ impl Error {
     }
 
     /// A node's refusal of an owner (`owned::Owner`, `Client::own`): fenced by a newer one, or
-    /// the stream deleted below its epoch.
+    /// the stream deleted below its epoch. An append is told so only when no node may hold it
+    /// (`Owner::append`): else its outcome is unknown, and this is None.
     pub fn refused(&self) -> Option<&Refused> {
         self.downcast_ref()
     }
@@ -199,21 +200,37 @@ const _: () = assert!(
 /// that changed meanwhile moved the stream, and its old nodes pass requests on by then.
 const NODES_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Where a producer sends: the stream's first node as the cluster has it (index, id), so an
-/// append is taken there and not passed on, and a stream's producers still meet one dedup
-/// index. Nodes that do not say (an older version, where every node holds every stream):
-/// the node a hash of the name gives, of no known id.
-fn home(its: anyhow::Result<Vec<(usize, u32)>>, hashed: usize) -> (usize, u32) {
-    (its.ok().and_then(|its| its.first().copied())).unwrap_or((hashed, u32::MAX))
+/// Where a producer sends: one of the stream's nodes as the cluster has it (index, id), so an
+/// append is taken there and not passed on: its first, so that a stream's producers meet one
+/// dedup index; or, with no dedup window (`spread`: the stream and writer), the one a hash of
+/// both gives (the Go SDK's), so that one node does not take every writer's appends. Nodes
+/// that do not say (an older version, where every node holds every stream): the node a hash
+/// of the name gives, of no known id.
+fn home(
+    its: anyhow::Result<Vec<(usize, u32)>>,
+    hashed: usize,
+    spread: Option<(&str, &str)>,
+) -> (usize, u32) {
+    let pick = |its: Vec<(usize, u32)>| match (spread, its.len()) {
+        (_, 0) => None,
+        (Some((stream, writer)), n) => {
+            let key = format!("{stream}\0{writer}");
+            Some(its[(xxhash_rust::xxh3::xxh3_64(key.as_bytes()) % n as u64) as usize])
+        }
+        _ => Some(its[0]),
+    };
+    (its.ok().and_then(pick)).unwrap_or((hashed, u32::MAX))
 }
 
-/// The nodes an append is hedged among (`MeshClient::append_to`): the stream's, in their
-/// order, or every node from `hashed` on if the cluster does not say. A twin at a node that
-/// does not hold the stream is passed on to the slow ones it was sent for.
-fn tries(its: &[(usize, u32)], hashed: usize, n: usize) -> Arc<[usize]> {
+/// The nodes an append is hedged among (`MeshClient::append_to`, which tries them in order):
+/// the stream's, from `start` (the producer's home) on if it is one of them, else in their
+/// order; or every node from `start` on if the cluster does not say. A twin at a node that does
+/// not hold the stream is passed on to the slow ones it was sent for.
+fn tries(its: &[(usize, u32)], start: usize, n: usize) -> Arc<[usize]> {
+    let at = its.iter().position(|m| m.0 == start).unwrap_or(0);
     match its.is_empty() {
-        true => (0..n).map(|i| (hashed + i) % n).collect(),
-        false => its.iter().map(|m| m.0).collect(),
+        true => (0..n).map(|i| (start + i) % n).collect(),
+        false => its[at..].iter().chain(&its[..at]).map(|m| m.0).collect(),
     }
 }
 
@@ -261,6 +278,31 @@ pub type LatestAnswer = (Vec<(Vec<u8>, Vec<u8>)>, Vec<LatestOrder>, u64);
 /// A compacted value's order on its node, newest last: (time, writer, epoch, seq).
 pub type LatestOrder = (u64, String, u64, u64);
 
+/// A node's answer to `Control::Position`: the group's position, and its record's order (one,
+/// or none: no position, or a node of peer protocol 7).
+pub type PositionAnswer = (Option<proto::WireCursor>, Vec<LatestOrder>);
+
+/// The newest of nodes' answers to `Control::Position`, each with its node's place in the order
+/// asked (the Resume model's `quorum_read`): by the order its node keeps its record by
+/// (`apply_compacted`) when every answer that holds a position says it, of equals the first
+/// asked's. An order says only that its node is of peer protocol 8, not that its record is
+/// newer than one a node of 7 answers without it (a node just restarted into 8 is the one
+/// behind): with such an answer among them, the first asked's is taken (the stream's
+/// preferred node's, the one answer a reopen took before). An answer of no position says
+/// nothing of the others.
+fn newest_position(answers: Vec<(usize, PositionAnswer)>) -> PositionAnswer {
+    let mut held: Vec<_> = answers.into_iter().filter(|a| a.1.0.is_some()).collect();
+    held.sort_by_key(|a| a.0);
+    let keyed = held.iter().all(|a| !a.1.1.is_empty());
+    let newest = held
+        .into_iter()
+        .reduce(|a, b| match keyed && b.1.1 > a.1.1 {
+            true => b,
+            false => a,
+        });
+    newest.map(|(_, a)| a).unwrap_or_default()
+}
+
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
 /// or all `n` the client has if the cluster's nodes do not say which they are.
 fn readers(its: anyhow::Result<Vec<(usize, u32)>>, n: usize, last: usize) -> Vec<usize> {
@@ -274,6 +316,9 @@ fn readers(its: anyhow::Result<Vec<(usize, u32)>>, n: usize, last: usize) -> Vec
 #[derive(Clone)]
 pub struct Client {
     mc: Arc<MeshClient>,
+    /// The nodes it was given (`connect`), the first of `mc`'s: a reopen reads these
+    /// (`position`), not every node it learned since.
+    given: usize,
 }
 
 /// Where a new consumer starts.
@@ -307,6 +352,7 @@ impl Client {
             .map(|a| a.as_ref().parse())
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Client {
+            given: addrs.len(),
             mc: MeshClient::new(addrs, token.into())?,
         })
     }
@@ -397,7 +443,11 @@ impl Client {
     /// A producer of the writer log `(writer, epoch)` of `stream` whose next event takes
     /// sequence `next_seq`: for a caller that keeps the log's identity itself (the HTTP door
     /// sends a client's event under the client's key). Its batches are those of any producer
-    /// sent the same events: a retry of them is a duplicate.
+    /// sent the same events: a retry of them is a duplicate. A caller that resumes at an
+    /// `(epoch, next_seq)` it saved must send a batch whose outcome was unknown again with the
+    /// same events, or resume in a new epoch: other events under the same identity are a
+    /// conflict, and the nodes may keep either one (docs/ARCHITECTURE.md, Guarantees).
+    /// Two producers never share a writer and epoch.
     pub fn producer_at(&self, stream: &str, writer: &str, epoch: u64, next_seq: u64) -> Producer {
         Producer {
             client: self.clone(),
@@ -471,23 +521,61 @@ impl Client {
             Start::Beginning => return Ok(Cursor::new()),
             Start::End => return self.end_(stream).await,
             Start::Time(t) => at(t),
-            Start::Committed { or } => {
-                let q = Control::Position {
-                    group: group.into(),
-                    stream: stream.into(),
-                };
-                match self.control(self.preferred(stream), &q).await?.1 {
-                    ControlResp::Cursor { cursor: Some(w) } => {
-                        return Ok(cursor_from_wire(w, stream));
-                    }
-                    _ => return Box::pin(self.resolve(stream, group, *or)).await,
-                }
-            }
+            Start::Committed { or } => match self.position_(group, stream).await?.0 {
+                Some(w) => return Ok(cursor_from_wire(w, stream)),
+                None => return Box::pin(self.resolve(stream, group, *or)).await,
+            },
         };
         match self.control(self.preferred(stream), &c).await?.1 {
-            ControlResp::Cursor { cursor: Some(w) } => Ok(cursor_from_wire(w, stream)),
+            ControlResp::Cursor {
+                cursor: Some(w), ..
+            } => Ok(cursor_from_wire(w, stream)),
             r => bail!("unexpected {r:?}"),
         }
+    }
+
+    /// `group`'s committed position on `stream` (`Start::Committed`), with its record's order
+    /// (`ControlResp::Cursor`'s): what a door that is one node to its clients answers them (the
+    /// gateway's frames door). Read from as many of the nodes this client was given as meet
+    /// every two copies of a commit (`n - 1` of `n`), the newest by `newest_position` (the
+    /// Resume model in crates/models/src/consumers.rs, `quorum_read`): one node, down while a
+    /// commit was acknowledged and not yet repaired, answers an older one, or none. That holds
+    /// when a commit is acknowledged on two nodes (`target_copies` 2 or more, in two failure
+    /// domains; else on its node alone), and when that many answer: with fewer up, the newest
+    /// of those that answer, no worse than one node's (a warning says so).
+    pub async fn position(&self, group: &str, stream: &str) -> Result<PositionAnswer> {
+        self.position_(group, stream).await.map_err(Error)
+    }
+
+    async fn position_(&self, group: &str, stream: &str) -> anyhow::Result<PositionAnswer> {
+        // Limitation: the nodes this client was given, not the cluster's list (nor every node it
+        // learned since: a removed one's address stays a link); given fewer, it reads `n - 1`
+        // of those (a list of the nodes `__positions` is on, if that matters)
+        let (n, start) = (self.given, self.preferred(stream));
+        let nodes = (0..n).map(|i| (start + i) % n).collect();
+        // (meets every two nodes a commit is acknowledged on: `Node::majority`)
+        let need = n - n.min(2) + 1;
+        let c = Control::Position {
+            group: group.into(),
+            stream: stream.into(),
+        };
+        let answers = (self.ask_quorum(nodes, (need, 1), &c, |r| match r {
+            ControlResp::Cursor { cursor, order } => Some((cursor, order)),
+            _ => None,
+        }))
+        .await?;
+        if answers.len() < need {
+            let answered = answers.len();
+            tracing::warn!(
+                stream,
+                group,
+                answered,
+                need,
+                "a reopen read fewer nodes than meet every two copies of a commit: it may \
+                 resume before its last acknowledged commit"
+            );
+        }
+        Ok(newest_position(answers))
     }
 
     /// Stores `cursor` as `group`'s position on `stream`: a reader that reads ahead of what it
@@ -533,7 +621,9 @@ impl Client {
         let (mut end, mut answered, mut last) = (Cursor::new(), 0, None);
         for node in its {
             match self.mc.control(node, &q).await {
-                Ok(ControlResp::Cursor { cursor: Some(w) }) => {
+                Ok(ControlResp::Cursor {
+                    cursor: Some(w), ..
+                }) => {
                     for (log, seq) in cursor_from_wire(w, stream) {
                         let e = end.entry(log).or_insert(0);
                         *e = (*e).max(seq);
@@ -868,37 +958,59 @@ impl Client {
         let c = Control::Latest {
             stream: stream.into(),
         };
-        // the `need` nodes at once, and the next for each that fails
+        let answers = (self.ask_quorum(nodes, (need, need), &c, |r| match r {
+            ControlResp::Latest {
+                entries,
+                order,
+                floor,
+            } => Some((entries, order, floor)),
+            _ => None,
+        }))
+        .await?;
+        Ok(merge_latest(answers.into_iter().map(|(_, a)| a).collect()))
+    }
+
+    /// `c` to the first `need` of `nodes` at once, and to the next for each that fails or
+    /// answers what `take` does not take: the answers `take` took, each with its node's place
+    /// in `nodes`, once `need` have, or once every node was asked, if `least` have.
+    async fn ask_quorum<T>(
+        &self,
+        nodes: Vec<usize>,
+        (need, least): (usize, usize),
+        c: &Control,
+        take: impl Fn(ControlResp) -> Option<T>,
+    ) -> anyhow::Result<Vec<(usize, T)>> {
         let (mut answers, mut last) = (vec![], None);
         let mut asking = tokio::task::JoinSet::new();
-        let mut next = nodes.into_iter();
-        let ask = |asking: &mut tokio::task::JoinSet<_>, node| {
+        let mut next = nodes.into_iter().enumerate();
+        let ask = |asking: &mut tokio::task::JoinSet<_>, (at, node)| {
             let (mc, c) = (self.mc.clone(), c.clone());
-            asking.spawn(async move { mc.control(node, &c).await });
+            asking.spawn(async move { (at, mc.control(node, &c).await) });
         };
-        for node in next.by_ref().take(need) {
-            ask(&mut asking, node);
+        for x in next.by_ref().take(need) {
+            ask(&mut asking, x);
         }
         while let Some(r) = asking.join_next().await {
-            match r.context("a latest ask")? {
-                Ok(ControlResp::Latest {
-                    entries,
-                    order,
-                    floor,
-                }) => answers.push((entries, order, floor)),
-                Ok(r) => last = Some(anyhow::anyhow!("unexpected {r:?}")),
-                Err(e) => last = Some(e),
+            match r.context("an ask")? {
+                (at, Ok(r)) => match take(r) {
+                    Some(t) => answers.push((at, t)),
+                    None => last = Some(anyhow::anyhow!("an unexpected answer to {c:?}")),
+                },
+                (_, Err(e)) => last = Some(e),
             }
             if answers.len() == need {
-                return Ok(merge_latest(answers));
+                return Ok(answers);
             }
             if answers.len() + asking.len() < need
-                && let Some(node) = next.next()
+                && let Some(x) = next.next()
             {
-                ask(&mut asking, node);
+                ask(&mut asking, x);
             }
         }
-        let e = last.unwrap_or_else(|| anyhow::anyhow!("no node of {stream}"));
+        if answers.len() >= least {
+            return Ok(answers);
+        }
+        let e = last.unwrap_or_else(|| anyhow::anyhow!("no node"));
         Err(e).with_context(|| format!("{} of the {need} nodes needed answered", answers.len()))
     }
 }
@@ -1399,15 +1511,20 @@ impl Producer {
             Some(to) => to,
             None => {
                 let hashed = self.client.preferred(&self.log.stream);
-                let its = mc.nodes_of(&self.log.stream, hashed).await;
-                let its_nodes = its.as_deref().unwrap_or_default();
-                self.tries = tries(its_nodes, hashed, mc.node_count());
+                let asked = mc.nodes_and_dedup(&self.log.stream, hashed).await;
+                let spread = matches!(asked, Ok((_, None)));
+                let its = asked.map(|(its, _)| its);
+                let its_nodes = its.as_deref().unwrap_or_default().to_vec();
                 // (two of the stream's nodes, as `end` reads them: not the one of a
                 // cluster of one, for a client given one node of many)
                 if !its_nodes.is_empty() {
                     self.copies = its_nodes.len().min(2) as u8;
                 }
-                home(its, hashed)
+                let log = &self.log;
+                let to = home(its, hashed, spread.then_some((&log.stream, &log.writer)));
+                // (the first attempt is the home: `append_to` tries in this order)
+                self.tries = tries(&its_nodes, to.0, mc.node_count());
+                to
             }
         };
         self.home = Some(to);
@@ -1785,7 +1902,9 @@ impl Consumer {
         };
         let mut whole = None;
         for &n in nodes {
-            let Ok(ControlResp::Cursor { cursor: Some(w) }) = self.client.mc.control(n, &end).await
+            let Ok(ControlResp::Cursor {
+                cursor: Some(w), ..
+            }) = self.client.mc.control(n, &end).await
             else {
                 continue;
             };
@@ -1830,7 +1949,9 @@ impl Consumer {
             time_ms: from,
         };
         let back = match self.client.mc.control(node, &at).await {
-            Ok(ControlResp::Cursor { cursor: Some(w) }) => cursor_from_wire(w, &self.stream),
+            Ok(ControlResp::Cursor {
+                cursor: Some(w), ..
+            }) => cursor_from_wire(w, &self.stream),
             _ => return false,
         };
         // (the consumer's own cursor, a valid one, with the logs it is past in the window set
@@ -2332,6 +2453,7 @@ mod props {
                                 dedup: None,
                             },
                             Control::CursorAt { .. } => ControlResp::Cursor {
+                                order: vec![],
                                 cursor: Some(end.clone()),
                             },
                             Control::Commit { cursor, .. } => {
@@ -2339,6 +2461,7 @@ mod props {
                                 ControlResp::Committed
                             }
                             Control::Position { .. } => ControlResp::Cursor {
+                                order: vec![],
                                 cursor: kept.clone(),
                             },
                             c => panic!("{c:?}"),
@@ -3444,18 +3567,27 @@ mod props {
             }
         }
 
-        /// Why: a producer sends to the stream's first node, so the append costs no hop and a
-        /// stream's producers meet one dedup index; it must notice when that is no longer
-        /// where its appends are taken (the node is down, or the stream moved off it), and
-        /// nodes that do not say where a stream is must be written to as before.
+        /// Why: with a dedup window a producer sends to the stream's first node, so a stream's
+        /// producers meet one dedup index; without one, writer logs spread over the stream's
+        /// nodes by a hash of (stream, writer), the Go SDK's, so one node does not take every
+        /// append (market-data benchmark #4: one node took them all). Either way the append
+        /// costs no hop, it must notice when its home no longer takes its appends (the node
+        /// is down, or the stream moved off it), and nodes that do not say where a stream is
+        /// must be written to as before.
         #[test]
-        fn a_producer_s_home_is_the_stream_s_first_node_until_another_takes_its_appends(
+        fn a_producer_s_home_is_its_writer_s_node_of_the_stream_until_another_takes_its_appends(
             its in prop::collection::vec((0usize..8, 0u32..32), 0..4), hashed in 0usize..8,
-            answered in 0usize..8, holders: u32, says: bool,
+            answered in 0usize..8, holders: u32, says: bool, dedup: bool, writer in "[a-z0-9-]{1,8}",
         ) {
-            let to = home(if says { Ok(its.clone()) } else { Err(anyhow::anyhow!("old")) }, hashed);
+            let says_its = if says { Ok(its.clone()) } else { Err(anyhow::anyhow!("old")) };
+            let to = home(says_its, hashed, (!dedup).then_some(("md.quotes", writer.as_str())));
             match its.first().filter(|_| says) {
-                Some(first) => prop_assert_eq!(to, *first),
+                Some(first) if dedup || its.len() == 1 => prop_assert_eq!(to, *first),
+                Some(_) => {
+                    let key = format!("md.quotes\0{writer}");
+                    let i = xxhash_rust::xxh3::xxh3_64(key.as_bytes()) % its.len() as u64;
+                    prop_assert_eq!(to, its[i as usize]);
+                }
                 None => prop_assert_eq!(to, (hashed, u32::MAX)),
             }
             let elsewhere = answered != to.0;
@@ -3463,18 +3595,30 @@ mod props {
             prop_assert_eq!(moved(to, answered, holders), elsewhere || not_a_holder);
         }
 
-        /// Why: an append and its twins go to the stream's nodes, in their order: a twin
-        /// at a node that does not hold the stream is passed on. Nodes that do not say where
-        /// a stream is are all tried, from the hashed one, as before.
+        /// Why: the Go and Rust SDKs spread a stream's writers over its nodes by one hash, so
+        /// a writer lands on the same node whichever SDK it uses: xxh3 of "stream\0writer",
+        /// as `github.com/zeebo/xxh3`'s `HashString` gives it (8960444985744236579 there).
         #[test]
-        fn an_append_is_hedged_among_the_stream_s_nodes_or_all_if_none_say(
-            its in prop::collection::btree_set(0usize..8, 0..4), n in 1usize..8, hashed in 0usize..8,
+        fn writers_spread_by_the_go_sdk_s_hash(_x in 0..1u8) {
+            prop_assert_eq!(xxhash_rust::xxh3::xxh3_64(b"md.quotes\0shard-3"), 8960444985744236579);
+        }
+
+        /// Why: an append and its twins go to the stream's nodes, from the producer's home
+        /// (`home`: its writer's node of the stream without dedup), then in the stream's
+        /// order: the first attempt is the home, or a spread writer's appends all land on the
+        /// first node, and every ack from there says its home moved. A twin at a node that does
+        /// not hold the stream is passed on. Nodes that do not say where a stream is are all
+        /// tried, from the hashed one, as before.
+        #[test]
+        fn an_append_is_hedged_among_the_stream_s_nodes_from_its_home_or_all_if_none_say(
+            its in prop::collection::btree_set(0usize..8, 0..4), n in 1usize..8, start in 0usize..8,
         ) {
             let its: Vec<(usize, u32)> = its.into_iter().filter(|&i| i < n).map(|i| (i, i as u32)).collect();
-            let order = tries(&its, hashed % n, n);
-            let want: Vec<usize> = match its.is_empty() {
-                true => (0..n).map(|i| (hashed % n + i) % n).collect(),
-                false => its.iter().map(|m| m.0).collect(),
+            let order = tries(&its, start % n, n);
+            let want: Vec<usize> = match its.iter().position(|m| m.0 == start % n) {
+                _ if its.is_empty() => (0..n).map(|i| (start % n + i) % n).collect(),
+                Some(at) => its[at..].iter().chain(&its[..at]).map(|m| m.0).collect(),
+                None => its.iter().map(|m| m.0).collect(),
             };
             prop_assert_eq!(order.to_vec(), want);
         }
@@ -3665,11 +3809,13 @@ mod model_rebuild {
                                     match (time_ms == u64::MAX, back) {
                                         (true, _) if matches!(read, Read::Lacks) => {
                                             json(ControlResp::Cursor {
+                                                order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
                                             })
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
                                             json(ControlResp::Cursor {
+                                                order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 3),
                                                     at("b", 1),
@@ -3678,12 +3824,14 @@ mod model_rebuild {
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
+                                            order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
                                         }),
                                         (false, true) if matches!(read, Read::Timed) => {
                                             let by =
                                                 |w: &str| at(w, (timed_at(w) < time_ms) as u64);
                                             json(ControlResp::Cursor {
+                                                order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
                                             })
                                         }
@@ -3691,6 +3839,7 @@ mod model_rebuild {
                                         (false, _) if time_ms == 0 => panic!("a window from 0"),
                                         (false, true) if matches!(read, Read::Old) => {
                                             json(ControlResp::Cursor {
+                                                order: vec![],
                                                 cursor: Some(vec![
                                                     at("a", 1),
                                                     at("b", 0),
@@ -3699,11 +3848,13 @@ mod model_rebuild {
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
+                                            order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
                                         }),
-                                        (false, false) => {
-                                            json(ControlResp::Cursor { cursor: None })
-                                        }
+                                        (false, false) => json(ControlResp::Cursor {
+                                            order: vec![],
+                                            cursor: None,
+                                        }),
                                     }
                                 }
                                 Control::ReadCursor { cursor, times, .. } => {
@@ -3776,9 +3927,10 @@ mod model_rebuild {
                                             Frame::new(Kind::Batches, f.req_id, out.into())
                                         }
                                         Read::Gone => return,
-                                        Read::Unexpected => {
-                                            json(ControlResp::Cursor { cursor: None })
-                                        }
+                                        Read::Unexpected => json(ControlResp::Cursor {
+                                            order: vec![],
+                                            cursor: None,
+                                        }),
                                         Read::Empty if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
                                         }
@@ -4179,7 +4331,7 @@ mod props_latest {
     }
 
     /// A stand-in node: no list of the stream's nodes (the client asks them all), and
-    /// `answer` to `Latest`.
+    /// `answer` to `Latest`, `Position` and `CursorAt`.
     async fn latest_node(answer: ControlResp) -> String {
         latest_node_after(answer, Duration::ZERO, Default::default()).await
     }
@@ -4208,7 +4360,9 @@ mod props_latest {
                                 crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice(&f.body).unwrap() {
-                                Control::Latest { .. } => {
+                                Control::Latest { .. }
+                                | Control::Position { .. }
+                                | Control::CursorAt { .. } => {
                                     asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     tokio::time::sleep(wait).await;
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
@@ -4375,6 +4529,185 @@ mod props_latest {
         );
         assert_eq!(merge_latest(vec![old.clone(), new.clone()]), old);
         assert_eq!(merge_latest(vec![new.clone(), old]), new);
+    }
+
+    proptest! {
+        /// Why: a reopen keeps the newest of the positions its nodes answer (`newest_position`,
+        /// the Resume model's `quorum_read`) by the order each node keeps its record by, when
+        /// every one that holds a position says it; an order says only that its node is of
+        /// protocol 8, not that its record is newer than one a node of 7 answers without it
+        /// (a node just restarted into 8, behind), so with one of those among them the first
+        /// asked's is taken, as a reopen did before; of equal orders, the first asked's; an
+        /// answer of no position says nothing of the others. Here against a reference that
+        /// takes the same steps in the order asked.
+        #[test]
+        fn a_reopen_keeps_the_newest_position_by_its_order_only_when_every_one_says_it(
+            answers in prop::collection::vec((0u8..3, 0u64..3, 0u64..3), 1..4),
+        ) {
+            // (kind 0: no position; 1: one of protocol 7; 2: one with its order (time, "w", 1, seq))
+            let wire = |(i, &(kind, t, s)): (usize, &(u8, u64, u64))| {
+                let cursor = (kind > 0).then(|| vec![("w".to_string(), i as u64, t * 3 + s)]);
+                let order = if kind == 2 { vec![(t, "w".to_string(), 1, s)] } else { vec![] };
+                (i, (cursor, order))
+            };
+            let asked: Vec<_> = answers.iter().enumerate().map(wire).collect();
+            let held: Vec<_> = asked.iter().filter(|a| a.1.0.is_some()).collect();
+            let keyed = held.iter().all(|a| !a.1.1.is_empty());
+            let mut want: Option<(usize, Option<LatestOrder>)> = None;
+            for (i, (_, order)) in held {
+                let o = order.first().cloned();
+                if want.as_ref().is_none_or(|(_, w)| keyed && o > *w) {
+                    want = Some((*i, o));
+                }
+            }
+            let want = want.map(|(i, _)| asked[i].1.0.clone().unwrap());
+            let mut back = asked.clone();
+            back.reverse();
+            prop_assert_eq!(newest_position(asked).0, want.clone());
+            prop_assert_eq!(newest_position(back).0, want);
+        }
+    }
+
+    /// The answer of a node to `Position`: `seq` of writer "w", the order (`time`, "w", 1, 0)
+    /// when `time` is some.
+    fn at(seq: u64, time: Option<u64>) -> ControlResp {
+        ControlResp::Cursor {
+            cursor: Some(vec![("w".into(), 1, seq)]),
+            order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
+        }
+    }
+
+    /// Why: a consumer opened at a time starts at the cursor its node answers for that time
+    /// (`CursorAt`), and an answer of no cursor fails rather than starting anywhere.
+    #[tokio::test]
+    async fn a_consumer_opened_at_a_time_starts_at_the_cursor_answered_for_it() {
+        let node = latest_node(at(7, None)).await;
+        let client = Client::connect(&[node], "tok").unwrap();
+        let c = client.consumer("s", "g", Start::Time(5)).await.unwrap();
+        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [7]);
+        let node = latest_node(ControlResp::Committed).await;
+        let client = Client::connect(&[node], "tok").unwrap();
+        let e = client
+            .consumer("s", "g", Start::Time(5))
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("unexpected"), "{e:#}");
+    }
+
+    /// Why: a commit is acknowledged on two of three nodes, and the third, just restarted and
+    /// not repaired, answers the position before it (the one-node read Jepsen's cursor
+    /// workload caught, a group resumed at 15 after 18; a late commit stamped after an
+    /// acknowledged one is the ordering rule's, `MC_resume_node_time`, not this read's). A
+    /// group reopens from as many nodes as meet every two (the Resume model,
+    /// `MC_resume_max_merge_one_node`'s fault), wherever the node behind is among them, the
+    /// stream's preferred node too.
+    #[tokio::test]
+    async fn a_group_reopens_at_a_commit_its_preferred_node_missed() {
+        let start = || Start::Committed {
+            or: Box::new(Start::Beginning),
+        };
+        let behind = latest_node(at(15, Some(1))).await;
+        let (a, b) = (
+            latest_node(at(18, Some(2))).await,
+            latest_node(at(18, Some(2))).await,
+        );
+        let nothing = latest_node(ControlResp::Cursor {
+            cursor: None,
+            order: vec![],
+        })
+        .await;
+        for stale in [&behind, &nothing] {
+            for nodes in [[stale, &a, &b], [&a, stale, &b], [&a, &b, stale]] {
+                let client = Client::connect(&nodes, "tok").unwrap();
+                let c = client.consumer("s", "g", start()).await.unwrap();
+                let at = nodes.iter().position(|n| n == &stale);
+                assert_eq!(
+                    c.cursor(),
+                    &cursor_from_wire(vec![("w".into(), 1, 18)], "s"),
+                    "{at:?}"
+                );
+                // (and as a door answers it, with its order: `Client::position`)
+                let want = (Some(vec![("w".into(), 1, 18)]), vec![(2, "w".into(), 1, 0)]);
+                assert_eq!(client.position("g", "s").await.unwrap(), want, "{at:?}");
+            }
+        }
+    }
+
+    /// Why: during an upgrade a node of protocol 7 answers a position without its order, and a
+    /// node just restarted into 8 (the one behind, not yet repaired) answers its older record
+    /// with one: an order cannot rank answers of both. A reopen then takes the stream's
+    /// preferred node's answer, as before, never one by a guess that is worse than it: here
+    /// node A of 8 behind at 15, B and C of 7 at 18, whichever is preferred.
+    #[tokio::test]
+    async fn a_reopen_takes_the_preferred_node_s_answer_while_one_of_them_says_no_order() {
+        let resumed = |nodes: Vec<String>| async move {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            let first = client.preferred("s");
+            let start = Start::Committed {
+                or: Box::new(Start::Beginning),
+            };
+            let c = client.consumer("s", "g", start).await.unwrap();
+            (first, c.cursor().values().copied().collect::<Vec<_>>())
+        };
+        let old = |seq| latest_node(at(seq, None));
+        let olds = vec![old(5).await, old(6).await, old(7).await];
+        let (first, got) = resumed(olds).await;
+        assert_eq!(got, vec![[5, 6, 7][first]], "every node of 7");
+        let behind = latest_node(at(15, Some(9))).await;
+        let mut nodes = vec![behind.clone(), old(18).await, old(18).await];
+        for _ in 0..3 {
+            let (first, got) = resumed(nodes.clone()).await;
+            let want = if nodes[first] == behind { 15 } else { 18 };
+            assert_eq!(got, vec![want], "the preferred: {first}");
+            nodes.rotate_left(1);
+        }
+    }
+
+    /// Why: a reopen reads as many nodes as meet every two copies of a commit, and with fewer
+    /// up (5 nodes, 2 down: 3 of the 4 it needs) it reads on from those that answer, the
+    /// newest of them, no worse than the one node it read before, rather than fail every
+    /// reopen; with none answering it fails, saying so.
+    #[tokio::test]
+    async fn a_reopen_reads_on_from_the_nodes_that_answer_with_two_of_five_down() {
+        let down = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("tcp://{}", l.local_addr().unwrap())
+        };
+        let start = || Start::Committed {
+            or: Box::new(Start::Beginning),
+        };
+        let mut nodes = vec![
+            down(),
+            down(),
+            latest_node(at(18, Some(2))).await,
+            latest_node(at(18, Some(2))).await,
+            latest_node(at(15, Some(1))).await,
+        ];
+        for _ in 0..5 {
+            let client = Client::connect(&nodes, "tok").unwrap();
+            let c = client.consumer("s", "g", start()).await.unwrap();
+            let got: Vec<u64> = c.cursor().values().copied().collect();
+            assert_eq!(got, [18], "{nodes:?}");
+            nodes.rotate_left(1);
+        }
+        // every one up, the commit on the two asked last of the 4 needed (3 would miss it)
+        let mut nodes = vec![];
+        for seq in [15, 15, 15, 18, 18] {
+            nodes.push(latest_node(at(seq, Some(seq))).await);
+        }
+        let first = Client::connect(&nodes, "tok").unwrap().preferred("s");
+        nodes.rotate_right(first);
+        let client = Client::connect(&nodes, "tok").unwrap();
+        let c = client.consumer("s", "g", start()).await.unwrap();
+        assert_eq!(c.cursor().values().copied().collect::<Vec<_>>(), [18]);
+        let other = latest_node(ControlResp::Committed).await;
+        let client = Client::connect(&[other.clone(), other, down()], "tok").unwrap();
+        let e = client.consumer("s", "g", start()).await.err().unwrap();
+        assert!(
+            format!("{e:#}").contains("0 of the 2 nodes needed answered"),
+            "{e:#}"
+        );
     }
 }
 

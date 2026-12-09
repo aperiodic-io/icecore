@@ -459,7 +459,7 @@ impl LocalNode {
     ) {
         let mut cursor = crate::store::cursor_from_wire(cursor, stream);
         let mut news = crate::store::News::default();
-        let watch = self.store.watch(stream);
+        let mut watch = self.store.watch(stream);
         // An empty push confirms the feed: the client's subscribe waits for it. (A connection
         // that is gone ends the feed at its first send.)
         let confirm = Frame::new(Kind::Push, req_id, Bytes::new());
@@ -523,10 +523,59 @@ impl LocalNode {
             let batches = Self::readable(batches, &end);
             if batches.is_empty() {
                 drop(room);
-                tokio::select! {
-                    _ = notified => {}
-                    () = tx.closed() => return,
-                    () = key_asked_again(ident) => {}
+                // Caught up: the batches newly readable come from the ring (`Watch::live`, pushed
+                // by `Store::mark_durable`), without the store's lock or a read. Anything else
+                // that changes what a read gives (a replace, a delete, a move, a gap closed out
+                // of order) fires `notified`, which beats the ring: what it holds may be gone
+                // (the LivePush model in crates/models/src/livefeed.rs, WakeFirst). A lagged
+                // ring (LagReads), a batch past the cursor's next (GapReads), an owner log and
+                // a batch past its log's cap (CapEach) go back to the store's read too. (Not
+                // retention: what comes from the ring is the stream's newest batch, which a feed
+                // that read it before `expire` sends too.)
+                while open {
+                    let item = tokio::select! {
+                        biased;
+                        _ = &mut notified => break,
+                        () = tx.closed() => return,
+                        () = key_asked_again(ident) => break,
+                        res = watch.live.recv() => match res {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        },
+                    };
+                    let expected = icecore_wire::cursor::position(&cursor, &item.log).unwrap_or(0);
+                    if item.end_seq <= expected {
+                        continue;
+                    }
+                    if item.log.writer == OWNER
+                        || item.first_seq != expected
+                        || item.end_seq > self.owner_end(&item.log)
+                    {
+                        break;
+                    }
+                    let mut room = tx.room(item.bytes.len()).await;
+                    if !self
+                        .feed_goes_on(ident, stream, req_id, &tx, &mut room)
+                        .await
+                    {
+                        return;
+                    }
+                    if !self.holds(stream) {
+                        let e =
+                            format!("stream {stream:?} is not this node's by its list of nodes");
+                        let _ = tx
+                            .send(Frame::new(Kind::Error, req_id, e.into()), &mut None)
+                            .await;
+                        return;
+                    }
+                    cursor.insert(item.log, item.end_seq);
+                    if let Some(t) = traffic {
+                        t.sent_bytes
+                            .fetch_add(item.bytes.len() as u64, Ordering::Relaxed);
+                    }
+                    self.count(stream, |c| c.read_bytes += item.bytes.len() as u64);
+                    let push = Frame::new(Kind::Push, req_id, item.bytes);
+                    open = tx.send(push, &mut room).await;
                 }
                 continue;
             }

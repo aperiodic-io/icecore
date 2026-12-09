@@ -110,9 +110,16 @@ proptest! {
         let (mut log_, s) = open(&dir, false);
         let mut next = [0u64; 2];
         let mut written: Vec<(Batch, Lsn)> = vec![];
-        let watches = [s.watch(NAMES[0]), s.watch(NAMES[1])];
+        let mut watches = [s.watch(NAMES[0]), s.watch(NAMES[1])];
         for op in ops {
             let before = [readable(&s, NAMES[0]), readable(&s, NAMES[1])];
+            // Drain any direct-multicast items from earlier steps before arming.
+            for w in &mut watches {
+                while !matches!(
+                    w.live.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ) {}
+            }
             let mut armed = [
                 std::pin::pin!(watches[0].notify.notified()),
                 std::pin::pin!(watches[1].notify.notified()),
@@ -140,7 +147,13 @@ proptest! {
                 Op::Sync(_) => {}
             }
             for i in 0..2 {
-                let woken = armed[i].as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready();
+                let mut woken = armed[i].as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready();
+                while !matches!(
+                    watches[i].live.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ) {
+                    woken = true;
+                }
                 let after = readable(&s, NAMES[i]);
                 prop_assert!(woken || after == before[i], "stream {}: {:?} then {:?}, and no wake-up", NAMES[i], before[i], after);
             }
@@ -222,7 +235,11 @@ fn a_feed_armed_before_its_read_is_woken_in_every_order_of_the_steps_around_it()
         }
         let woken = (armed.as_mut().unwrap().as_mut())
             .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready();
+            .is_ready()
+            || !matches!(
+                feed.as_mut().unwrap().live.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            );
         let now = readable(&s, "a");
         assert_eq!(now.0, 1, "{steps:?}");
         assert!(
@@ -259,4 +276,93 @@ fn a_stream_s_entry_goes_with_its_last_feed() {
     assert_eq!(s.watched(), 1);
     drop(b);
     assert_eq!(s.watched(), 0);
+}
+
+/// Why: a caught-up subscriber receives newly contiguous batches directly from `mark_durable`
+/// via `Watch::live` without re-reading `Store`, while an out-of-order LSN completion falls
+/// back to `Watch::notify`, and a slow subscriber that overflows the broadcast ring gets
+/// `RecvError::Lagged` so it can catch up from `Store` without blocking ingest.
+#[test]
+fn a_watched_stream_receives_contiguous_batches_directly_via_live_multicast() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let mut a1 = s.watch("a");
+    let mut a2 = s.watch("a");
+    let mut b_watch = s.watch("b");
+
+    // 1. Contiguous write on "a": both subscribers on "a" receive it directly; "b" does not.
+    let b0 = batch("a", 1, 0);
+    assert!(matches!(s.reserve(&b0), Reserve::New));
+    let (l0, _) = write(&mut log, &b0);
+    s.mark_durable(&b0, l0);
+
+    for w in [&mut a1, &mut a2] {
+        let live = w.live.try_recv().expect("direct multicast batch");
+        assert_eq!(live.log, b0.id.log);
+        assert_eq!(live.first_seq, b0.id.first_seq);
+        assert_eq!(live.end_seq, b0.end_seq());
+        assert_eq!(live.bytes, b0.bytes);
+    }
+    assert!(matches!(b_watch.live.try_recv(), Err(TryRecvError::Empty)));
+
+    // 2. Out-of-order LSN completion: "b" writes l1, "a" writes l2; "a" finishes first (behind
+    // contiguous), then "b" finishes -> "b" gets direct multicast, "a" gets fallback notify.
+    let bb = batch("b", 1, 0);
+    let ba = batch("a", 1, 1);
+    assert!(matches!(s.reserve(&bb), Reserve::New));
+    assert!(matches!(s.reserve(&ba), Reserve::New));
+    let (lb, _) = write(&mut log, &bb);
+    let (la, _) = write(&mut log, &ba);
+
+    let notified_a = a1.notify.notified();
+    tokio::pin!(notified_a);
+    notified_a.as_mut().enable();
+
+    s.mark_durable(&ba, la);
+    assert!(matches!(a1.live.try_recv(), Err(TryRecvError::Empty)));
+    s.mark_durable(&bb, lb);
+
+    let live_b = b_watch.live.try_recv().expect("b direct multicast");
+    assert_eq!(live_b.bytes, bb.bytes);
+    assert!(matches!(a1.live.try_recv(), Err(TryRecvError::Empty)));
+    assert!(
+        notified_a
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready(),
+        "out-of-order contiguous advance must wake fallback notify"
+    );
+
+    // 3. Slow subscriber overflow: exceeding LIVE_BROADCAST_CAP yields Lagged on the slow
+    // subscriber while the fast subscriber receives every batch directly.
+    for seq in 2..(LIVE_BROADCAST_CAP as u64 + 7) {
+        let bx = batch("a", 1, seq);
+        assert!(matches!(s.reserve(&bx), Reserve::New));
+        let (lx, _) = write(&mut log, &bx);
+        s.mark_durable(&bx, lx);
+        let got = a1
+            .live
+            .try_recv()
+            .expect("fast subscriber receives every batch");
+        assert_eq!(got.bytes, bx.bytes);
+    }
+    assert!(matches!(a2.live.try_recv(), Err(TryRecvError::Lagged(_))));
+}
+
+/// Why: a ring costs `LIVE_BROADCAST_CAP` slots, and only a feed of the stream alone takes from
+/// it: a member of feeds of several streams holds none, and the last feed of it lets it go.
+#[test]
+fn a_ring_is_held_while_a_feed_of_the_stream_alone_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_log, s) = open(&dir, false);
+    let ring = |s: &Store| s.watchers.lock().get("a").map(|w| w.live.is_some());
+    let mut many = s.watch_many();
+    many.add("a");
+    assert_eq!(ring(&s), Some(false));
+    let a = s.watch("a");
+    assert_eq!(ring(&s), Some(true));
+    drop(a);
+    assert_eq!(ring(&s), Some(false));
 }

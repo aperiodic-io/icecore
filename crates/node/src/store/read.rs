@@ -39,6 +39,15 @@ impl Store {
                 .is_some_and(|e| e.crc == crc)
     }
 
+    /// From `seq`, past the range of the log that went here and holds it (retention, or an
+    /// owner's word of its source's, `gone_below`): `seq` itself if it did not go. What `has`
+    /// vouches for without a batch.
+    pub fn past_gone(&self, log: &LogId, seq: u64) -> u64 {
+        let mut g = self.inner.lock();
+        self.wake_log(&mut g, log, false);
+        g.past_gone(log, seq)
+    }
+
     /// The batch at `lsn`. None: the log has dropped it since its index was read (retention,
     /// a trim confirmed meanwhile), and a read passes over it; `Err`: its record does not read
     /// (a disk read error, damage), and a read stops at it (the CursorFeed model in crates/models/src/livefeed.rs,

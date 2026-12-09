@@ -2,7 +2,7 @@
 //! crates/models/src/export.rs): a node alone writes the events of each export class
 //! (`StreamConfig::export`) to an object store as Parquet files, Hive-partitioned by topic and
 //! event time, and commits them in a Delta log of its own that DuckDB (`delta_scan`), DataFusion,
-//! Spark or Trino read with no Darkfiber decoder. It reads the node's log behind what is durable,
+//! Spark or Trino read with no Leader0 decoder. It reads the node's log behind what is durable,
 //! and `PCAP` (`Uploader::read_cold`) where a tier class's log left the disk first; it never
 //! gates local trim, never serves a cursor read, and changes nothing of `tier.rs`.
 //!
@@ -10,7 +10,7 @@
 //! remove, txn: nothing else is written) and the files
 //! `topic=<stream>/dt=<YYYY-MM-DD>/[hr=<HH>/]<min_ts>-<max_ts>-<node>-<version>_<n>.parquet`,
 //! each written once. Each writer log's watermark is a `txn` (`appId`
-//! `darkfiber:<stream>:<writer>:<epoch>`, `version` the sequence it is exported to), in the same
+//! `leader0:<stream>:<writer>:<epoch>`, `version` the sequence it is exported to), in the same
 //! version as the files that take it there.
 //!
 //! The model's rules, and the code each is:
@@ -782,7 +782,7 @@ pub fn un_uri(uri: &str) -> Result<String, &'static str> {
 /// in a name cuts no other log's.
 pub fn app_id(log: &LogId) -> String {
     let (s, w, e) = (&log.stream, &log.writer, log.epoch);
-    format!("darkfiber:{}:{s}:{w}:{e}", s.len())
+    format!("leader0:{}:{s}:{w}:{e}", s.len())
 }
 
 /// One line of a Delta commit: one action (or, read, one this node does not write, ignored).
@@ -2817,7 +2817,7 @@ fn row(log: &LogId, seq: u64, t: u64, accept: u64, key: Vec<u8>, payload: Vec<u8
 /// then the promoted columns, optional.
 fn schema(cols: &[Column]) -> String {
     let mut s = String::from(
-        "message darkfiber {
+        "message leader0 {
     REQUIRED BYTE_ARRAY stream (UTF8);
     REQUIRED BYTE_ARRAY writer (UTF8);
     REQUIRED INT64 epoch;

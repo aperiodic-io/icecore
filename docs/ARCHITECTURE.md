@@ -117,7 +117,11 @@ no more than the margin between the reserve and the floor (`MC_gate`), and that 
 needed (a config without it fails). Write caching (`flush_delay_ms`) changes nothing here: a
 batch's room is taken when it is written, not when it is synced. `/metrics` says whether the
 gate is closed and what it refused, by resource (`icecore_write_gate_closed`,
-`icecore_write_gate_refused_total`). `0` turns either half off.
+`icecore_write_gate_refused_total`). `0` turns either half off. A volume that says no size (a
+filesystem with no statfs, as some FUSE ones: 0 blocks) is not known, and neither is memory
+with no figure for it: that half of the gate stays open, never closed on what it cannot
+measure, `icecore_write_gate_unknown` says so, and for the disk the node warns at its start (found by the
+Jepsen suite on LazyFS, where a volume of 0 bytes closed the gate for good).
 
 ## Dormant streams
 
@@ -2673,6 +2677,18 @@ What the mesh provides:
   exactly-once storage.
 * A writer name is one producer at a time: a node takes no new batch of an epoch below the
   newest of its writer that it holds durable (a reader's cursor folds the older ones).
+* **Known limit: two contents under one batch identity can lose an acknowledged
+  batch.** A batch's identity is `(stream, writer, epoch, first_seq)`. Other bytes under it
+  are a conflict, and a node that finds itself in the minority gives its bytes up for the
+  majority's (`yield_to_majority`, by head count). When `copies` is not a majority of the
+  stream's nodes, or a disk was lost, the majority can hold the bytes that were never
+  acknowledged, so the acknowledged ones are given up. The SDKs' producers never send two
+  contents under one identity: a retry is the same bytes, and after a refused batch or one
+  whose outcome is unknown they go on in a new epoch. It takes a writer that breaks "one
+  producer at a time": two producers given the same writer and epoch (`producer_at`,
+  `writer(epoch=…)`, a reused `Idempotency-Key`), or an application that resumes at an
+  `(epoch, seq)` it saved and sends other bytes for a batch whose outcome was unknown. Such an
+  application must send the same bytes again for that batch, or start a new epoch.
 * A batch that returned `Unknown` may still exist. The client retries the same
   bytes, and repair propagates whatever copies exist.
 * Every one of a stream's nodes converges to the union of all its copies (anti-entropy).

@@ -455,6 +455,7 @@ impl LocalNode {
             volume(&cfg.data_dir).map(|v| v.0),
             crate::gate::available_memory(),
         );
+        gate.warn_unknown(cfg.id, &cfg.data_dir);
         // a class's streams the replay loaded, trimmed before this start's checkpoint covers
         // them: a later start replays nothing of them, and a pass trims only the class's
         // streams in RAM, so one over its retention would stay so on disk until read or written

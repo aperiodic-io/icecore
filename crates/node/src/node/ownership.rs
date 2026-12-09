@@ -113,6 +113,22 @@ impl LocalNode {
         })
     }
 
+    /// The stream given up (`Store::release`): the node holds none of it, and says so to an
+    /// owner. Its copy keeps its fence alone (a superseded owner stays fenced), and the held
+    /// cache, the mark and the checkpoint's pin go (crates/models/src/owned.rs, OwnedLists
+    /// rule `release_forgets`: else, back on a list, it says it holds the log, and an owner
+    /// takes it as the best copy and as a source).
+    pub async fn released(&self, stream: &str) -> Result<()> {
+        let (owned, s) = (self.owned.clone(), stream.to_string());
+        if owned.forget(&s, false)?.is_none() {
+            blocking(move || owned.forget(&s, true)).await??;
+        }
+        self.held.lock().remove(stream);
+        self.committed.lock().remove(stream);
+        self.store.keep(stream, None);
+        Ok(())
+    }
+
     /// The owner of `log` says `acked` of it is acknowledged: kept, the mark carried over from
     /// the log before where `log` holds what it covered (`owned::carry`; for the same log the
     /// larger: a tell may come after the next request), and the stream's feeds woken if it

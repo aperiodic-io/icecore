@@ -71,6 +71,28 @@ impl Gate {
         [disk, memory].iter().position(|&s| s)
     }
 
+    /// Whether the gate guards resource `r` and does not know it (`icecore_write_gate_unknown`):
+    /// its half is then open, as it never closes on what it cannot measure. A half turned off
+    /// (reserve 0) is not unknown.
+    pub fn unknown(&self, r: usize) -> bool {
+        self.reserve[r] > 0 && self.seen[r].load(Ordering::Relaxed) == u64::MAX
+    }
+
+    /// Says, at a node's start, that the gate does not guard its disk (a volume of no size):
+    /// whether it did.
+    pub fn warn_unknown(&self, node: u32, dir: &std::path::Path) -> bool {
+        let unknown = self.unknown(DISK);
+        if unknown {
+            // (said whole before the macro: tracing evaluates its fields only for a subscriber)
+            let why = format!(
+                "the data directory {} says no size (a filesystem with no statfs?): its size is not known, so the write gate does not guard the disk (icecore_write_gate_unknown)",
+                dir.display()
+            );
+            tracing::warn!(node, "{why}");
+        }
+        unknown
+    }
+
     /// Whether the gate is closed now, and for what (`icecore_write_gate_closed`).
     pub fn closed(&self) -> Option<usize> {
         self.short(self.pending.load(Ordering::Relaxed))
@@ -327,5 +349,22 @@ mod props {
         let gate = Gate::new(0, 1);
         gate.look(None, available_memory());
         assert_eq!(gate.closed(), None, "this machine has a byte to spare");
+    }
+
+    /// Why (found by the Jepsen suite on LazyFS): a half the gate guards and cannot measure (a
+    /// volume of no size) is open and said unknown (`icecore_write_gate_unknown`); one turned
+    /// off is not unknown, and one measured is not.
+    #[test]
+    fn a_half_guarded_and_not_measured_is_unknown_and_open() {
+        let gate = Gate::new(10, 0);
+        gate.look(None, None);
+        assert_eq!(gate.closed(), None);
+        assert!(gate.unknown(DISK));
+        assert!(gate.warn_unknown(0, std::path::Path::new("/d")));
+        assert!(!gate.unknown(MEMORY), "turned off");
+        gate.look(Some(5), None);
+        assert!(!gate.unknown(DISK));
+        assert!(!gate.warn_unknown(0, std::path::Path::new("/d")));
+        assert_eq!(gate.closed(), Some(DISK));
     }
 }

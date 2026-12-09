@@ -1323,9 +1323,15 @@ pub fn volume(path: &std::path::Path) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(p.as_ptr(), &mut v) } != 0 {
         return None;
     }
-    let unit = v.f_frsize as u64;
+    volume_of(v.f_bavail, v.f_blocks, v.f_frsize as u64)
+}
+
+/// A volume's (free, size) in bytes from statvfs's blocks; None for a volume of no size (a
+/// filesystem with no statfs, as some FUSE ones: taken as 0 bytes free, it closed the write
+/// gate for good, found by the Jepsen suite on LazyFS).
+pub fn volume_of(avail: u64, blocks: u64, unit: u64) -> Option<(u64, u64)> {
     let bytes = |blocks: u64| blocks.saturating_mul(unit);
-    Some((bytes(v.f_bavail), bytes(v.f_blocks)))
+    (blocks > 0).then(|| (bytes(avail), bytes(blocks)))
 }
 
 /// This process's CPU seconds, resident bytes and open descriptors, from /proc (Linux).
@@ -1417,6 +1423,9 @@ mod props_recovery;
 /// against a reference of what each stream holds and what each delete doomed.
 #[cfg(test)]
 mod model_followed;
+
+#[cfg(test)]
+mod model_live_feed;
 
 /// How a node reserves its spare segments, as an operator writes it and as the log gets it.
 #[cfg(test)]

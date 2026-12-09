@@ -227,10 +227,13 @@ impl LocalNode {
         }
         edition_serves(Kind::Control, Some(&c), enterprise)?;
         // a stream this node does not hold: one of its nodes answers, and the answer takes
-        // its room here as one built here would
+        // its room here as one built here would. An owner's fetch of an owner log asks what
+        // this node holds, and is answered here (`serve_control`: another node's answer would
+        // be taken for this one's, OwnedLists `CatchUp`)
         let ext = self.ext();
+        let mine = matches!(&c, Control::FetchLog { log, .. } if log.writer == OWNER);
         if let Some((stream, x)) =
-            (on_its_nodes(&c).zip(ext)).filter(|(s, x)| x.passes_on(ident, s))
+            (on_its_nodes(&c).zip(ext)).filter(|(s, x)| !mine && x.passes_on(ident, s))
         {
             let request = f.body;
             drop(body);
@@ -496,6 +499,7 @@ impl LocalNode {
             from_seq,
             max_bytes,
             times,
+            end,
         } = &c
         {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
@@ -504,6 +508,28 @@ impl LocalNode {
             let batches =
                 (self.store).log_batches_below(log, *from_seq, max, icecore_storage::Lsn::MAX);
             let batches = batches.map_err(anyhow::Error::msg)?;
+            // An owner's fetch of an owner log is refused unless every number from it up to the
+            // first batch answered (or the end the owner fetches to; with none named, the end of
+            // the log here) is held here, or held as gone: the owner takes what the answer lacks
+            // for this node's retention (`Owner::sync`'s `gone`), and the node it catches up
+            // would hold a hole as gone and vouch for it to a hand-off (crates/models/src/
+            // owned.rs, OwnedLists rules `source_says`, `whole_range`). An owner asks for what
+            // this node holds (`passes_on` does not pass it on); a peer's fetch (repair's, an
+            // older node's without `times` too) is answered with what is here.
+            if log.writer == OWNER && !matches!(ident, Ident::Peer(..)) {
+                let first = batches
+                    .first()
+                    .and_then(|(b, _)| Batch::parse(b.clone()).ok());
+                let to = match (first.map(|b| b.id.first_seq), *end) {
+                    (Some(f), e) => e.map_or(f, |e| e.min(f)),
+                    (None, Some(e)) => e,
+                    (None, None) => (self.store.frontier(log).high).max(from_seq + 1),
+                };
+                anyhow::ensure!(
+                    self.store.past_gone(log, *from_seq) >= to,
+                    "{log:?} is not held here from {from_seq} to {to}"
+                );
+            }
             for (b, _) in &batches {
                 out.put_u32_le(b.len() as u32);
                 out.put_slice(b);
@@ -722,6 +748,7 @@ impl LocalNode {
                 self.expire(&stream, crate::store::now_ms());
                 let c = self.store.cursor_at(&stream, time_ms);
                 ControlResp::Cursor {
+                    order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                 }
             }
@@ -766,10 +793,16 @@ impl LocalNode {
                 .await?;
                 ControlResp::Committed
             }
-            Control::Position { group, stream } => ControlResp::Cursor {
-                cursor: self
-                    .position(&group, &stream)
-                    .map(|c| crate::store::cursor_to_wire(&c, &stream)),
+            // (with its record's order: a client keeps the newest of several nodes' answers)
+            Control::Position { group, stream } => match self.position_ordered(&group, &stream) {
+                Some((o, c)) => ControlResp::Cursor {
+                    cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
+                    order: vec![o],
+                },
+                None => ControlResp::Cursor {
+                    cursor: None,
+                    order: vec![],
+                },
             },
             Control::Floor { stream } => ControlResp::Deleted {
                 epoch: self.store.floor(&stream),

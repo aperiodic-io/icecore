@@ -167,7 +167,7 @@ impl Config {
             prealloc_bytes_per_s: 64 << 20,
             fallocate_spares: false,
             flush_delay_ms: 0,
-            flush_bytes: 256 << 10,
+            flush_bytes: 8 << 20,
             commit_delay_us: 0,
             commit_siblings: 4,
             failpoints: Failpoints::default(),
@@ -335,7 +335,12 @@ impl Seg {
             Some(d) => {
                 drop(ents);
                 let n = (d.n as u64).saturating_sub(rel).min(limit as u64) as u32;
-                Ok(d.read(0, rel as u32, n)?.into_iter().map(|x| x.1).collect())
+                let ents: Vec<IdxEntry> =
+                    d.read(0, rel as u32, n)?.into_iter().map(|x| x.1).collect();
+                for e in &ents {
+                    self.check_span(e.offset, e.len, e.meta.key.len())?;
+                }
+                Ok(ents)
             }
             None => {
                 let from = (rel as usize).min(ents.len());
@@ -370,10 +375,28 @@ impl Seg {
                 let mut b = [0u8; 12];
                 let at = IDX_HEADER as u64 + rel * d.entry as u64;
                 d.file.read_exact_at(&mut b, at)?;
-                Ok(Some((u64_at(&b, 0), u32_at(&b, 8))))
+                let (off, len) = (u64_at(&b, 0), u32_at(&b, 8));
+                self.check_span(off, len, 0)?;
+                Ok(Some((off, len)))
             }
             None => Ok(ents.get(rel as usize).map(|e| (e.offset, e.len))),
         }
+    }
+
+    /// Rejects a damaged index entry whose length is below the format's header and its key, above
+    /// `MAX_RECORD`, or overflows `offset + len`, before any read buffer is allocated or a payload
+    /// length is taken from it (`MEMORY.md` finding 12): bytes from disk, an error, never a panic.
+    fn check_span(&self, offset: u64, len: u32, key_len: usize) -> Result<()> {
+        if (len as usize) < self.head() + key_len
+            || len as usize > record::MAX_RECORD
+            || offset.checked_add(len as u64).is_none()
+        {
+            return Err(Error::Corrupt(format!(
+                "segment {} offset {offset}: index length {len} out of bounds",
+                self.id
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -988,10 +1011,12 @@ impl Reader {
                 }
             }
         }
-        Ok(d.read(1, start + lo, n - lo)?
-            .into_iter()
-            .map(|(rel, e)| entry(&seg, base + rel as u64, e))
-            .collect())
+        (d.read(1, start + lo, n - lo)?.into_iter())
+            .map(|(rel, e)| {
+                seg.check_span(e.offset, e.len, e.meta.key.len())?;
+                Ok(entry(&seg, base + rel as u64, e))
+            })
+            .collect()
     }
 
     pub fn next_lsn(&self) -> Lsn {
@@ -1755,12 +1780,11 @@ fn lock_dir(dir: &Path) -> Result<std::fs::File> {
 }
 
 impl Log {
-    pub fn open(cfg: Config) -> Result<Log> {
-        fs::create_dir_all(&cfg.dir)?;
-        let dir = cfg.dir.clone();
-        let lock = lock_dir(&dir)?;
+    /// Loads the latest valid manifest slot from `dir`, or creates a fresh two-slot MANIFEST
+    /// when opening an empty directory.
+    fn open_manifest(dir: &Path) -> Result<Manifest> {
         let mf_path = dir.join("MANIFEST");
-        let mut manifest = if fs::metadata(&mf_path).is_ok() {
+        if fs::metadata(&mf_path).is_ok() {
             let b = fs::read(&mf_path)?;
             // (either slot, under a checksum that holds: the other may be of this format, and
             // older than the newer one; one whose checksum does not hold is damage)
@@ -1776,14 +1800,8 @@ impl Log {
             let a = b.get(..MF_SLOT).and_then(Manifest::decode);
             let c = b.get(MF_SLOT..2 * MF_SLOT).and_then(Manifest::decode);
             match (a, c) {
-                (Some(x), Some(y)) => {
-                    if x.seq >= y.seq {
-                        x
-                    } else {
-                        y
-                    }
-                }
-                (Some(x), None) | (None, Some(x)) => x,
+                (Some(x), Some(y)) => Ok(if x.seq >= y.seq { x } else { y }),
+                (Some(x), None) | (None, Some(x)) => Ok(x),
                 (None, None) => {
                     let newer = slots.clone().any(|s| newer(s, MF_MAGIC).is_some());
                     let or = if newer {
@@ -1791,13 +1809,13 @@ impl Log {
                     } else {
                         ""
                     };
-                    return Err(Error::Corrupt(format!(
+                    Err(Error::Corrupt(format!(
                         "both manifest slots are invalid{or}"
-                    )));
+                    )))
                 }
             }
         } else {
-            let has_segments = fs::read_dir(&dir)?
+            let has_segments = fs::read_dir(dir)?
                 .flatten()
                 .any(|e| e.file_name().to_string_lossy().starts_with("seg-"));
             if has_segments {
@@ -1824,16 +1842,21 @@ impl Log {
             m2.seq = 2;
             f.write_all(&m2.encode()?)?;
             f.sync_all()?;
-            sync_dir(&dir)?;
-            m2
-        };
+            sync_dir(dir)?;
+            Ok(m2)
+        }
+    }
 
-        // Leftover temporary spares are discarded; complete spares of the right size are pooled.
-        // A segment below every one the manifest lists is one a drop removed only from the
-        // manifest (a crash, or a removal that failed): it is removed now, with what it holds.
+    /// Rejects segments from a newer format, sweeps dropped segments and leftover temp files, and
+    /// collects reusable right-sized spares from `dir`.
+    fn sweep_dir(
+        dir: &Path,
+        manifest: &Manifest,
+        segment_size: u64,
+    ) -> Result<(Vec<PathBuf>, u64)> {
         // Every segment file first, listed or not: nothing is swept, rebuilt or dropped in a
         // log a newer release wrote.
-        for e in fs::read_dir(&dir)?.flatten() {
+        for e in fs::read_dir(dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let id = name
                 .strip_prefix("seg-")
@@ -1862,7 +1885,7 @@ impl Log {
             }
             // one among them the manifest does not list: an empty one the open dropped
             // (`grow_empty`) goes; one that holds a record is a manifest that lost it, refused
-            let path = seg_path(&dir, id);
+            let path = seg_path(dir, id);
             let f = File::open(&path)?;
             let held = match read_seg_header(&f) {
                 Some((_, g, b, format)) => {
@@ -1878,7 +1901,7 @@ impl Log {
             }
         };
         let mut swept = false;
-        for e in fs::read_dir(&dir)?.flatten() {
+        for e in fs::read_dir(dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if dropped(&name)? {
                 fs::remove_file(e.path())?;
@@ -1896,7 +1919,7 @@ impl Log {
             {
                 counter = counter.max(n.trim_start_matches('r').parse::<u64>().unwrap_or(0) + 1);
                 match fs::metadata(e.path()) {
-                    Ok(m) if m.len() == cfg.segment_size => pool.push(e.path()),
+                    Ok(m) if m.len() == segment_size => pool.push(e.path()),
                     Ok(_) => fs::remove_file(e.path())?,
                     Err(x) if x.kind() == std::io::ErrorKind::NotFound => {} // gone since listed
                     Err(x) => return Err(x.into()),
@@ -1904,8 +1927,17 @@ impl Log {
             }
         }
         if swept {
-            sync_dir(&dir)?;
+            sync_dir(dir)?;
         }
+        Ok((pool, counter))
+    }
+
+    pub fn open(cfg: Config) -> Result<Log> {
+        fs::create_dir_all(&cfg.dir)?;
+        let dir = cfg.dir.clone();
+        let lock = lock_dir(&dir)?;
+        let mut manifest = Self::open_manifest(&dir)?;
+        let (pool, counter) = Self::sweep_dir(&dir, &manifest, cfg.segment_size)?;
 
         let shared = Arc::new(Shared {
             segs: RwLock::new(vec![]),
@@ -2424,6 +2456,17 @@ impl Log {
         self.must_roll(total.sum())
     }
 
+    /// Whether appending `group` would sync synchronously (`sync_active`): when write caching
+    /// is off, or when `unsynced + inflight + total` reaches twice `flush_bytes`.
+    pub fn would_sync<P: AsRef<[u8]>>(&self, group: &[(Meta, P)]) -> bool {
+        let total: u64 = group
+            .iter()
+            .map(|(m, p)| record::encoded_len(m.key.len(), p.as_ref().len()) as u64)
+            .sum();
+        self.cfg.flush_delay_ms == 0
+            || self.unsynced + self.inflight + total >= self.cfg.flush_bytes.saturating_mul(2)
+    }
+
     fn must_roll(&self, total: u64) -> bool {
         self.active
             .as_ref()
@@ -2480,6 +2523,7 @@ impl Log {
             self.roll()?;
         }
         let first = self.next_lsn();
+        assert!(self.failed.is_none(), "fenced log reached append write");
         let a = self.active.as_mut().unwrap();
         let group_start = a.offset;
         self.buf.clear();
@@ -2501,6 +2545,11 @@ impl Log {
                 meta: m.clone(),
             });
         }
+        assert_eq!(
+            self.buf.len(),
+            total,
+            "encode wrote what encoded_len counted"
+        );
         let res = a.file.write_all_at(&self.buf, group_start).and_then(|_| {
             self.unsynced += self.buf.len() as u64;
             self.unsynced_since.get_or_insert_with(crate::clock::now);
@@ -4701,5 +4750,123 @@ mod props_newer_format {
             prop_assert!(log.reader().read(0).unwrap().is_some());
         }
         Ok(())
+    }
+}
+
+/// Corrupted `.idx` entry lengths (MEMORY.md finding 12): `read_disk` and `read_payload_many`
+/// must refuse out-of-bounds lengths with `Error::Corrupt` before allocating a read buffer.
+#[cfg(test)]
+mod props_bounds {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn corrupted_index_length_is_refused_before_alloc(
+            bad_len in prop_oneof![
+                0u32..(record::HEADER as u32),
+                ((record::MAX_RECORD as u32) + 1)..=((record::MAX_RECORD as u32) + 4096),
+                Just(u32::MAX),
+            ],
+            overflow_off in any::<bool>(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(dir.path());
+            cfg.segment_size = 8192;
+            cfg.tail_cache_bytes = 0;
+            let mut log = Log::open(cfg.clone()).unwrap();
+            let m = Meta { key: b"k".to_vec(), first_seq: 0, count: 1, tag: 1, time_ms: 1, accept_ms: 1 };
+            // Write enough to seal segment 1 so it gets an on-disk `.idx` file.
+            while log.reader().sealed().is_empty() {
+                log.append(&[(m.clone(), &[0u8; 512][..])]).unwrap();
+            }
+            log.reader().wait_indexed();
+            let reader = log.reader();
+
+            // Corrupt entry 0's (offset, len) directly in seg-1's on-disk `.idx` file.
+            let idx = idx_path(dir.path(), 1);
+            let f = OpenOptions::new().read(true).write(true).open(&idx).unwrap();
+            let off_pos = IDX_HEADER as u64;
+            if overflow_off {
+                f.write_all_at(&(u64::MAX - 8).to_le_bytes(), off_pos).unwrap();
+                f.write_all_at(&(record::HEADER as u32 + 16).to_le_bytes(), off_pos + 8).unwrap();
+            } else {
+                f.write_all_at(&bad_len.to_le_bytes(), off_pos + 8).unwrap();
+            }
+
+            let r1 = reader.read_disk(0);
+            prop_assert!(
+                matches!(r1, Err(Error::Corrupt(_))),
+                "read_disk must refuse bad index span as Corrupt, got {r1:?}"
+            );
+            let mut r2 = reader.read_payload_many(&[0]);
+            prop_assert!(
+                matches!(r2.pop(), Some(Err(Error::Corrupt(_)))),
+                "read_payload_many must refuse bad index span as Corrupt"
+            );
+        }
+    }
+
+    /// Why: the bound refuses what no append writes, nothing more: a record of `MAX_RECORD` bytes,
+    /// the largest `append` takes, reads back from its sealed segment's index.
+    #[test]
+    fn the_largest_record_reads_back_from_a_sealed_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        cfg.segment_size = 24 << 20;
+        let mut log = Log::open(cfg).unwrap();
+        let m = Meta {
+            key: vec![],
+            first_seq: 0,
+            count: 1,
+            tag: 1,
+            time_ms: 1,
+            accept_ms: 1,
+        };
+        let payload = vec![7u8; record::MAX_RECORD - record::HEADER];
+        log.append(&[(m.clone(), &payload[..])]).unwrap();
+        log.append(&[(m, &payload[..])]).unwrap(); // (does not fit: rolls, sealing the first)
+        log.reader().wait_indexed();
+        let r = log.reader().read_disk(0).unwrap().unwrap();
+        assert_eq!(r.payload.len(), payload.len());
+    }
+
+    /// Why: an index entry shorter than its record's header and key passes a check of the header
+    /// alone, and `entry`'s payload length (`len - head - key`) then underflows: a panic, which
+    /// aborts the node, on one damaged index file. Every entry read from an index file is checked.
+    #[test]
+    fn an_index_entry_shorter_than_its_key_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        cfg.segment_size = 8192;
+        let mut log = Log::open(cfg).unwrap();
+        let m = Meta {
+            key: b"key".to_vec(),
+            first_seq: 0,
+            count: 1,
+            tag: 1,
+            time_ms: 1,
+            accept_ms: 1,
+        };
+        while log.reader().sealed().is_empty() {
+            log.append(&[(m.clone(), &[0u8; 512][..])]).unwrap();
+        }
+        log.reader().wait_indexed();
+        let f = OpenOptions::new()
+            .write(true)
+            .open(idx_path(dir.path(), 1))
+            .unwrap();
+        let (base, end) = log.reader().sealed()[0];
+        // (every entry of both sections, by LSN and by key)
+        for i in 0..2 * (end - base) {
+            let at = IDX_HEADER as u64 + i * IDX_ENTRY as u64 + 8;
+            f.write_all_at(&(record::HEADER as u32).to_le_bytes(), at)
+                .unwrap();
+        }
+        let r = log.reader().entries(base, 1);
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+        let r = log.reader().by_key(base, b"key");
+        assert!(matches!(r, Err(Error::Corrupt(_))), "by key: {r:?}");
     }
 }

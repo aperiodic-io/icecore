@@ -1039,18 +1039,22 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 7: a read may ask for its batches' node times (`ReadCursor::times`, answered
 /// `Kind::TimedBatches`); a node of 6 ignores the field and answers `Batches`, which a reader
 /// takes by its own clock, counted.
+/// 8: `ControlResp::Cursor` says a position's order (`order`), by which a client keeps the
+/// newest of several nodes' positions; a node of 7 says none, which a client ranks below one
+/// that says it (`newest_position`), so at 8 a hello answer of 7 (and of 6) is still taken.
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 7;
+pub const PEER_PROTOCOL: u32 = 8;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
 pub const TIMED_PROTOCOL: u32 = 7;
 
-/// The oldest peer protocol a node or a client takes (`peer_protocol`), the one before this
-/// one's: a node of 6 speaks every kind this version sends, and a read that asks it for times it
+/// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's:
+/// a node of 6 speaks every kind this version sends, and a read that asks it for times it
 /// answers without them (it ignores the field), which a reader takes by its own clock, counted;
-/// so a cluster rolls from 6 to 7 a node at a time (features/upgrade.feature).
+/// a node of 6 or 7 answers a position without its order, ranked below one with it; so a
+/// cluster rolls from 6 or 7 to 8 a node at a time (features/upgrade.feature).
 pub const OLDEST_PEER_PROTOCOL: u32 = 6;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
@@ -1504,12 +1508,17 @@ pub enum Control {
     /// One writer log's batches from `from_seq`, answered as `Kind::Batches` (repair); with
     /// `times`, as `Kind::TimedBatches` with each batch's accept time, which repair logs it with
     /// (a node before it ignores the field, and answers `Batches`).
+    /// `end`: an owner's, the end of what it fetches (the run's, or its log's); it takes what
+    /// the node lacks below it, up to the node's first batch, as gone, and a node refuses a
+    /// fetch it cannot vouch for that far (a node before it ignores the field).
     FetchLog {
         log: LogId,
         from_seq: u64,
         max_bytes: u32,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         times: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
     },
     /// Raw batch bytes for the given ids (missing ones are skipped).
     Fetch {
@@ -1793,6 +1802,13 @@ pub enum ControlResp {
     },
     Cursor {
         cursor: Option<WireCursor>,
+        /// To `Position`, the order its node keeps the position's record by, as `Latest`'s
+        /// (time, writer, epoch, seq): a group reopens from several nodes' answers and keeps
+        /// the newest by it (the Resume model in crates/models/src/consumers.rs,
+        /// `quorum_read`). Sent from peer protocol 8, one or none; read as none from a node of
+        /// 7, and to any other request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        order: Vec<(u64, String, u64, u64)>,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -1931,7 +1947,7 @@ impl ControlResp {
     /// The cursor an answer carries, if it carries one.
     pub fn cursor(self) -> Option<WireCursor> {
         match self {
-            ControlResp::Cursor { cursor } => cursor,
+            ControlResp::Cursor { cursor, .. } => cursor,
             _ => None,
         }
     }
@@ -2969,8 +2985,8 @@ mod props {
         /// req_id, never as an append nor as an unknown kind that closes the connection; the
         /// node's old answer to it, a want (16), is reserved, never another kind; every other byte reads as the kind
         /// it was or none. A node of protocol 3, which still served them, was a peer all the
-        /// same while 4 was this one's (it rolled to 4 a node at a time); now the one before
-        /// this one's is (`OLDEST_PEER_PROTOCOL`).
+        /// same while 4 was this one's (it rolled to 4 a node at a time); now the previous
+        /// release's is (`OLDEST_PEER_PROTOCOL`).
         #[test]
         fn a_hash_only_append_reads_as_its_removed_kind_and_the_old_want_as_none(_x in 0u8..1) {
             // (every byte: a random one hits 15 in a run only now and then)
@@ -2984,7 +3000,7 @@ mod props {
                     (_, Err(e)) => prop_assert!(!matches!(v, 1..=14 | 17 | 18), "{}", e),
                 }
             }
-            prop_assert_eq!(OLDEST_PEER_PROTOCOL, PEER_PROTOCOL - 1);
+            prop_assert!(OLDEST_PEER_PROTOCOL < PEER_PROTOCOL);
             prop_assert_eq!(peer_protocol(&OLDEST_PEER_PROTOCOL.to_le_bytes()).unwrap(), OLDEST_PEER_PROTOCOL);
             prop_assert!(peer_protocol(&(OLDEST_PEER_PROTOCOL - 1).to_le_bytes()).is_err());
             prop_assert!(HASH_ONLY_REMOVED.contains("hash-only append") && HASH_ONLY_REMOVED.contains("removed"));
@@ -3120,6 +3136,31 @@ mod props {
             let none = matches!(old, ControlResp::Latest { order, .. } if order.is_empty());
             prop_assert!(none, "an answer of protocol 4 reads with no order");
             prop_assert!(OLDEST_PEER_PROTOCOL >= 5);
+        }
+
+        /// Why: from peer protocol 8 a node answers `Position` with its record's order: a group
+        /// reopens from several nodes' answers and keeps the newest by it (the Resume model's
+        /// `quorum_read`). The order reads back as sent; an answer without one (no position, or
+        /// a node of 7, which a client still takes) reads with none, and leaves it out of the
+        /// JSON; an order that is not one is refused, not read as none.
+        #[test]
+        fn a_position_says_its_order_and_an_answer_without_one_reads_with_none(
+            order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
+        ) {
+            let order: Vec<_> = order.into_iter().collect();
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone() };
+            let j = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(j.contains("order"), !order.is_empty());
+            match serde_json::from_str::<ControlResp>(&j).unwrap() {
+                ControlResp::Cursor { order: back, .. } => prop_assert_eq!(back, order),
+                r => prop_assert!(false, "{r:?}"),
+            }
+            let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
+            let none = matches!(old, ControlResp::Cursor { order, .. } if order.is_empty());
+            prop_assert!(none, "an answer of protocol 7 reads with no order");
+            let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
+            prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
+            prop_assert!(PEER_PROTOCOL >= 8 && OLDEST_PEER_PROTOCOL <= 7);
         }
 
         /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
@@ -3272,7 +3313,14 @@ mod props {
         let want: EndsAnswer = (vec![("w".into(), 2, 1, 5)], vec![("w".into(), 2)]);
         assert_eq!(wire.ends(), Some(want));
         assert_eq!(ControlResp::Committed.ends(), None);
-        assert_eq!(ControlResp::Cursor { cursor: None }.ends(), None);
+        assert_eq!(
+            ControlResp::Cursor {
+                order: vec![],
+                cursor: None
+            }
+            .ends(),
+            None
+        );
     }
 
     #[test]
@@ -3308,10 +3356,18 @@ mod props {
         // stream's nodes; any other answer names no writer, and the commit is refused.
         let c = vec![("w".to_string(), 1, 2)];
         let answer = ControlResp::Cursor {
+            order: vec![],
             cursor: Some(c.clone()),
         };
         assert_eq!(answer.cursor(), Some(c));
-        assert_eq!(ControlResp::Cursor { cursor: None }.cursor(), None);
+        assert_eq!(
+            ControlResp::Cursor {
+                order: vec![],
+                cursor: None
+            }
+            .cursor(),
+            None
+        );
         assert_eq!(ControlResp::Committed.cursor(), None);
     }
 

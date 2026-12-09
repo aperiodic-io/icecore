@@ -10,7 +10,7 @@
 //! through it.
 
 use crate::Error;
-use crate::mesh::MeshClient;
+use crate::mesh::{self, MeshClient};
 use crate::proto::{Batch, Control, ControlResp, Kind, LogId, OWNER, Refused};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -198,6 +198,28 @@ fn refused(why: Vec<Refused>, got: usize, need: usize) -> anyhow::Error {
     }
 }
 
+/// An append fewer than `need` of the stream's `nodes` took: refused only when every node
+/// refused it or was sent nothing (down: `NotSent`), and one refused, for then none holds it
+/// and no takeover can keep it. A node that took it, or was sent it and did not answer, may
+/// hold it, and a newer owner's takeover may take that copy as the best and acknowledge it:
+/// the outcome is unknown (RefusedNotAcked, crates/models/src/owned.rs, rule `refuse_unheld`;
+/// found by the Jepsen suite).
+fn not_taken(
+    why: Vec<Refused>,
+    unsent: usize,
+    nodes: usize,
+    got: usize,
+    need: usize,
+) -> anyhow::Error {
+    match !why.is_empty() && why.len() + unsent == nodes {
+        true => refused(why, got, need),
+        false => anyhow::anyhow!(
+            "{got} of the {need} nodes needed took the log, {} of {nodes} refused it: outcome unknown",
+            why.len()
+        ),
+    }
+}
+
 impl Owner {
     /// Takes the stream over at `epoch`, above every owner before it (a clock in nanoseconds
     /// is: `Client::own`). A majority of the stream's nodes must promise (model rule
@@ -366,9 +388,12 @@ impl Owner {
     }
 
     /// Appends `events` (time in µs, payload) at the next sequence numbers: the first of them
-    /// once a majority of the stream's nodes hold the log through it. An owner superseded at a
-    /// majority is refused (`Refused::Fenced`) and stores nothing a reader will read. An
-    /// outcome that is not known leaves the owner to take over again (a new `Owner`).
+    /// once a majority of the stream's nodes hold the log through it. An append every node
+    /// refused or could not be dialled for (a newer owner promised them, or the stream was
+    /// deleted, or a copy was malformed; a node down) is refused (`Refused`) and stores nothing
+    /// a reader will read. Any other failure, one node's refusal among them while another took
+    /// the batch or was sent it and did not answer, is an outcome not known: the owner takes no
+    /// other append and its caller takes over again (a new `Owner`).
     pub async fn append(&mut self, events: &[(u64, &[u8])]) -> crate::Result<u64> {
         self.append_as(events, false).await.map_err(Error)
     }
@@ -472,7 +497,7 @@ impl Owner {
         // other bytes at its number would be a second log of the epoch)
         self.poisoned = true;
         let answers = futures_lite(self.held.iter().map(|&(n, _)| self.ask(n, &own))).await;
-        let (mut got, mut why) = (0, vec![]);
+        let (mut got, mut why, mut unsent) = (0, vec![], 0);
         for (i, a) in answers.into_iter().enumerate() {
             match a {
                 Ok((_, held, None)) => {
@@ -480,7 +505,7 @@ impl Owner {
                     got += (held >= end) as usize;
                 }
                 Ok((_, _, Some(r))) => why.push(r),
-                Err(_) => {}
+                Err(e) => unsent += e.downcast_ref::<mesh::NotSent>().is_some() as usize,
             }
         }
         // a node behind (down for a while) takes what it lacks from one that holds it
@@ -494,7 +519,7 @@ impl Owner {
             }
         }
         if got < self.need {
-            return Err(refused(why, got, self.need));
+            return Err(not_taken(why, unsent, self.held.len(), got, self.need));
         }
         (self.len, self.poisoned) = (end, false);
         self.acked = end;
@@ -1027,6 +1052,8 @@ async fn fetch_log(
         from_seq: seq,
         max_bytes,
         times: false,
+        // (the end of what `sync` takes what the node lacks below as gone)
+        end: Some(end),
     };
     let f = mc
         .call(from, Kind::Control, Bytes::from(serde_json::to_vec(&c)?))
@@ -1341,6 +1368,14 @@ mod props {
     /// A node over TCP that answers `Nodes` with one member and anything else as `answer`
     /// says (None: it never answers): its address.
     async fn fake(answer: fn(&Control, u64) -> Option<crate::proto::Frame>) -> String {
+        fake_of(1, answer).await
+    }
+
+    /// `fake`, whose stream is on the client's first `members` nodes.
+    async fn fake_of(
+        members: u32,
+        answer: fn(&Control, u64) -> Option<crate::proto::Frame>,
+    ) -> String {
         use crate::proto::{Frame, Member};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1362,13 +1397,13 @@ mod props {
                                     None => continue,
                                 },
                                 Control::Nodes { .. } => {
-                                    let here = Member {
-                                        id: 0,
+                                    let here = |id| Member {
+                                        id,
                                         domain: String::new(),
                                         addr: String::new(),
                                     };
                                     let r = ControlResp::Nodes {
-                                        nodes: vec![here],
+                                        nodes: (0..members).map(here).collect(),
                                         dedup: None,
                                     };
                                     let body = serde_json::to_vec(&r).unwrap();
@@ -1432,6 +1467,98 @@ mod props {
         let e = client.own("acme/s").await.err().expect("fenced");
         let r = e.downcast_ref::<Refused>().copied();
         assert!(matches!(r, Some(Refused::Fenced(9))), "{e:#}");
+    }
+
+    /// A node's answer to `Promise` and to a tell (an empty copy, nothing refused), and to an
+    /// append (`Own` with a batch) as `append` says: a fake node's answers.
+    fn copy_answer(c: &Control, id: u64, append: Option<Refused>) -> Option<crate::proto::Frame> {
+        let (held, refused) = match c {
+            Control::Own { batch: Some(_), .. } => (append.map_or(1, |_| 0), append),
+            _ => (0, None),
+        };
+        let r = ControlResp::Copy {
+            fence: 1,
+            log: vec![],
+            held,
+            refused,
+            ckpt: None,
+        };
+        let body = serde_json::to_vec(&r).unwrap();
+        Some(crate::proto::Frame::new(Kind::ControlResp, id, body.into()))
+    }
+
+    /// Why (found by the Jepsen suite, jepsen/README.md: `owned` under partitions and pauses):
+    /// an append that one node took while the others refused it (a newer owner promised them)
+    /// was told refused, and a refusal says nothing of it is read; but the newer owner's
+    /// takeover may take that node's copy as the best, and acknowledge the entry. Such an
+    /// append's outcome is unknown, and the owner is poisoned (RefusedNotAcked,
+    /// crates/models/src/owned.rs, rule `refuse_unheld`). Only an append every node refused is
+    /// refused.
+    #[tokio::test]
+    async fn an_append_one_node_took_and_the_others_refused_is_no_refusal() {
+        let took_by = || fake_of(3, |c, id| copy_answer(c, id, None));
+        let took = took_by().await;
+        let fenced = || fake_of(3, |c, id| copy_answer(c, id, Some(Refused::Fenced(9))));
+        let (b, c) = (fenced().await, fenced().await);
+        let client = crate::Client::connect(&[took, b, c], "tok").unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        let e = o.append(&[(1, b"x")]).await.expect_err("not a majority");
+        assert!(e.refused().is_none(), "told refused: {e:#}");
+        assert!(o.is_poisoned());
+
+        // every node refused it: refused, as before
+        let a = fenced().await;
+        let (b, c) = (fenced().await, fenced().await);
+        let client = crate::Client::connect(&[a, b, c], "tok").unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        let e = o.append(&[(1, b"x")]).await.expect_err("refused");
+        assert!(matches!(e.refused(), Some(Refused::Fenced(9))), "{e:#}");
+
+        // exactly a majority took it, the third refused: acknowledged
+        let (a, b) = (took_by().await, took_by().await);
+        let client = crate::Client::connect(&[a, b, fenced().await], "tok").unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        assert_eq!(o.append(&[(1, b"x")]).await.expect("a majority took it"), 0);
+    }
+
+    /// Why: a node that is down was sent nothing (it could not be dialled: `NotSent`), so it
+    /// holds nothing of the append, and the others refusing it is a refusal: an owner a newer
+    /// one fenced while a node is down is told so (owned.feature). One that was sent the append
+    /// and did not answer may have taken it: the outcome is unknown.
+    #[tokio::test]
+    async fn an_append_the_others_refused_while_a_node_is_down_is_refused() {
+        let fenced = || fake_of(3, |c, id| copy_answer(c, id, Some(Refused::Fenced(9))));
+        let down = "tcp://127.0.0.1:1".to_string();
+        let client =
+            crate::Client::connect(&[fenced().await, fenced().await, down], "tok").unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        let e = o.append(&[(1, b"x")]).await.expect_err("refused");
+        assert!(matches!(e.refused(), Some(Refused::Fenced(9))), "{e:#}");
+
+        // the third takes the connection and closes it before its hello: the dial failed
+        // before any byte of the request was written, and it was sent nothing
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closes = format!("tcp://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        let client =
+            crate::Client::connect(&[fenced().await, fenced().await, closes], "tok").unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        let e = o.append(&[(1, b"x")]).await.expect_err("refused");
+        assert!(matches!(e.refused(), Some(Refused::Fenced(9))), "{e:#}");
+
+        // the third took the takeover and was silent on the append, sent once its connection
+        // was up: unknown
+        let silent = fake_of(3, |c, id| match c {
+            Control::Own { batch: Some(_), .. } => None,
+            _ => copy_answer(c, id, None),
+        });
+        let nodes = [fenced().await, fenced().await, silent.await];
+        let t = std::time::Duration::from_millis(300);
+        let client = crate::Client::connect_with_timeout(&nodes, "tok", t).unwrap();
+        let mut o = client.own("acme/s").await.expect("owner");
+        let e = o.append(&[(1, b"x")]).await.expect_err("not a majority");
+        assert!(e.refused().is_none(), "told refused: {e:#}");
+        assert!(o.is_poisoned());
     }
 
     /// Why: a copy whose first run does not start at 0 is not a log of the owner's (`run_of`

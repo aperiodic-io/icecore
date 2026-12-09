@@ -211,7 +211,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
         f(&mut s);
         s
     };
-    // (extents only in a build with agents: Darkfiber's has none)
+    // (extents only in a build with agents: Leader0's has none)
     #[cfg(feature = "agents")]
     c.streams
         .insert("ext/*".into(), class(|s| s.extents = true));
@@ -224,7 +224,7 @@ async fn an_owner_is_refused_a_stream_whose_class_retention_cuts_another_way() {
     );
     c.streams.insert("plain/*".into(), class(|_| {}));
     let node = LocalNode::start(c).await.unwrap();
-    // (a statement, not `cfg!`: the Darkfiber export strips gated items, never a macro's body)
+    // (a statement, not `cfg!`: the Leader0 export strips gated items, never a macro's body)
     #[allow(unused_mut)]
     let mut refused = vec!["kv"];
     #[cfg(feature = "agents")]
@@ -715,6 +715,7 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         from_seq: 0,
         max_bytes: 1 << 20,
         times: false,
+        end: None,
     };
     assert!(matches!(need(&by_seq), Need::Write("session")));
     let plain = Control::FetchLog {
@@ -725,6 +726,7 @@ async fn a_peer_fetches_what_readers_do_not_read_yet() {
         from_seq: 0,
         max_bytes: 1 << 20,
         times: false,
+        end: None,
     };
     assert!(matches!(need(&plain), Need::Read("session")));
 }

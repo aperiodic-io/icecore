@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"net"
 	"sort"
 
 	"github.com/klauspost/compress/zstd"
@@ -47,12 +49,14 @@ const (
 	kindTimedBatches = 17
 	// the peer protocol this client speaks, as icecore's PEER_PROTOCOL (crates/wire/src/proto.rs):
 	// 5, a Latest answer says each value's order; 6, a feed of one stream needs a cursor (which
-	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches)
-	peerProtocol = 7
-	// the oldest it takes, the one before: a node of 6 speaks every kind this client sends, and
-	// answers a read that asks for times without them, taken by the consumer's clock (counted,
-	// DedupUntimed), as icecore's OLDEST_PEER_PROTOCOL (a Latest answer without the order, of a
-	// node before 5, is still taken alone: mergeLatest)
+	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches);
+	// 8, a position says its record's order (newestPosition)
+	peerProtocol = 8
+	// the oldest it takes: a node of 6 speaks every kind this client sends, and answers a read
+	// that asks for times without them, taken by the consumer's clock (counted, DedupUntimed),
+	// and a node of 6 or 7 a position without its order, ranked below one with it
+	// (newestPosition), as icecore's OLDEST_PEER_PROTOCOL (a Latest answer without the order, of
+	// a node before 5, is still taken alone: mergeLatest)
 	oldestPeerProtocol = 6
 
 	// the most appends one AppendMany frame carries, as icecore's MAX_PARTS_PER_FRAME: a node
@@ -70,6 +74,18 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// writeFrame writes a frame of body to w: its header, then body as it is (one writev on a
+// connection), not a copy of up to 1 MiB behind 13 bytes.
+func writeFrame(w io.Writer, kind byte, reqID uint64, body []byte) error {
+	hdr := make([]byte, 13)
+	binary.LittleEndian.PutUint32(hdr, uint32(9+len(body)))
+	hdr[4] = kind
+	binary.LittleEndian.PutUint64(hdr[5:], reqID)
+	bufs := net.Buffers{hdr, body}
+	_, err := bufs.WriteTo(w)
+	return err
+}
+
 func encodeFrame(kind byte, reqID uint64, body []byte) []byte {
 	b := make([]byte, 13, 13+len(body))
 	binary.LittleEndian.PutUint32(b, uint32(9+len(body)))
@@ -85,7 +101,11 @@ func encodeAppend(copies byte, batch []byte) []byte {
 
 // encodeAppendMany is an AppendMany body: repeated (u32 len | append), each an Append body.
 func encodeAppendMany(appends [][]byte) []byte {
-	var b []byte
+	size := 0
+	for _, a := range appends {
+		size += 4 + len(a)
+	}
+	b := make([]byte, 0, size)
 	for _, a := range appends {
 		b = binary.LittleEndian.AppendUint32(b, uint32(len(a)))
 		b = append(b, a...)
@@ -142,13 +162,47 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 		return nil, errors.New("icecore: sequence overflow")
 	}
 	le := binary.LittleEndian
-	b := []byte("PCB3")
+	// the payloads compressed first, so that the batch's size is known before its first byte:
+	// one allocation, not a 1 MiB batch grown by doubling; and a compressed batch holds its own
+	// size, not its payloads' (it is held in flight, counted by its length)
+	var block []byte
+	payloads := 0
+	for _, e := range events {
+		payloads += len(e.payload)
+	}
+	if compress {
+		raw := make([]byte, 0, payloads)
+		for _, e := range events {
+			raw = append(raw, e.payload...)
+		}
+		if codec == Zstd {
+			block = zstdEnc.EncodeAll(raw, nil)
+		} else {
+			block = make([]byte, lz4.CompressBlockBound(len(raw)))
+			n, err := lz4.CompressBlock(raw, block, nil)
+			if err != nil {
+				return nil, err
+			}
+			block = block[:n]
+		}
+	}
+	size := 4 + 2 + len(log.Stream) + 2 + len(log.Writer) + 8 + 8 + 4 + 8 + 4
+	for _, e := range events {
+		size += 14 + len(e.key)
+	}
+	if compress {
+		size += 4 + 4 + len(block)
+	} else {
+		size += payloads
+	}
+	magic := "PCB3"
 	switch codec {
 	case LZ4:
-		b = []byte("PCZ4")
+		magic = "PCZ4"
 	case Zstd:
-		b = []byte("PCZ5")
+		magic = "PCZ5"
 	}
+	b := append(make([]byte, 0, size), magic...)
 	for _, n := range []string{log.Stream, log.Writer} {
 		b = le.AppendUint16(b, uint16(len(n)))
 		b = append(b, n...)
@@ -157,12 +211,8 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 	b = le.AppendUint64(b, firstSeq)
 	b = le.AppendUint32(b, uint32(len(events)))
 	b = le.AppendUint64(b, 0) // ident 0: the batch is its own identity
-	var raw []byte
 	if compress {
-		for _, e := range events {
-			raw = append(raw, e.payload...)
-		}
-		b = le.AppendUint32(b, uint32(len(raw)))
+		b = le.AppendUint32(b, uint32(payloads))
 	}
 	for _, e := range events {
 		if len(e.key) > maxKey || len(e.payload) >= dropped {
@@ -176,18 +226,9 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, codec BatchCodec)
 			b = append(b, e.payload...)
 		}
 	}
-	if codec == Zstd {
-		block := zstdEnc.EncodeAll(raw, nil)
+	if compress {
 		b = le.AppendUint32(b, uint32(len(block)))
 		b = append(b, block...)
-	} else if compress {
-		block := make([]byte, lz4.CompressBlockBound(len(raw)))
-		n, err := lz4.CompressBlock(raw, block, nil)
-		if err != nil {
-			return nil, err
-		}
-		b = le.AppendUint32(b, uint32(n))
-		b = append(b, block[:n]...)
 	}
 	if len(b)+4 > maxBatchBytes {
 		return nil, fmt.Errorf("icecore: batch too large (%d bytes)", len(b)+4)
@@ -296,11 +337,17 @@ func parseBatch(b []byte) (*batch, error) {
 	} else if !v1 {
 		r.u32() // ident
 	}
-	if r.err == nil && (stream == "" || writer == "" || count == 0 || count > maxEvents ||
-		first+uint64(count) < first) {
+	// (refused before anything is sized from count: a batch cut short after it, from a node or the
+	// network, must not size 2^32 events)
+	if r.err != nil {
+		return nil, r.err
+	}
+	if stream == "" || writer == "" || count == 0 || count > maxEvents ||
+		first+uint64(count) < first {
 		return nil, errors.New("icecore: bad batch header")
 	}
 	p.first, p.end = first, first+uint64(count)
+	p.events, p.keys = make([]Event, 0, count), make([][]byte, 0, count)
 	ev := func(i int, t uint64, key, payload []byte) {
 		p.events = append(p.events, Event{Stream: stream, Writer: writer, Epoch: p.log.Epoch,
 			Seq: first + uint64(i), EventTimeUs: t, Payload: payload})

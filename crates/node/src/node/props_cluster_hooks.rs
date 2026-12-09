@@ -155,6 +155,7 @@ async fn a_peer_s_repair_does_not_wait_for_the_tenants_classes() {
         from_seq: 0,
         max_bytes: 1 << 10,
         times: false,
+        end: None,
     };
     assert!(control(&node, Ident::Peer(1, 7), &fetch).await.is_ok());
     let e = control(&node, Ident::Client, &fetch).await.unwrap_err();

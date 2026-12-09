@@ -619,6 +619,16 @@ impl Gateway {
                         };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
+                    // (and its group's position, of as many nodes as meet every two copies of a
+                    // commit: the Resume model in crates/models/src/consumers.rs)
+                    Control::Position {
+                        ref group,
+                        ref stream,
+                    } => {
+                        let (cursor, order) = self.client.position(group, stream).await?;
+                        let r = ControlResp::Cursor { cursor, order };
+                        Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
+                    }
                     // applied again, a delete forgets a writer that started in between: sent
                     // to one node at most
                     Control::Delete { .. } => {
@@ -1132,6 +1142,7 @@ mod props {
                 from_seq: 0,
                 max_bytes: 1 << 20,
                 times: false,
+                end: None,
             },
         ];
         let mut out = BytesMut::new();
@@ -1337,7 +1348,7 @@ mod model_latest {
     use super::*;
     use crate::admit::testing::Counted;
 
-    /// A stand-in node: `answer` to `Latest`, a refusal to anything else.
+    /// A stand-in node: `answer` to `Latest` and `Position`, a refusal to anything else.
     async fn node(answer: ControlResp) -> String {
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1355,7 +1366,7 @@ mod model_latest {
                                 Frame::new(Kind::Ack, f.req_id, p.into())
                             }
                             _ => match serde_json::from_slice(&f.body) {
-                                Ok(Control::Latest { .. }) => {
+                                Ok(Control::Latest { .. } | Control::Position { .. }) => {
                                     Frame::new(Kind::ControlResp, f.req_id, body.clone())
                                 }
                                 _ => Frame::new(Kind::Error, f.req_id, Bytes::from_static(b"no")),
@@ -1413,6 +1424,45 @@ mod model_latest {
             ];
             let at = nodes.iter().position(|n| *n == &behind);
             assert_eq!(got, want, "the node behind at {at:?}");
+        }
+    }
+
+    /// Why: a tenant's SDK reopens its group through the gateway as through one node, and the
+    /// gateway asked one node, which can be one that missed the commit (the one-node read
+    /// Jepsen's cursor workload caught; a late commit is the ordering rule's,
+    /// `MC_resume_node_time`): it reads as many as meet every two copies of a commit and
+    /// answers the newest by its order (the Resume model in crates/models/src/consumers.rs),
+    /// wherever the node behind is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_reopens_through_the_door_at_a_commit_one_node_missed() {
+        let at = |seq, time| ControlResp::Cursor {
+            cursor: Some(vec![("w".into(), 1, seq)]),
+            order: vec![(time, "w".into(), 1, 0)],
+        };
+        let behind = node(at(15, 1)).await;
+        let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);
+        for nodes in [[&behind, &a, &b], [&a, &behind, &b], [&a, &b, &behind]] {
+            let config = format!(
+                r#"{{"nodes": {}, "node_token": "tok",
+                    "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}]}}"#,
+                serde_json::to_string(&nodes).unwrap()
+            );
+            let cfg: Config = serde_json::from_str(&config).unwrap();
+            let admit = Counted::new();
+            let shared = Shared::open(&cfg, move |_| admit as Arc<dyn Admit>).unwrap();
+            let gw = Gateway::open_with(cfg, shared);
+            let door = gw
+                .spawn_listener("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let sdk = icecore_client::Client::connect(&[format!("tcp://{door}")], "acme").unwrap();
+            let start = icecore_client::Start::Committed {
+                or: Box::new(icecore_client::Start::Beginning),
+            };
+            let c = sdk.consumer("acme/s", "g", start).await.unwrap();
+            let got: Vec<u64> = c.cursor().values().copied().collect();
+            let at = nodes.iter().position(|n| *n == &behind);
+            assert_eq!(got, [18], "the node behind at {at:?}");
         }
     }
 }

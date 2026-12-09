@@ -905,3 +905,88 @@ func TestANodeThatTakesPartOfABatchIsNotSynced(t *testing.T) {
 		t.Fatalf("told gone %v", gone)
 	}
 }
+
+// fencesAppends is an acceptor that takes every owner's takeover and tell, and refuses every
+// batch as a node a newer owner promised (fenced at 9).
+func fencesAppends(a *acceptor) func(map[string]json.RawMessage) (byte, []byte) {
+	return func(req map[string]json.RawMessage) (byte, []byte) {
+		if _, batch := req["batch"]; string(req["op"]) == `"own"` && batch && string(req["batch"]) != "null" {
+			return kindControlResp, []byte(`{"op":"copy","fence":9,"log":[],"held":0,"refused":{"fenced":9}}`)
+		}
+		return a.answer(req)
+	}
+}
+
+// Why (found by the Jepsen suite, jepsen/README.md: `owned`): an append one node took while
+// the others refused it was told refused, which says nothing of it is read; but a newer owner's
+// takeover may take that node's copy as the best and acknowledge the entry. Its outcome is
+// unknown and the owner poisoned (RefusedNotAcked, crates/models/src/owned.rs, rule
+// refuse_unheld); an append every node refused is still refused (Rust's not_taken).
+func TestAnAppendOneNodeTookAndTheOthersRefusedIsNoRefusal(t *testing.T) {
+	ctx := context.Background()
+	took := fakeOwned(t, 3, (&acceptor{}).answer)
+	b, c := fakeOwned(t, 3, fencesAppends(&acceptor{})), fakeOwned(t, 3, fencesAppends(&acceptor{}))
+	o, err := ownedClient(t, took, b, c).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = o.Append(ctx, []OwnedEvent{{1, []byte("x")}})
+	var r *Refused
+	if err == nil || errors.As(err, &r) || !o.poisoned {
+		t.Fatalf("told refused, or not poisoned: %v", err)
+	}
+
+	a := fakeOwned(t, 3, fencesAppends(&acceptor{}))
+	b, c = fakeOwned(t, 3, fencesAppends(&acceptor{})), fakeOwned(t, 3, fencesAppends(&acceptor{}))
+	o, err = ownedClient(t, a, b, c).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = o.Append(ctx, []OwnedEvent{{1, []byte("x")}})
+	if !errors.As(err, &r) || *r != (Refused{RefusedFenced, 9}) {
+		t.Fatalf("not refused: %v", err)
+	}
+}
+
+// Why: a node that is down was sent nothing (it could not be dialled), so it holds nothing of
+// the append, and the others refusing it is a refusal: an owner a newer one fenced while a
+// node is down is told so (owned.feature; Rust's
+// an_append_the_others_refused_while_a_node_is_down_is_refused).
+func TestAnAppendTheOthersRefusedWhileANodeIsDownIsRefused(t *testing.T) {
+	ctx := context.Background()
+	a, b := fakeOwned(t, 3, fencesAppends(&acceptor{})), fakeOwned(t, 3, fencesAppends(&acceptor{}))
+	o, err := ownedClient(t, a, b, "tcp://127.0.0.1:1").Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = o.Append(ctx, []OwnedEvent{{1, []byte("x")}})
+	var r *Refused
+	if !errors.As(err, &r) || *r != (Refused{RefusedFenced, 9}) {
+		t.Fatalf("not refused: %v", err)
+	}
+
+	// the third takes the connection and closes it before its hello: sent nothing either
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	a, b = fakeOwned(t, 3, fencesAppends(&acceptor{})), fakeOwned(t, 3, fencesAppends(&acceptor{}))
+	o, err = ownedClient(t, a, b, "tcp://"+l.Addr().String()).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = o.Append(ctx, []OwnedEvent{{1, []byte("x")}})
+	if !errors.As(err, &r) || *r != (Refused{RefusedFenced, 9}) {
+		t.Fatalf("not refused: %v", err)
+	}
+}

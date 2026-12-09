@@ -618,7 +618,7 @@ fn replicate_frames_in_flight() -> usize {
 }
 
 fn flush_bytes() -> u64 {
-    256 << 10 // Redpanda's raft_replica_max_pending_flush_bytes
+    8 << 20 // node-wide shared WAL (256 KiB per-partition caps a node WAL at ~128 MB/s)
 }
 
 fn segment_size() -> u64 {

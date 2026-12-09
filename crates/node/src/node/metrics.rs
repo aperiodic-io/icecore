@@ -101,16 +101,19 @@ impl LocalNode {
                 "icecore_retention_trimmed_batches_total{{stream=\"{key}\"}} {n}\n"
             ));
         }
-        // the write gate: whether it is closed now, and what it refused, for what
+        // the write gate: whether it is closed now, what it refused, for what, and what it does
+        // not know (a volume of no size, no memory figure: that half open)
         let closed = self.gate.closed();
         for (name, kind) in [
             ("icecore_write_gate_closed", "gauge"),
             ("icecore_write_gate_refused_total", "counter"),
+            ("icecore_write_gate_unknown", "gauge"),
         ] {
             out.push_str(&format!("# TYPE {name} {kind}\n"));
             for (i, r) in crate::gate::RESOURCES.iter().enumerate() {
-                let v = match kind {
-                    "gauge" => (closed == Some(i)) as u64,
+                let v = match name {
+                    "icecore_write_gate_closed" => (closed == Some(i)) as u64,
+                    "icecore_write_gate_unknown" => self.gate.unknown(i) as u64,
                     _ => self.gate.refused[i].load(Ordering::Relaxed),
                 };
                 out.push_str(&format!("{name}{{resource=\"{r}\"}} {v}\n"));
@@ -375,14 +378,19 @@ impl LocalNode {
             "# TYPE icecore_logs_held_at_gap gauge\nicecore_logs_held_at_gap {held}"
         );
         // memory
-        let ((indexed, pending), memory) =
-            (self.dedup.lock().as_ref()).map_or(((0, 0), 0), |d| (d.entries(), d.memory_bytes()));
+        let ((indexed, pending), memory, (window, second)) = (self.dedup.lock().as_ref())
+            .map_or(((0, 0), 0, (0, 0)), |d| {
+                (d.entries(), d.memory_bytes(), d.capped)
+            });
         let _ = writeln!(
             out,
             "# TYPE icecore_dedup_entries gauge\n\
              icecore_dedup_entries{{state=\"indexed\"}} {indexed}\n\
              icecore_dedup_entries{{state=\"pending\"}} {pending}\n\
-             # TYPE icecore_dedup_memory_bytes gauge\nicecore_dedup_memory_bytes {memory}"
+             # TYPE icecore_dedup_memory_bytes gauge\nicecore_dedup_memory_bytes {memory}\n\
+             # TYPE icecore_dedup_capped_ids_total counter\n\
+             icecore_dedup_capped_ids_total{{dropped=\"window\"}} {window}\n\
+             icecore_dedup_capped_ids_total{{dropped=\"second\"}} {second}"
         );
         if let Some((cpu, rss, fds)) = process() {
             let _ = writeln!(

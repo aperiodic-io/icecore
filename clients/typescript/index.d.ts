@@ -145,7 +145,10 @@ export class Icecore {
   append(stream: string, body: string | Uint8Array): Promise<{ writer: string; epoch: bigint; seq: number }>;
   /** A writer that encodes its events (the codec, as WebAssembly) and sends what each adds,
    *  each under a key that names its batch: stored once however often it is sent. An append
-   *  that failed is sent again before the next one. One append at a time. */
+   *  that failed is sent again before the next one. One append at a time. Two writers never
+   *  share a `writer` and `epoch`; one resumed at an `epoch` saved before sends an event whose
+   *  outcome was unknown again with the same bytes, or takes a new epoch: other bytes at the
+   *  same sequence are a conflict, and the nodes may keep either. */
   writer(stream: string, options?: { writer?: string; epoch?: bigint }): Writer;
   /** Takes the stream over as its owner at a new epoch; the gateway holds the owner. Every
    *  event below `nextSeq` is acknowledged. `encode`: the owner's appends are encoded. */

@@ -832,6 +832,7 @@ async fn no_read_serves_what_is_past_a_stream_s_age_limit_though_no_pass_ran() {
         from_seq: 0,
         max_bytes: 1 << 20,
         times: false,
+        end: None,
     };
     assert_eq!(batches(&node, &cursor("s/1")).await, [0u64; 0]);
     assert_eq!(batches(&node, &fetch("s/2")).await, [0u64; 0]);
@@ -850,7 +851,7 @@ async fn no_read_serves_what_is_past_a_stream_s_age_limit_though_no_pass_ran() {
         time_ms: 0,
     };
     match node.control(at, Ident::Client).await.unwrap() {
-        ControlResp::Cursor { cursor } => assert_eq!(cursor.unwrap(), [("w".into(), 1, 1)]),
+        ControlResp::Cursor { cursor, .. } => assert_eq!(cursor.unwrap(), [("w".into(), 1, 1)]),
         r => panic!("{r:?}"),
     }
     // a live feed of the stream from its start

@@ -66,10 +66,14 @@ pub struct Streams {
     /// What they keep (`len`), kept as they change: a sum over the streams per check would
     /// be a walk of every stream per batch.
     total: usize,
-    /// The second a squeeze last found nothing older to take, and the passes it made: past
-    /// the cap within one second nothing more can go, so it does not walk every id again.
-    squeezed_s: Option<u64>,
+    /// The passes the cap made.
     squeezes: u64,
+    /// Ids the cap dropped: (shortening the windows, of the current second): `/metrics`'
+    /// `icecore_dedup_capped_ids_total`. The second's are the loud ones: past them a resend of
+    /// a dropped stream's event within the second is no duplicate.
+    pub capped: (u64, u64),
+    /// When the cap last warned that it dropped a second's ids (once a minute at most).
+    warned_s: Option<u64>,
 }
 
 impl Streams {
@@ -81,8 +85,9 @@ impl Streams {
             by_stream: Default::default(),
             max_total: usize::MAX,
             total: 0,
-            squeezed_s: None,
             squeezes: 0,
+            capped: (0, 0),
+            warned_s: None,
         }
     }
 
@@ -111,26 +116,51 @@ impl Streams {
     }
 
     /// `f` on the stream's index, its change counted in `total`, then the cross-stream cap: past
-    /// it every stream's oldest quarter goes, again until the ids are within it or what is left
-    /// is the current second's (soft there, as each stream's cap is).
+    /// it every stream's oldest quarter goes, again until the ids are within it. What is left
+    /// past it is the current second's: the largest streams' indexes go whole, down to three
+    /// quarters of the cap (a release node takes millions of ids a second, so a second's were
+    /// no bound). A stream whose index went holds no id of that second: a resend of one of its
+    /// events then is not a duplicate (dedup ids are best effort past the cap; a batch's
+    /// identity still makes its byte-identical retry one, `Store::reserve`).
     fn counted(&mut self, stream: &str, now_s: u64, f: impl FnOnce(&mut Dedup)) {
         let d = self.of(stream);
         let before = d.len();
         f(d);
         let after = d.len();
         self.total = self.total + after - before;
-        while self.total > self.max_total && self.squeezed_s != Some(now_s) {
+        while self.total > self.max_total {
             self.squeezes += 1;
             let mut old = false;
             for d in self.by_stream.values_mut() {
                 old |= d.squeeze(now_s);
             }
-            self.total = self.len();
-            if !old {
-                // Limitation: one second's ids are kept past the cap (as each stream's cap
-                // does); a restart's rebuild records its window in one or two seconds, so its
-                // ids are bounded by the window, not the cap, until the clock moves on
-                self.squeezed_s = Some(now_s);
+            let left = self.len();
+            self.capped.0 += (self.total - left) as u64;
+            self.total = left;
+            if !old && self.total > self.max_total {
+                let mut by_size: Vec<(usize, String)> = (self.by_stream.iter())
+                    .map(|(k, d)| (d.len(), k.clone()))
+                    .collect();
+                by_size.sort_unstable_by(|a, b| b.cmp(a));
+                let to = self.max_total - self.max_total / 4;
+                for (n, k) in by_size {
+                    if self.total <= to {
+                        break;
+                    }
+                    self.by_stream.remove(&k);
+                    self.total -= n;
+                    self.capped.1 += n as u64;
+                }
+                if self.warned_s.is_none_or(|t| t + 60 <= now_s) {
+                    self.warned_s = Some(now_s);
+                    tracing::warn!(
+                        "dedup: past dedup_max_total_entries ({}) within one second; streams' ids \
+                         dropped, {} so far: dedup ids are best effort within the second \
+                         (icecore_dedup_capped_ids_total)",
+                        self.max_total,
+                        self.capped.1
+                    );
+                }
             }
         }
     }
@@ -282,6 +312,15 @@ impl Dedup {
     /// at its own cap (the current second's never). Whether it kept anything older than now.
     fn squeeze(&mut self, now_s: u64) -> bool {
         self.oldest_s = self.oldest_s.max(now_s.saturating_sub(self.window_s));
+        // from the oldest second it holds: a step through seconds that hold no id takes
+        // nothing, and the cap's loop took one a pass (a new index starts at 0: ~23 empty
+        // passes for each, every time the cap bit)
+        let held = (self.seen.values().map(|&t| t - 1))
+            .chain(self.pending.iter().map(|e| e.1))
+            .min();
+        if let Some(r) = held {
+            self.oldest_s = self.oldest_s.max(self.abs(r));
+        }
         if self.oldest_s < now_s {
             self.oldest_s += ((now_s - self.oldest_s) / 4).max(1);
         }
@@ -740,8 +779,10 @@ mod model {
         /// every stream it took within the window: unbounded across streams (docs/MEMORY.md).
         /// Past `dedup_max_total_entries` every stream's oldest quarter goes, as one stream's
         /// at its own cap (the windows shorten, memory does not grow): the count it keeps is
-        /// exact, the ids it keeps stay within the cap but for the current second's (the soft
-        /// edge each stream's cap has), and no id is ever claimed a duplicate it was not.
+        /// exact, the ids it keeps stay within the cap after every check and record, the
+        /// current second's too (a release node takes millions of ids a second: a soft edge
+        /// there was no bound, 4.9 million ids against a cap of 1.2 million), and no id is
+        /// ever claimed a duplicate it was not.
         #[test]
         fn past_the_cross_stream_cap_every_stream_s_window_shortens_and_none_lies(
             total in 1usize..24,
@@ -774,13 +815,7 @@ mod model {
                     }
                     prop_assert_eq!(s.total, s.len(), "the count it keeps");
                     // (as of the last check or record: the cap is kept as ids come)
-                    if s.len() > total && !matches!(op, Op::Tick(_)) {
-                        let rel = |d: &Dedup| d.rel(now);
-                        for d in s.by_stream.values() {
-                            prop_assert!(d.seen.values().all(|&t| t == rel(d) + 1), "only this second's past the cap");
-                            prop_assert!(d.pending.iter().all(|e| e.1 == rel(d)));
-                        }
-                    }
+                    prop_assert!(s.len() <= total, "{} ids kept past a cap of {}", s.len(), total);
                 }
             }
             s.forget("a");
@@ -840,18 +875,31 @@ mod model {
         }
     }
 
-    /// Why: the ids of the current second are never taken, so once they alone pass the cap a
-    /// squeeze takes nothing; each later batch of that second walked every id of every stream
-    /// again (a restart's rebuild, all in one second: quadratic, minutes at a 1.2M cap). A
-    /// second's squeezes stop once one finds nothing older.
+    /// Why: a squeeze walks every id. Once the current second's alone passed the cap, each
+    /// later batch of that second walked them all again (a restart's rebuild, all in one
+    /// second: quadratic, minutes at a 1.2M cap); and a squeeze from an index's oldest
+    /// possible second, not its oldest id's, took a pass per empty step. Now a pass that
+    /// finds nothing older takes whole indexes down to three quarters of the cap: the next
+    /// pass is a quarter of the cap's ids away, linear in the ids.
     #[test]
     fn past_the_cap_within_one_second_a_squeeze_is_not_walked_again() {
         let mut s = Streams::new(600, 3, 1 << 20).capped(100);
         for j in 0..1000u64 {
             s.record(&format!("s{}", j % 10), &[j], 500);
         }
-        // (one call's passes close the gap by quarters, ~23 here; before: one a call after)
+        // (one pass per quarter of the cap's ids, ~27 here; before: 621 with the cap made hard
+        // alone, one a call)
         assert!(s.squeezes < 64, "{} squeezes in one second", s.squeezes);
+        // every id the cap took is counted, once (`icecore_dedup_capped_ids_total`): all of
+        // one second, so the indexes' (`capped.1`)
+        let (window, second) = s.capped;
+        assert_eq!(
+            s.len() as u64 + window + second,
+            1000,
+            "{:?} of 1000",
+            s.capped
+        );
+        assert!(second > 0, "{:?}", s.capped);
         s.record("s0", &[5000], 501);
         assert!(
             s.len() <= 101,

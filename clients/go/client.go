@@ -309,7 +309,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 	if ok {
 		_ = c.nc.SetWriteDeadline(d)
 	}
-	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	err := writeFrame(c.nc, kind, id, body)
 	if ok { // (this request's, not the shared connection's later writes')
 		_ = c.nc.SetWriteDeadline(time.Time{})
 	}
@@ -337,7 +337,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 func (c *conn) send(kind byte, id uint64, body []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	err := writeFrame(c.nc, kind, id, body)
 	if err != nil {
 		c.fail(err)
 	}
@@ -472,7 +472,7 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	defer cancel()
 	c, err := cl.link(ctx, i)
 	if err != nil {
-		return frame{}, err
+		return frame{}, notSent{err}
 	}
 	f, err := c.call(ctx, kind, body)
 	if err != nil {
@@ -480,6 +480,12 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	}
 	return f, err
 }
+
+// notSent is a request's error when node i could not be dialled: it was sent nothing, unlike
+// one sent and not answered, which it may have applied (Rust's icecore_wire NotSent).
+type notSent struct{ error }
+
+func (e notSent) Unwrap() error { return e.error }
 
 // drop takes c off link i, if it is still there, and fails it.
 func (cl *Client) drop(i int, c *conn, err error) {
@@ -737,7 +743,13 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 	case startTime:
 		req.TimeMs = &s.timeMs
 	case startCommitted:
-		req = control{Op: "position", Group: group, Stream: stream}
+		switch w, err := cl.position(ctx, stream, group); {
+		case err != nil:
+			return nil, err
+		case w != nil:
+			return cursorFromWire(*w), nil
+		}
+		return cl.resolve(ctx, stream, group, *s.or)
 	}
 	_, r, err := cl.control(ctx, cl.preferred(stream), req)
 	switch {
@@ -745,8 +757,6 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 		return nil, err
 	case r.Op == "cursor" && r.Cursor != nil:
 		return cursorFromWire(*r.Cursor), nil
-	case r.Op == "cursor" && s.kind == startCommitted:
-		return cl.resolve(ctx, stream, group, *s.or)
 	}
 	return nil, fmt.Errorf("icecore: unexpected %s response", r.Op)
 }
@@ -761,31 +771,51 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 	its, _, err := cl.nodesOf(ctx, stream, start)
 	nodes := readers(its, err, len(cl.addrs), start)
 	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
-	body, _ := json.Marshal(control{Op: "latest", Stream: stream})
-	// the need nodes at once, and the next for each that fails
+	answers, err := cl.askQuorum(ctx, nodes, need, control{Op: "latest", Stream: stream}, "latest")
+	if err != nil {
+		return nil, err
+	}
+	as := make([]latestAnswer, len(answers))
+	for i, a := range answers {
+		as[i] = latestAnswer{a.r.entries(), a.r.Order, a.r.Floor}
+	}
+	return mergeLatest(as).entries, nil
+}
+
+// placed is a node's answer, with the node's place in the order asked.
+type placed struct {
+	at int
+	r  controlResp
+}
+
+// askQuorum asks the first need of nodes at once, and the next for each that fails or answers
+// other than op: the answers, once need have; with fewer, once every node was asked, those it
+// has and an error (Rust's Client::ask_quorum).
+func (cl *Client) askQuorum(ctx context.Context, nodes []int, need int, req control, op string) ([]placed, error) {
+	body, _ := json.Marshal(req)
 	type result struct {
-		a   latestAnswer
+		a   placed
 		err error
 	}
 	results := make(chan result, len(nodes))
-	ask := func(node int) {
-		f, err := cl.call(ctx, node, kindControl, body)
+	ask := func(at int) {
+		f, err := cl.call(ctx, nodes[at], kindControl, body)
 		var r controlResp
 		switch {
 		case err != nil:
 		case f.kind != kindControlResp:
 			err = fmt.Errorf("icecore: unexpected frame kind %d", f.kind)
-		case json.Unmarshal(f.body, &r) != nil || r.Op != "latest":
-			err = fmt.Errorf("icecore: unexpected answer to latest: %.100s", f.body)
+		case json.Unmarshal(f.body, &r) != nil || r.Op != op:
+			err = fmt.Errorf("icecore: unexpected answer to %s: %.100s", req.Op, f.body)
 		}
-		results <- result{latestAnswer{r.entries(), r.Order, r.Floor}, err}
+		results <- result{placed{at, r}, err}
 	}
 	next, asking := 0, 0
 	for ; next < min(need, len(nodes)); next++ {
 		asking++
-		go ask(nodes[next])
+		go ask(next)
 	}
-	var answers []latestAnswer
+	var answers []placed
 	var last error
 	for asking > 0 {
 		r := <-results
@@ -796,15 +826,69 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 			answers = append(answers, r.a)
 		}
 		if len(answers) == need {
-			return mergeLatest(answers).entries, nil
+			return answers, nil
 		}
 		if len(answers)+asking < need && next < len(nodes) {
 			asking++
-			go ask(nodes[next])
+			go ask(next)
 			next++
 		}
 	}
-	return nil, fmt.Errorf("icecore: %d of the %d nodes needed answered: %w", len(answers), need, last)
+	// (and the answers it has: a reader that can settle for fewer takes them)
+	return answers, fmt.Errorf("icecore: %d of the %d nodes needed answered: %w", len(answers), need, last)
+}
+
+// position is group's committed position on stream, read from as many of the client's nodes
+// as meet every two copies of a commit (n - 1 of n), the newest by newestPosition (the Resume
+// model in icecore's crates/models/src/consumers.rs, `quorum_read`; Rust's Client::position):
+// one node, down while a commit was acknowledged and not yet repaired, answers an older one, or
+// none. That holds when a commit is acknowledged on two nodes (target_copies 2 or more, in two
+// failure domains), and when that many answer: with fewer up, the newest of those that answer,
+// no worse than one node's (this client logs nothing: the SDK's doc and the spec say so).
+// Limitation: the nodes the client was given, not the cluster's list; given fewer, it reads
+// n - 1 of those.
+func (cl *Client) position(ctx context.Context, stream, group string) (*wireCursor, error) {
+	n, start := len(cl.addrs), cl.preferred(stream)
+	nodes := make([]int, n)
+	for i := range nodes {
+		nodes[i] = (start + i) % n
+	}
+	need := n - min(n, 2) + 1 // meets every two nodes a commit is acknowledged on (Node::majority)
+	req := control{Op: "position", Group: group, Stream: stream}
+	answers, err := cl.askQuorum(ctx, nodes, need, req, "cursor")
+	if len(answers) == 0 {
+		return nil, err
+	}
+	return newestPosition(answers), nil
+}
+
+// newestPosition is the newest of nodes' answers to a position (Rust's newest_position): by
+// the order its node keeps its record by when every answer that holds a position says it, of
+// equals the first asked's. An order says only that its node is of peer protocol 8, not that
+// its record is newer than one a node of 7 answers without it (a node just restarted into 8 is
+// the one behind): with such an answer among them, the first asked's is taken (the stream's
+// preferred node's, the one answer taken before). An answer of no position says nothing of
+// the others.
+func newestPosition(answers []placed) *wireCursor {
+	var held []placed
+	keyed := true
+	for _, a := range answers {
+		if a.r.Cursor != nil {
+			held = append(held, a)
+			keyed = keyed && len(a.r.Order) > 0
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	sort.Slice(held, func(i, j int) bool { return held[i].at < held[j].at })
+	best := held[0]
+	for _, a := range held[1:] {
+		if keyed && best.r.Order[0].less(a.r.Order[0]) {
+			best = a
+		}
+	}
+	return best.r.Cursor
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
@@ -1116,19 +1200,24 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
-	// once: the stream's first node, and as many copies as its nodes say, two at most (not the
-	// one of a cluster of one, for a client given one node of many; nor more than a stream on
-	// one node takes)
+	// once: the stream's nodes, and as many copies as they say, two at most (not the one of a
+	// cluster of one, for a client given one node of many; nor more than a stream on one node
+	// takes). Without a dedup window, independent writer logs spread across all holders so one
+	// node does not take every origin append; with dedup, all writers stay on its[0].
 	if !p.asked {
 		p.home = p.cl.preferred(p.log.Stream)
-		if its, n, err := p.cl.nodesOf(ctx, p.log.Stream, p.home); err == nil {
-			p.home, p.copies = its[0], byte(min(n, 2))
+		if its, n, dedup, err := p.cl.nodesAndDedup(ctx, p.log.Stream, p.home); err == nil {
+			home := its[0]
+			if dedup == nil && len(its) > 1 {
+				home = its[xxh3.HashString(p.log.Stream+"\x00"+p.log.Writer)%uint64(len(its))]
+			}
+			p.home, p.copies = home, byte(min(n, 2))
 		}
 		p.asked = true
 	}
 	p.put(ctx, ids, b, p.log.Epoch)
 	p.nextSeq += uint64(len(p.events))
-	p.events, p.bytes = nil, 0
+	p.events, p.bytes = p.events[:0], 0 // (its room kept for the next batch)
 	return nil
 }
 
