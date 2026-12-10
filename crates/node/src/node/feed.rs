@@ -535,6 +535,7 @@ impl LocalNode {
             let batches = Self::readable(batches, &end);
             if batches.is_empty() {
                 drop(room);
+                self.feed_idles.fetch_add(1, Ordering::Relaxed);
                 // Caught up: the batches newly readable come from the ring (`Watch::live`, pushed
                 // by `Store::mark_durable`), without the store's lock or a read. Anything else
                 // that changes what a read gives (a replace, a delete, a move, a gap closed out

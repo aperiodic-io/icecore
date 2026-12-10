@@ -61,6 +61,18 @@ impl Store {
         }
     }
 
+    /// How many writer logs `log`'s stream holds, if a batch of `log` would make it more than
+    /// `max`: `log` is not one of them (`max_writer_logs_per_stream`, docs/MEMORY.md finding 8).
+    /// A log retired, holding nothing, is not one of them either. None also when the stream
+    /// does not wake: the append goes on, and its reserve says why.
+    pub fn opens_past(&self, log: &LogId, max: u64) -> Option<usize> {
+        let mut g = self.inner.lock();
+        self.wake(&mut g, &log.stream, false).then_some(())?;
+        let s = g.streams.get(&log.stream)?;
+        let held = g.ix_of(log).is_some_and(|i| s.logs.contains(&i));
+        (!held && s.logs.len() as u64 >= max).then_some(s.logs.len())
+    }
+
     pub fn reserve(&self, b: &Batch) -> Reserve {
         self.reserve_as(b, false)
     }

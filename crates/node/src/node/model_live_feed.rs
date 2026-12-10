@@ -63,6 +63,19 @@ async fn recv_confirm(rx: &mut mpsc::Receiver<Frame>) {
     assert!(f.body.is_empty(), "confirm frame must be empty");
 }
 
+/// Waits until a feed has parked more often than `since` (`feed_idles`): caught up, its reads
+/// done, and on the direct-multicast ring.
+async fn parked(node: &LocalNode, since: u64) {
+    let deadline = crate::clock::tokio_now() + Duration::from_secs(30);
+    while node.feed_idles.load(Ordering::Relaxed) <= since {
+        assert!(
+            crate::clock::tokio_now() < deadline,
+            "the feed never parked"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn recv_batch(rx: &mut mpsc::Receiver<Frame>) -> Batch {
     let f = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -369,6 +382,9 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     let (tx1, mut rx1) = mpsc::channel(16);
     let f1 = tokio::spawn(node.clone().push_loop(sub_frame("s", vec![], 1), key, tx1));
     recv_confirm(&mut rx1).await;
+    // (parked, past its first read: a batch that lands before it reads goes out with that read,
+    // read before the key was refused, `feed_goes_on`; CI: a Push, not the Error)
+    parked(&node, 0).await;
 
     ext.allowed.store(false, Ordering::Release);
     let b0 = Batch::parse(make_batch("s", "w1", 1, 0, b"a")).unwrap();
@@ -382,6 +398,8 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
 
     // 2. Stream no longer held while parked on direct multicast.
     ext.allowed.store(true, Ordering::Release);
+    // (counted before it opens: it can park on its own before the test reads b0)
+    let idles = node.feed_idles.load(Ordering::Relaxed);
     let (tx2, mut rx2) = mpsc::channel(16);
     let f2 = tokio::spawn(
         node.clone()
@@ -390,6 +408,7 @@ async fn direct_multicast_enforces_holds_and_key_revocation() {
     recv_confirm(&mut rx2).await;
     // Drain b0 so feed is caught up and parked in direct-multicast loop.
     assert_eq!(recv_batch(&mut rx2).await.id.first_seq, 0);
+    parked(&node, idles).await;
 
     ext.held.store(false, Ordering::Release);
     let b1 = Batch::parse(make_batch("s", "w1", 1, 1, b"b")).unwrap();

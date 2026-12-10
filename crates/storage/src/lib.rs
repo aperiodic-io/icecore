@@ -5,6 +5,12 @@
 // (README.md, Build, test, run: fallocate, /proc and /sys, and durability tested on Linux alone)
 #[cfg(not(target_os = "linux"))]
 compile_error!("the icecore node runs on Linux only (README.md); the client SDKs build anywhere");
+// Record lengths, offsets and counts are u32 and u64 on disk; read into usize to index a
+// slice, they widen and never truncate (TigerStyle audit R2.7)
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "icecore-storage takes usize as 64 bits: a u64 offset read from disk must not truncate"
+);
 pub mod clock;
 pub mod log;
 pub mod record;

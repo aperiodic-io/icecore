@@ -530,8 +530,8 @@ pub struct LocalNode {
     pub vacate_failed: AtomicU64,
     /// The checkpoints taken (`checkpoint`), for a test that counts a pass's.
     checkpoints: AtomicU64,
-    /// The times a feed of several streams found no member to read and waited (`many_feed`),
-    /// for a test that writes once one is idle.
+    /// The times a live feed found nothing to read and waited (`many_feed`, and `cursor_feed`
+    /// caught up on its ring), for a test that writes once one is idle.
     feed_idles: AtomicU64,
     /// What the rewrite for a delete copies a pass, at most (`DOOM_PASS_BYTES`), and the
     /// volume's free bytes as it sees them (`u64::MAX`: what `statvfs` says): tests set less.
@@ -1475,6 +1475,8 @@ fn encode_floors(m: &BTreeMap<String, crate::store::Age>) -> Vec<u8> {
 
 #[cfg(test)]
 mod model_positions;
+#[cfg(test)]
+mod model_writer_logs;
 #[cfg(test)]
 mod props_cleaner;
 

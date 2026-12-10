@@ -94,6 +94,26 @@ impl LocalNode {
         }
     }
 
+    /// Whether a client's `batch` would open one writer log too many in its stream
+    /// (`max_writer_logs_per_stream`): refused before any side effect, and logged. Only the
+    /// accepting node's client append asks (`append_here`, the cluster's `append_timed`), not a
+    /// peer's copy or repair, which carry what a node accepted. Limitation: asked before
+    /// `begin_local`, not under its lock, so appends that open logs at once may pass it
+    /// together, a few over the cap (as many as are in flight); take the dedup lock if exact.
+    pub fn logs_full(&self, batch: &Batch) -> bool {
+        let max = self.cfg.max_writer_logs_per_stream;
+        let Some(n) = self.store.opens_past(&batch.id.log, max) else {
+            return false;
+        };
+        let log = &batch.id.log;
+        tracing::warn!(
+            "append refused: {log:?} would open a writer log past max_writer_logs_per_stream \
+             ({max}); stream {:?} holds {n}",
+            log.stream
+        );
+        true
+    }
+
     /// Whether no segment of this node's log holds `batch` (`Wal::fits`) and the node does not
     /// hold it already, from when its segments were larger: a byte-identical retry is a
     /// duplicate whatever `segment_size` is now.
@@ -209,7 +229,7 @@ impl LocalNode {
         let Ok(batch) = Batch::parse(bytes) else {
             return (reject, false);
         };
-        if copies != 1 || self.too_large(&batch) {
+        if copies != 1 || self.too_large(&batch) || self.logs_full(&batch) {
             return (reject, false); // cannot possibly satisfy: no side effects yet
         }
         let unknown = Ack {
