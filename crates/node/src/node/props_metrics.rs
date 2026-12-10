@@ -91,8 +91,13 @@ proptest! {
             }
             node.metrics()
         });
-        // the reference: the last commit of each (group, stream)
-        let last: BTreeMap<(usize, usize), u64> = commits.iter().map(|&(g, s, at)| ((g, s), at)).collect();
+        // the reference: the furthest commit of each (group, stream), one writer log's (rule A:
+        // a commit behind it moves nothing)
+        let mut last: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        for &(g, s, at) in &commits {
+            let x = last.entry((g, s)).or_default();
+            *x = (*x).max(at);
+        }
         let (mut own, mut count, mut lag) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (&(g, s), &at) in &last {
             let class = match STREAMS[s] {
@@ -194,7 +199,7 @@ async fn a_position_is_answered_with_the_order_its_node_keeps_it_by() {
         stream: "named".into(),
     };
     let answer = async |group: &str| match node.control(ask(group), Ident::Client).await {
-        Ok(ControlResp::Cursor { cursor, order }) => (cursor, order),
+        Ok(ControlResp::Cursor { cursor, order, .. }) => (cursor, order),
         r => panic!("{r:?}"),
     };
     for at in [1, 2] {
@@ -217,6 +222,11 @@ async fn as_many_series_at_ten_sessions_as_at_seventy_and_a_scrape_loads_no_idle
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     (c.dormant_after_ms, c.hot_streams_bytes) = (0, 0);
+    // (an hour's age, not the class's 5 s: a retention pass expires the positions of an age
+    // past it, and 70 streams' writes and commits took longer on a CI runner: 4 of 70 left)
+    if let Some(s) = c.streams.get_mut("s/*") {
+        s.retention_ms = Some(3_600_000);
+    }
     let node = Node::open(c).await.unwrap();
     let mut lines = vec![];
     for round in [10usize, 60] {

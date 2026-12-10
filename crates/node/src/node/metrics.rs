@@ -239,7 +239,7 @@ impl LocalNode {
                 }
                 c => c,
             };
-            let Ok(entries) = serde_json::from_slice::<Vec<(String, u64, u64)>>(&payload) else {
+            let Ok((_, entries)) = crate::node::decode_position(&payload) else {
                 continue;
             };
             let at: HashMap<(String, u64), u64> =

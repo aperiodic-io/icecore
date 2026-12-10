@@ -295,6 +295,8 @@ pub mod ext {
         fn class_unknown(&self, stream: &str) -> bool;
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
+        /// Whether peer `peer` is one of the stream's nodes.
+        fn peer_holds(&self, peer: u32, stream: &str) -> bool;
         /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that
         /// must be applied at most once (a delete), sent to one node at most.
         fn forward(
@@ -573,6 +575,18 @@ pub struct LocalNode {
     /// of it (`Control::Own`'s `acked`): readers read that far (F1-1, `owner_end`). The newest
     /// mark, in RAM; the copy's record has it as of the owner's last tell (`mark_of`).
     committed: parking_lot::Mutex<HashMap<String, Committed>>,
+    /// Batches this node holds whose identity a peer holds other bytes under, until a majority
+    /// settles which (the Replication model's `contested_hidden`, crates/models/src/mesh_a.rs):
+    /// per log, each one's first sequence and identity. Readers stop at a log's first
+    /// (`owner_ends`). Limitation: in RAM, so a restart serves them again; a per-log content
+    /// digest in repair would find them (`repair_compares`, spec/README.md).
+    /// Each entry also says whether readers are kept from it (`hidden`: its node learned of
+    /// the conflict from a peer's answer; a replica that answered Conflict only settles it,
+    /// `settle_due`).
+    contested: parking_lot::Mutex<HashMap<LogId, Contested>>,
+    /// How many of `contested`'s entries are hidden, changed under its lock: 0, the normal
+    /// state, lets a read skip the lock (`hidden_end`, `owner_ends`).
+    hidden: AtomicUsize,
 }
 
 impl LocalNode {
@@ -880,8 +894,51 @@ pub fn position_key(group: &str, stream: &str) -> Vec<u8> {
     [group.as_bytes(), b"\0", stream.as_bytes()].concat()
 }
 
+/// The format of a `__positions` record's payload that says its generation (the Resume model's
+/// rule A, crates/models/src/consumers.rs `MC_resume_max_merge` and `ResumeLogs`' `LogFloor`).
+/// Format 0, the cursor's entries alone (a node or a client before it), reads as generation 0;
+/// another format is refused.
+pub const POSITION_FORMAT: u8 = 1;
+
+/// A position's record, format 1: the group's generation (a rewind raises it) and its cursor's
+/// (writer, epoch, seq).
+#[derive(Serialize, Deserialize)]
+struct Ranked {
+    v: u8,
+    generation: u64,
+    cursor: Vec<(String, u64, u64)>,
+}
+
+pub use icecore_wire::cursor::Position;
+
+pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)]) -> Vec<u8> {
+    let r = Ranked {
+        v: POSITION_FORMAT,
+        generation,
+        cursor: cursor.to_vec(),
+    };
+    serde_json::to_vec(&r).expect("a position encodes")
+}
+
+/// A position record's `Position`, of format 0 or 1.
+pub fn decode_position(p: &[u8]) -> Result<Position> {
+    if let Ok(cursor) = serde_json::from_slice::<Vec<(String, u64, u64)>>(p) {
+        return Ok((0, cursor));
+    }
+    let r: Ranked = serde_json::from_slice(p)?;
+    anyhow::ensure!(
+        r.v == POSITION_FORMAT,
+        "a position of format {}, not {POSITION_FORMAT}",
+        r.v
+    );
+    Ok((r.generation, r.cursor))
+}
+
 /// Where an event stands in read order: (event time, writer, epoch, seq).
 pub type Order = (u64, String, u64, u64);
+
+/// A log's contested batches (`LocalNode::contest`): first sequence -> (identity, hidden).
+type Contested = BTreeMap<u64, (u64, bool)>;
 
 /// A compacted stream: key -> (its newest event's place in read order, LSN here, payload).
 /// The newest is the last in read order, not the last logged here: replication and repair bring
@@ -1004,8 +1061,28 @@ fn apply_compacted(m: &mut Compacted, batch: &Batch, lsn: u64) {
         }
     };
     let log = &batch.id.log;
+    let positions = log.stream == POSITIONS;
     for (seq, time, k, p) in kvs {
         let order = (time, log.writer.clone(), log.epoch, seq);
+        // (a position's records by rule A: their join, under the newest order and LSN; one that
+        // does not read is logged and left out)
+        if positions && let Some((o, at, old)) = m.get(&k) {
+            let joined = match (decode_position(old), decode_position(&p)) {
+                (Ok(a), Ok(b)) => icecore_wire::cursor::join_positions(a, b),
+                (Ok(a), Err(e)) | (Err(e), Ok(a)) => {
+                    tracing::error!("{POSITIONS}: a record that does not read: {e:#}");
+                    a
+                }
+                (Err(e), Err(_)) => {
+                    tracing::error!("{POSITIONS}: a record that does not read: {e:#}");
+                    continue;
+                }
+            };
+            let p = Bytes::from(encode_position(joined.0, &joined.1));
+            let v = (o.clone().max(order), (*at).max(lsn), p);
+            m.insert(k, v);
+            continue;
+        }
         if m.get(&k).is_none_or(|(o, ..)| *o <= order) {
             m.insert(k, (order, lsn, p));
         }
@@ -1397,6 +1474,8 @@ fn encode_floors(m: &BTreeMap<String, crate::store::Age>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod model_positions;
+#[cfg(test)]
 mod props_cleaner;
 
 #[cfg(test)]
@@ -1447,6 +1526,8 @@ mod props_volume;
 #[cfg(test)]
 mod props_damage;
 
+#[cfg(test)]
+mod props_contested;
 #[cfg(test)]
 mod props_many_feed;
 

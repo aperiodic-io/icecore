@@ -1057,6 +1057,7 @@ mod props {
                                 ControlResp::Cursor {
                                     order: vec![],
                                     cursor,
+                                    generation: 0,
                                 }
                                 .encode()
                                 .unwrap(),
@@ -2308,6 +2309,7 @@ mod model_nodes {
         let wrong = node(ControlResp::Cursor {
             order: vec![],
             cursor: None,
+            generation: 0,
         })
         .await;
         let c = MeshClient::new(vec![dead.clone(), wrong, live], String::new()).unwrap();
@@ -2332,6 +2334,7 @@ mod model_nodes {
         let live = node(ControlResp::Cursor {
             order: vec![],
             cursor: None,
+            generation: 0,
         })
         .await;
         let c = MeshClient::new(vec![dead, live], String::new()).unwrap();

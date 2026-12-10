@@ -38,7 +38,7 @@ fn the_memory_plan_takes_its_parts_of_the_limit_and_says_when_they_pass_it() {
     let (said, over) = c.plan_said(Some(gib));
     assert!(!over, "{said}");
     assert!(
-        said.contains("limit 1024 MiB; tail cache 64, requests in flight 128"),
+        said.contains("limit 1024 MiB; tail cache 64, requests in flight 192"),
         "{said}"
     );
     assert!(

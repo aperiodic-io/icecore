@@ -1790,7 +1790,7 @@ impl Exporter {
                     }
                 }
             } else {
-                let read = node.store.log_batches_below(log, at, READ_BYTES, synced);
+                let read = node.log_batches_shared(log, at, READ_BYTES, synced);
                 for (bytes, lsn) in read.map_err(anyhow::Error::msg)? {
                     let b = Batch::parse(bytes)?;
                     got.push((self.accept_of(&b, node.store.time_at(lsn)), b));
@@ -4083,6 +4083,37 @@ mod model_export {
         Clean,
         /// a pass whose compaction a delete overtakes (`Faults::overtaken`): dropped
         Overtaken,
+    }
+
+    /// Why: a table's rows stay (Delta's log is the export's record): a batch a peer holds
+    /// other bytes under, contested here (`LocalNode::contest`), is exported by no pass, nor
+    /// what follows it in its log, until it is settled (the review of an earlier change, M2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contested_batch_is_exported_once_settled_and_not_before() {
+        let (data, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(config(data.path(), dir.path()))
+            .await
+            .unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let mut batches = vec![];
+        for seq in 0..3u64 {
+            let n = format!("{{\"n\":{seq}}}");
+            let b = Batch::encode_keyed(&log, seq, &[(1_796_428_800_000_000, b"", n.as_bytes())])
+                .unwrap();
+            assert!(node.append(1, b.clone()).await.is_success());
+            batches.push(Batch::parse(b).unwrap());
+        }
+        node.contest(&batches[1]);
+        node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        let seqs = |t: Vec<Event>| t.into_iter().map(|e| e.1).collect::<Vec<_>>();
+        assert_eq!(seqs(table(dir.path()).await), [0]);
+        node.settle(&batches[1].id);
+        node.export_pass_at(crate::store::now_ms()).await.unwrap();
+        assert_eq!(seqs(table(dir.path()).await), [0, 1, 2]);
     }
 
     fn step() -> impl Strategy<Value = Step> {

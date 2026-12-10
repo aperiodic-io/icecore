@@ -50,8 +50,10 @@ const (
 	// the peer protocol this client speaks, as icecore's PEER_PROTOCOL (crates/wire/src/proto.rs):
 	// 5, a Latest answer says each value's order; 6, a feed of one stream needs a cursor (which
 	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches);
-	// 8, a position says its record's order (newestPosition)
-	peerProtocol = 8
+	// 8, a position says its record's order (newestPosition); 9, a commit says its generation
+	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
+	// STATUS_LOGS logs and says how many there are (this client reads no status)
+	peerProtocol = 10
 	// the oldest it takes: a node of 6 speaks every kind this client sends, and answers a read
 	// that asks for times without them, taken by the consumer's clock (counted, DedupUntimed),
 	// and a node of 6 or 7 a position without its order, ranked below one with it
@@ -429,6 +431,9 @@ type control struct {
 	// ignores it and answers kindBatches)
 	Times  bool    `json:"times,omitempty"`
 	TimeMs *uint64 `json:"time_ms,omitempty"`
+	// a commit's generation (icecore's Control::Commit, peer protocol 9): a node keeps the join
+	// of a group's commits of its highest (the Resume model's rule A)
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // decodeTimedBatches is a kindTimedBatches body: a u32 count, that many u64 node times (ms; 0:
@@ -489,6 +494,8 @@ type controlResp struct {
 	Entries [][2]wireBytes `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
 	// each entry's order, the node keeps its newest by (absent from a node before it)
 	Order []latestOrder `json:"order"`
+	// a position's generation (0 from a node before 9)
+	Generation uint64 `json:"generation"`
 	// the node's floor of the stream: its delete took every writer log below it (0 from a node
 	// of 4)
 	Floor uint64 `json:"floor"`

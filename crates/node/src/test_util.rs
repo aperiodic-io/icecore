@@ -1,6 +1,8 @@
-//! Test helpers other crates' tests share (the `test-util` feature): what a test's node logs.
+//! Test helpers other crates' tests share (`test-util`): a test node's config and what it logs.
 
 use std::sync::Arc;
+
+use crate::node::NodeConfig;
 
 /// Where a test's log lines go.
 #[derive(Clone, Default)]
@@ -46,6 +48,16 @@ pub fn field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
         Some(quoted) => quoted.split('"').next()?,
         None => rest.split(' ').next()?,
     })
+}
+
+/// `NodeConfig::single` with the write gate open (`disk_reserve_bytes` and
+/// `memory_reserve_bytes` 0): a test's node writes whatever the host's free disk and memory
+/// (its default reserve, two 1 GiB segments, answered a test's writes `Unknown` on a host with
+/// under 2 GiB free). A test of the gate sets its reserves itself.
+pub fn single(id: u32, domain: &str, dir: std::path::PathBuf, token: String) -> NodeConfig {
+    let mut c = NodeConfig::single(id, domain, dir, token);
+    (c.disk_reserve_bytes, c.memory_reserve_bytes) = (Some(0), Some(0));
+    c
 }
 
 /// A free port for a test's listener, held until the listener binds it: bound with

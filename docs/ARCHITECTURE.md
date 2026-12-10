@@ -1854,6 +1854,25 @@ the nodes the list adds, and off the nodes it leaves out.
   holds it. With every one of them holding all of it, the node gives the stream up
   (`Store::release`): only if it still holds exactly what it handed off, and no write of it
   is in flight.
+- **An owned stream's copy goes with its batches**: after them, the node tells each of
+  the stream's nodes the log it took and how far it holds it (`LocalNode::handed_copy`, a
+  `Control::Own` at that log's epoch), so a node that got the stream by hand-off alone says it
+  holds what it took, and a takeover from such nodes numbers on from there.
+- **A node new to an owned stream promises nothing until it has settled**: a takeover
+  while the stream moves, with the one node the list kept down before the others hand off,
+  would read the nodes the list put the stream on, which hold none of it yet, or repair's
+  batches with no copy. Each node keeps the lists it went by since it last settled
+  (`PlacementFile::since`, format 3); a node not one of a stream's nodes by one of them
+  refuses a promise (`Node::owned_control`), and before it settles (`repair_pass`, every peer
+  followed) it takes, of each owned stream it holds some of and is new to, the copies of a
+  majority of the stream's nodes by each of those lists, the best as a hand-off's word
+  (`Node::pull_copies`; a node the list leaves out answers a peer's look, `Control::Owned`).
+  A majority of them unreachable for good keeps it refusing (runbooks/replace-a-node.md).
+- **One list at a time**: `icecore-node place` refuses a new list while more than one
+  node has not settled under the one the cluster goes by, as the controller replaces a node
+  only while every other has (`--force` gives it anyway, and says what it can lose). Lists
+  given before the cluster settled would need a takeover to read a majority of every list not
+  yet retired (OwnedLists `MC_owned_lists_ungated`; spec/README.md, Not verified).
 - **A node that takes a stream** also follows its peers' logs again from their start, for
   the batches no leaving node had. A node the list can have given nothing keeps its place in
   them (`gains_none`): one the list leaves out, and one of a list that only gained nodes and
@@ -1981,7 +2000,7 @@ Limits.
 
 Tests: `node::model_replace` (`replacement` and the commands on a simulated cluster of 4 to 6
 nodes that stop, start and pass their lists in any order, any node deciding as if it led,
-against the Replace model's invariants and its rule), `control::model` (`Replace` refused exactly
+against the Replace model's invariants and its rule), `tenants::model` (`Replace` refused exactly
 when the model's Commit says), `features/replace.feature` (real node processes: a node of four
 killed and replaced, its stream back on three nodes and readable from each, the node back and
 holding nothing; a node of three killed and not replaced).
@@ -2706,6 +2725,13 @@ What Iggy's VSR provides and the mesh deliberately does not:
 * **Reads that never go backwards across nodes.** A read from one node covers what
   that node has. After repair, all nodes agree. A reader that needs a particular
   receipt has to pass the ids it requires (planned; frontiers are already available).
+  What a node has includes a batch not yet acknowledged; one under an identity a peer holds
+  other bytes under is read by no one once the node learns of it, until a majority settles
+  which bytes stand (`LocalNode::contest`, spec/README.md: `Replication`, `MC_contested`).
+  It learns of it from a peer's Conflict answer, one round trip after it stored the bytes:
+  until that answer arrives it serves them to any reader, a live subscriber included, and
+  hides them only after. A read that must never see bytes that end up replaced would have to
+  wait for the append's acknowledgement (read committed: not built, `MC_contested_committed`).
 
 ## Not implemented (POC limits)
 

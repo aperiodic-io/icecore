@@ -21,22 +21,44 @@ impl LocalNode {
         bytes: Bytes,
     ) -> (Option<Bytes>, Vec<BatchId>) {
         let n = next.entry(log.clone()).or_insert(0);
+        // (a contested batch waits as one not here yet does, held until it is settled:
+        // `contest`, `settled_held`)
+        let hidden = first_seq >= self.hidden_end(&log);
         match first_seq.cmp(n) {
             std::cmp::Ordering::Greater => {
                 (held.entry(log).or_default()).insert(first_seq, end_seq);
                 return (None, vec![]);
             }
             std::cmp::Ordering::Less => return (None, vec![]), // below where the feed joined the log
+            std::cmp::Ordering::Equal if hidden => {
+                (held.entry(log).or_default()).insert(first_seq, end_seq);
+                return (None, vec![]);
+            }
             std::cmp::Ordering::Equal => {}
         }
         *n = end_seq;
+        let then = self.release(start, next, held, &log);
+        (Some(bytes), then)
+    }
+
+    /// What `log` releases from where the feed is due in it (`next`), up to a contested batch:
+    /// durable before the feed began, but past the gap the feed joined the log at (the client
+    /// takes the log in sequence from the first batch it saw, so it is due: skipping it stalled
+    /// the log on the client for good, crates/models/src/livefeed.rs), or held.
+    fn release(
+        &self,
+        start: icecore_storage::Lsn,
+        next: &mut HashMap<LogId, u64>,
+        held: &mut HashMap<LogId, BTreeMap<u64, u64>>,
+        log: &LogId,
+    ) -> Vec<BatchId> {
+        let n = next.entry(log.clone()).or_insert(0);
         let mut then = vec![];
         let h = held.entry(log.clone()).or_default();
-        // durable before the feed began, but past the gap the feed joined the log at: the
-        // client takes the log in sequence from the first batch it saw, so it is due (skipping
-        // it stalled the log on the client for good: crates/models/src/livefeed.rs); or held
-        while let Some(end) =
-            (self.store.durable_below(&log, *n, start)).or_else(|| h.get(n).copied())
+        let hidden = self.hidden_end(log);
+        while let Some(end) = (self.store.durable_below(log, *n, start))
+            .or_else(|| h.get(n).copied())
+            .filter(|_| *n < hidden)
         {
             h.remove(n);
             then.push(BatchId {
@@ -46,9 +68,25 @@ impl LocalNode {
             *n = end;
         }
         if h.is_empty() {
-            held.remove(&log);
+            held.remove(log);
         }
-        (Some(bytes), then)
+        then
+    }
+
+    /// What the feed's held logs release now that a contested batch they wait at is settled.
+    pub(super) fn settled_held(
+        &self,
+        start: icecore_storage::Lsn,
+        next: &mut HashMap<LogId, u64>,
+        held: &mut HashMap<LogId, BTreeMap<u64, u64>>,
+    ) -> Vec<BatchId> {
+        let logs: Vec<LogId> = (held.iter())
+            .filter(|(l, h)| next.get(*l).is_some_and(|n| h.contains_key(n)))
+            .map(|(l, _)| l.clone())
+            .collect();
+        (logs.iter())
+            .flat_map(|l| self.release(start, next, held, l))
+            .collect()
     }
 
     pub fn authenticate(&self, body: &[u8]) -> Result<Ident> {
@@ -460,6 +498,21 @@ impl LocalNode {
         }
     }
 
+    /// A peer's request about `stream` on its own account (its repair, its yield), served
+    /// what is here; not a client's request it passed on, which arrives on the peer link as it
+    /// came and is served as the client's: a node passes on only a stream it does not hold
+    /// (`Ext::passes_on`), and repairs and yields only one it holds. A peer this node's list
+    /// does not name for the stream is the client's door (the review of an earlier change: a contested
+    /// batch reached a reader so; an owner log's fetch is never passed on). Limitation: by this
+    /// node's list; a
+    /// list change in flight serves either once as the other, until both lists agree.
+    fn peer_own(&self, ident: Ident, stream: &str) -> bool {
+        match ident {
+            Ident::Peer(pid, _) => self.ext().is_none_or(|x| x.peer_holds(pid, stream)),
+            _ => false,
+        }
+    }
+
     /// Answers a control request `serve` has allowed.
     async fn serve_control(self: &Arc<Self>, c: Control, id: u64, ident: Ident) -> Result<Frame> {
         // a peer passed it on, and by this node's list the stream is not its own (the two
@@ -481,6 +534,7 @@ impl LocalNode {
                 if let Some(b) = self.store.try_get(bid).map_err(anyhow::Error::msg)? {
                     // (an owner log's batch is fetched as far as it is read, `owner_end`; a peer
                     // fetches what it holds, to yield, restore or scrub)
+                    // (never passed on: `on_its_nodes`, so a peer's is its own)
                     let peer = matches!(ident, Ident::Peer(..));
                     if !peer && b.end_seq() > self.owner_end(&b.id.log) {
                         continue;
@@ -505,8 +559,15 @@ impl LocalNode {
             let max = (*max_bytes as usize).min(MAX_FRAME_BYTES / 2);
             let mut out = BytesMut::new();
             self.expire(&log.stream, crate::store::now_ms());
-            let batches =
-                (self.store).log_batches_below(log, *from_seq, max, icecore_storage::Lsn::MAX);
+            // (a reader's stops at the first contested batch; a peer's repair takes it, settled
+            // with its peers after: the Replication model's mesh/MC_contested_stalls, where a log
+            // with two contents hidden, neither acknowledged, stalled for good)
+            let batches = match self.peer_own(ident, &log.stream) {
+                true => {
+                    (self.store).log_batches_below(log, *from_seq, max, icecore_storage::Lsn::MAX)
+                }
+                false => self.log_batches_shared(log, *from_seq, max, icecore_storage::Lsn::MAX),
+            };
             let batches = batches.map_err(anyhow::Error::msg)?;
             // An owner's fetch of an owner log is refused unless every number from it up to the
             // first batch answered (or the end the owner fetches to; with none named, the end of
@@ -750,12 +811,14 @@ impl LocalNode {
                 ControlResp::Cursor {
                     order: vec![],
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
+                    generation: 0,
                 }
             }
             Control::Commit {
                 group,
                 stream,
                 cursor,
+                generation,
             } => {
                 // (a position no read would take is refused now, not by every read after)
                 cursor_fits(&cursor)?;
@@ -785,23 +848,26 @@ impl LocalNode {
                     };
                     names_its_writers(&stream, &cursor, &has)?;
                 }
-                self.commit_position(
+                self.commit_ranked(
                     &group,
                     &stream,
                     &crate::store::cursor_from_wire(cursor, &stream),
+                    generation,
                 )
                 .await?;
                 ControlResp::Committed
             }
             // (with its record's order: a client keeps the newest of several nodes' answers)
             Control::Position { group, stream } => match self.position_ordered(&group, &stream) {
-                Some((o, c)) => ControlResp::Cursor {
+                Some((o, generation, c)) => ControlResp::Cursor {
                     cursor: Some(crate::store::cursor_to_wire(&c, &stream)),
                     order: vec![o],
+                    generation,
                 },
                 None => ControlResp::Cursor {
                     cursor: None,
                     order: vec![],
+                    generation: 0,
                 },
             },
             Control::Floor { stream } => ControlResp::Deleted {
@@ -826,9 +892,22 @@ impl LocalNode {
                 }
             }
             Control::Latest { stream } => {
+                // (a contested batch's puts, and what follows them in their log, read by no
+                // one: `contest`. Limitation: a key whose newest put is one reads as none, the put
+                // before it gone from the map; its other nodes' answers have it)
+                let end = self.owner_ends(&stream);
+                let readable = |o: &Order| {
+                    let log = LogId {
+                        stream: stream.clone(),
+                        writer: o.1.clone(),
+                        epoch: o.2,
+                    };
+                    o.3 < end(&log)
+                };
                 let (entries, order) =
                     (self.compact.lock().get(&stream)).map_or_else(Default::default, |m| {
                         m.iter()
+                            .filter(|(_, (o, _, _))| readable(o))
                             .map(|(k, (o, _, p))| ((k.clone(), p.to_vec()), o.clone()))
                             .unzip()
                     });

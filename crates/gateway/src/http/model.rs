@@ -1762,6 +1762,85 @@ async fn an_agent_s_stream_takes_raw_events_in_one_record_and_refuses_what_was_e
     drop(node);
 }
 
+/// Why (the Resume model's rule A): a client with no SDK commits through the door, and a
+/// commit behind its group's (a late or retried one) moves nothing; it takes its group back on
+/// purpose with `?rewind=true`, the next generation, which the position says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_commit_through_the_door_moves_nothing_and_a_rewind_takes_the_group_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_held, node_at) = icecore_node::test_util::reserve();
+    let mut node = one_node(dir.path());
+    node.listen_tcp = Some(node_at);
+    let node = Node::open(node).await.unwrap();
+    node.spawn_listeners().await.unwrap();
+    let (_door, at) = door_to(node_at, |_| {}).await;
+    let s = "/v1/streams/acme/s";
+    for i in 0..2 {
+        let (status, a) = ask(
+            at,
+            "POST",
+            &format!("{s}/events"),
+            "acme",
+            format!("{i}\n").as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200, "{a}");
+    }
+    let mut after = vec![];
+    for max in [1, 1 << 20] {
+        let (_, r) = ask(
+            at,
+            "GET",
+            &format!("{s}/events?max_bytes={max}"),
+            "acme",
+            b"",
+        )
+        .await;
+        after.push(r["cursor"].as_str().unwrap().to_string());
+    }
+    let commit = async |q: &str, body: &str| {
+        let (status, c) = ask(
+            at,
+            "POST",
+            &format!("{s}/cursor?group=g{q}"),
+            "acme",
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200, "{c}");
+    };
+    let position = async || {
+        ask(at, "GET", &format!("{s}/cursor?group=g"), "acme", b"")
+            .await
+            .1
+    };
+    commit("", &after[1]).await;
+    commit("", &after[0]).await;
+    let c = position().await;
+    assert_eq!(
+        (c["cursor"].as_str(), c["generation"].as_u64()),
+        (Some(after[1].as_str()), Some(0)),
+        "{c}"
+    );
+    let (status, _) = ask(
+        at,
+        "POST",
+        &format!("{s}/cursor?group=g&rewind=yes"),
+        "acme",
+        b"",
+    )
+    .await;
+    assert_eq!(status, 400, "a rewind flag other than true");
+    commit("&rewind=true", "").await;
+    commit("", &after[0]).await;
+    let c = position().await;
+    assert_eq!(
+        (c["cursor"].as_str(), c["generation"].as_u64()),
+        (Some(after[0].as_str()), Some(1)),
+        "{c}"
+    );
+}
+
 /// Why: an agent reads its mailbox from where it last committed, through a restart: its
 /// group's position on the stream, kept by the nodes. A client with no SDK reads and
 /// commits it, and it is the same group a Rust agent's `mailbox` reads from.

@@ -162,17 +162,19 @@ impl LocalNode {
 
     /// A reader group's committed position in a stream, if it has one.
     pub fn position(&self, group: &str, stream: &str) -> Option<Cursor> {
-        self.position_ordered(group, stream).map(|(_, c)| c)
+        self.position_ordered(group, stream).map(|p| p.2)
     }
 
-    /// `position`, with the order the node keeps its record by (`apply_compacted`'s): a client
-    /// keeps the newest of several nodes' by it (`ControlResp::Cursor`'s `order`).
-    pub fn position_ordered(&self, group: &str, stream: &str) -> Option<(Order, Cursor)> {
+    /// `position`, with the order the node keeps its record by (`apply_compacted`'s) and its
+    /// generation: a client keeps the join of several nodes' of the highest generation, and a
+    /// client of peer protocol 8 the newest by the order (`ControlResp::Cursor`'s).
+    pub fn position_ordered(&self, group: &str, stream: &str) -> Option<(Order, u64, Cursor)> {
         let g = self.compact.lock();
         let (order, _, p) = g.get(POSITIONS)?.get(&position_key(group, stream))?;
-        let entries: Vec<(String, u64, u64)> = serde_json::from_slice(p).ok()?;
+        let (generation, entries) = decode_position(p).ok()?;
         Some((
             order.clone(),
+            generation,
             entries
                 .into_iter()
                 .map(|(writer, epoch, s)| {

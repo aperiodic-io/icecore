@@ -155,7 +155,7 @@ mod model {
         let mut state = client.producer("state", "s");
         let mut acked: BTreeSet<String> = BTreeSet::new();
         let mut latest: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let mut t = 1u64;
+        let (mut t, mut resumes) = (1u64, 0u32);
         for op in ops {
             match op {
                 Op::Send(p, evs) => {
@@ -189,7 +189,10 @@ mod model {
                     exactly_once(&drain(&mut c).await, &acked)?;
                 }
                 Op::Resume(max) => {
-                    let g = format!("g{t}");
+                    // a group of its own: one read again from its beginning commits behind
+                    // itself, which moves nothing (rule A: a rewind takes a group back)
+                    resumes += 1;
+                    let g = format!("g{t}-{resumes}");
                     let mut c = client.consumer("raw", &g, Start::Beginning).await.unwrap();
                     let mut got = c.poll(max).await.unwrap();
                     commit(&c).await;

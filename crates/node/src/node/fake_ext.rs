@@ -74,6 +74,9 @@ impl ext::Ext for Fake {
     fn passes_on(&self, _: Ident, stream: &str) -> bool {
         self.carried.iter().any(|c| c == stream)
     }
+    fn peer_holds(&self, _: u32, _: &str) -> bool {
+        true
+    }
     fn forward(
         self: Arc<Self>,
         _: String,

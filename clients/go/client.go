@@ -747,7 +747,7 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 		case err != nil:
 			return nil, err
 		case w != nil:
-			return cursorFromWire(*w), nil
+			return cursorFromWire(*w.Cursor), nil
 		}
 		return cl.resolve(ctx, stream, group, *s.or)
 	}
@@ -847,7 +847,7 @@ func (cl *Client) askQuorum(ctx context.Context, nodes []int, need int, req cont
 // no worse than one node's (this client logs nothing: the SDK's doc and the spec say so).
 // Limitation: the nodes the client was given, not the cluster's list; given fewer, it reads
 // n - 1 of those.
-func (cl *Client) position(ctx context.Context, stream, group string) (*wireCursor, error) {
+func (cl *Client) position(ctx context.Context, stream, group string) (*controlResp, error) {
 	n, start := len(cl.addrs), cl.preferred(stream)
 	nodes := make([]int, n)
 	for i := range nodes {
@@ -862,33 +862,117 @@ func (cl *Client) position(ctx context.Context, stream, group string) (*wireCurs
 	return newestPosition(answers), nil
 }
 
-// newestPosition is the newest of nodes' answers to a position (Rust's newest_position): by
-// the order its node keeps its record by when every answer that holds a position says it, of
-// equals the first asked's. An order says only that its node is of peer protocol 8, not that
-// its record is newer than one a node of 7 answers without it (a node just restarted into 8 is
-// the one behind): with such an answer among them, the first asked's is taken (the stream's
-// preferred node's, the one answer taken before). An answer of no position says nothing of
-// the others.
-func newestPosition(answers []placed) *wireCursor {
-	var held []placed
-	keyed := true
+// newestPosition is the group's position from nodes' answers (Rust's newest_position, the
+// Resume model's `quorum_read` and rule A, ResumeLogs' LogFloor): the join of those of the
+// highest generation (joinPositions), each its node's own join, so the join of every commit
+// those nodes hold. An answer of no position says nothing of the others.
+func newestPosition(answers []placed) *controlResp {
+	var best *controlResp
 	for _, a := range answers {
-		if a.r.Cursor != nil {
-			held = append(held, a)
-			keyed = keyed && len(a.r.Order) > 0
+		if a.r.Cursor == nil {
+			continue
+		}
+		r := a.r
+		if best != nil {
+			r.Generation, r.Cursor = joinPositions(best.Generation, *best.Cursor, r.Generation, *r.Cursor)
+		}
+		best = &r
+	}
+	return best
+}
+
+// joinPositions is two commits of a group's position as one (Rust's join_positions): the
+// higher generation's whole; of one generation, per writer log the further of where each reads
+// it from (position: a log it does not name is read for good below a later epoch's mark, else
+// from its start), in its normal form. A pointwise max: the same whatever the order.
+func joinPositions(ga uint64, a wireCursor, gb uint64, b wireCursor) (uint64, *wireCursor) {
+	if ga != gb {
+		g, c := ga, a
+		if gb > ga {
+			g, c = gb, b
+		}
+		return g, normalPosition(cursorFromWire(c)).wire()
+	}
+	ca, cb := cursorFromWire(a), cursorFromWire(b)
+	reads := func(c Cursor, l Log) uint64 {
+		s, _ := position(c, l)
+		return s
+	}
+	out := Cursor{}
+	for _, c := range []Cursor{ca, cb} {
+		for l := range c {
+			out[l] = max(reads(ca, l), reads(cb, l))
 		}
 	}
-	if len(held) == 0 {
-		return nil
-	}
-	sort.Slice(held, func(i, j int) bool { return held[i].at < held[j].at })
-	best := held[0]
-	for _, a := range held[1:] {
-		if keyed && best.r.Order[0].less(a.r.Order[0]) {
-			best = a
+	return ga, normalPosition(out).wire()
+}
+
+// normalPosition is c in the fewest entries that read as it does (Rust's `normal`): per writer
+// with a mark (its highest folded epoch), none below its floor (the lowest epoch below the
+// mark it names short of its end, or else the mark), no other folded one below the mark, and
+// none at its start above the mark.
+func normalPosition(c Cursor) Cursor {
+	marks, floors := map[string]uint64{}, map[string]uint64{}
+	for l, s := range c {
+		if m, ok := marks[l.Writer]; s == folded && (!ok || l.Epoch > m) {
+			marks[l.Writer] = l.Epoch
 		}
 	}
-	return best.r.Cursor
+	for w, m := range marks {
+		floors[w] = m
+	}
+	for l, s := range c {
+		if m, ok := marks[l.Writer]; ok && s != folded && l.Epoch < m && l.Epoch < floors[l.Writer] {
+			floors[l.Writer] = l.Epoch
+		}
+	}
+	out := Cursor{}
+	for l, s := range c {
+		f, hasFloor := floors[l.Writer]
+		m, hasMark := marks[l.Writer]
+		below := hasFloor && l.Epoch < f
+		unread := s == 0 && (!hasMark || l.Epoch > m)
+		marked := s == folded && hasMark && l.Epoch < m
+		if !below && !unread && !marked {
+			out[l] = s
+		}
+	}
+	return out
+}
+
+// generation is group's generation on stream by rule A, as its nodes have it (position).
+func (cl *Client) generation(ctx context.Context, stream, group string) (uint64, error) {
+	r, err := cl.position(ctx, stream, group)
+	if err != nil || r == nil {
+		return 0, err
+	}
+	return r.Generation, nil
+}
+
+// Rewind takes group back on stream to cursor on purpose (the start: an empty Cursor): a
+// commit of the group's next generation, which every node keeps over any commit of the one
+// before (the Resume model's rule A), a late or retried one too; a Commit never moves a group
+// back. A consumer opened before it still commits under the generation before, and is ignored
+// until it is opened again.
+func (cl *Client) Rewind(ctx context.Context, stream, group string, cursor Cursor) error {
+	g, err := cl.generation(ctx, stream, group)
+	if err != nil {
+		return err
+	}
+	return cl.commit(ctx, cl.preferred(stream), stream, group, cursor, g+1)
+}
+
+// commit stores cursor as group's position on stream at generation g.
+func (cl *Client) commit(ctx context.Context, node int, stream, group string, cursor Cursor, g uint64) error {
+	_, resp, err := cl.control(ctx, node, control{Op: "commit", Group: group, Stream: stream, Cursor: cursor.wire(),
+		Generation: g})
+	if err != nil {
+		return err
+	}
+	if resp.Op != "committed" {
+		return fmt.Errorf("icecore: unexpected %s response", resp.Op)
+	}
+	return nil
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
@@ -1363,6 +1447,8 @@ type Consumer struct {
 	rebuilt bool
 	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
 	dedupCap uint64
+	// its group's generation by rule A, read from its nodes before its first Commit
+	generation *uint64
 }
 
 // seen is the ids a consumer delivered within its stream's dedup window (// crates/models/src/dedup_read.rs, rule window). A stream's log may hold an id twice (dedup at
@@ -1912,14 +1998,14 @@ func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
 		return errors.New("icecore: a ConsumerAt has no group to commit to")
 	}
-	_, r, err := c.cl.control(ctx, c.node, control{Op: "commit", Group: c.group, Stream: c.stream, Cursor: c.cursor.wire()})
-	if err != nil {
-		return err
+	if c.generation == nil {
+		g, err := c.cl.generation(ctx, c.stream, c.group)
+		if err != nil {
+			return err
+		}
+		c.generation = &g
 	}
-	if r.Op != "committed" {
-		return fmt.Errorf("icecore: unexpected %s response", r.Op)
-	}
-	return nil
+	return c.cl.commit(ctx, c.node, c.stream, c.group, c.cursor, *c.generation)
 }
 
 // Follow is a live feed of a set of streams on one node, on a connection of its own; the

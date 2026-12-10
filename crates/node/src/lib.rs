@@ -17,6 +17,7 @@ pub mod gate;
 #[cfg(feature = "agents")]
 pub use icecore_wire::extents;
 pub mod keys;
+pub mod manifest;
 pub mod metrics;
 pub mod node;
 pub mod obj;

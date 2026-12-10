@@ -210,7 +210,8 @@ pub struct NodeConfig {
     #[serde(default = "recovery_progress_ms")]
     pub recovery_progress_ms: u64,
     /// Bytes of requests held in memory while they are served (appends above all), for clients;
-    /// peers' replication has as much again. Past it a connection is not read until there is
+    /// peers' replication has as much again, and an Enterprise node's copies that go on after
+    /// their append's ack as much again (`Node::tail`). Past it a connection is not read until there is
     /// room, so its sender waits (docs/MEMORY.md).
     #[serde(default = "inflight_bytes")]
     pub inflight_bytes: usize,
@@ -380,7 +381,7 @@ impl NodeConfig {
             .map_or(0, |_| self.dedup_max_total_entries as u64 * DEDUP_ID_BYTES);
         let parts = [
             self.tail_cache_bytes as u64,
-            2 * self.inflight_bytes as u64,
+            3 * self.inflight_bytes as u64,
             self.hot_streams_bytes,
             self.summary_cache_bytes,
             dedup,
@@ -389,8 +390,8 @@ impl NodeConfig {
         let sum: u64 = parts.iter().sum();
         let [tail, flight, hot, summaries, ids, reserve] = parts.map(|b| b >> 20);
         let said = format!(
-            "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients \
-             and peers), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
+            "memory plan: limit {} MiB; tail cache {tail}, requests in flight {flight} (clients, \
+             peers, copies after an ack), streams in RAM {hot}, summaries {summaries}, dedup ids {ids}, write gate \
              reserve {reserve}: {} MiB in all",
             limit >> 20,
             sum >> 20,

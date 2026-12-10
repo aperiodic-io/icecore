@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc a1e13d4ce0d97abc7b0e0c56ecde79cd7c0a13b4d79b3d27fae668f24ae21ff6 # shrinks to commits = [(1, 1, 2), (1, 0, 1), (0, 4, 1), (1, 2, 2), (0, 4, 3), (0, 1, 3)]
+cc 0a4fc97ff63d6cc323a396f317bbd6d80204693763647011c28ce03b12209002 # shrinks to commits = [(1, 1, 1), (1, 1, 0)]

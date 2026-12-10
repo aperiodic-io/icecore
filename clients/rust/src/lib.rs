@@ -278,29 +278,30 @@ pub type LatestAnswer = (Vec<(Vec<u8>, Vec<u8>)>, Vec<LatestOrder>, u64);
 /// A compacted value's order on its node, newest last: (time, writer, epoch, seq).
 pub type LatestOrder = (u64, String, u64, u64);
 
-/// A node's answer to `Control::Position`: the group's position, and its record's order (one,
-/// or none: no position, or a node of peer protocol 7).
-pub type PositionAnswer = (Option<proto::WireCursor>, Vec<LatestOrder>);
+/// A node's answer to `Control::Position`: the group's position, its record's order (one, or
+/// none: no position, or a node of peer protocol 7), and its generation (0 from a node before
+/// 9).
+pub type PositionAnswer = (Option<proto::WireCursor>, Vec<LatestOrder>, u64);
 
-/// The newest of nodes' answers to `Control::Position`, each with its node's place in the order
-/// asked (the Resume model's `quorum_read`): by the order its node keeps its record by
-/// (`apply_compacted`) when every answer that holds a position says it, of equals the first
-/// asked's. An order says only that its node is of peer protocol 8, not that its record is
-/// newer than one a node of 7 answers without it (a node just restarted into 8 is the one
-/// behind): with such an answer among them, the first asked's is taken (the stream's
-/// preferred node's, the one answer a reopen took before). An answer of no position says
-/// nothing of the others.
+/// The group's position from nodes' answers to `Control::Position` (the Resume model's
+/// `quorum_read` and rule A, `ResumeLogs`' `LogFloor`): the join of those of the highest
+/// generation (`join_positions`: per writer log the higher seq, less what is below its
+/// writer's floor), each its node's own join, so the join of every commit those nodes hold;
+/// under the newest order any of them says. An answer of no position says nothing of the others.
 fn newest_position(answers: Vec<(usize, PositionAnswer)>) -> PositionAnswer {
-    let mut held: Vec<_> = answers.into_iter().filter(|a| a.1.0.is_some()).collect();
-    held.sort_by_key(|a| a.0);
-    let keyed = held.iter().all(|a| !a.1.1.is_empty());
-    let newest = held
+    let held = answers
         .into_iter()
-        .reduce(|a, b| match keyed && b.1.1 > a.1.1 {
-            true => b,
-            false => a,
-        });
-    newest.map(|(_, a)| a).unwrap_or_default()
+        .filter_map(|(_, (c, o, g))| Some((c?, o, g)));
+    let joined = held.reduce(|(ac, ao, ag), (bc, bo, bg)| {
+        let (g, c) = cursor::join_positions((ag, ac), (bg, bc));
+        let order = match ag.cmp(&bg) {
+            std::cmp::Ordering::Less => bo,
+            std::cmp::Ordering::Greater => ao,
+            std::cmp::Ordering::Equal => ao.into_iter().chain(bo).max().into_iter().collect(),
+        };
+        (c, order, g)
+    });
+    joined.map_or_else(Default::default, |(c, o, g)| (Some(c), o, g))
 }
 
 /// The nodes a consumer reads from, the one it last read from first: the stream's nodes,
@@ -319,6 +320,9 @@ pub struct Client {
     /// The nodes it was given (`connect`), the first of `mc`'s: a reopen reads these
     /// (`position`), not every node it learned since.
     given: usize,
+    /// Each (group, stream)'s generation by rule A, as this client resumed or rewound it last
+    /// (`commit`, `rewind`). Limitation: one per group a client commits to, for its life.
+    generations: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>>,
 }
 
 /// Where a new consumer starts.
@@ -354,6 +358,7 @@ impl Client {
         Ok(Client {
             given: addrs.len(),
             mc: MeshClient::new(addrs, token.into())?,
+            generations: Default::default(),
         })
     }
 
@@ -560,7 +565,11 @@ impl Client {
             stream: stream.into(),
         };
         let answers = (self.ask_quorum(nodes, (need, 1), &c, |r| match r {
-            ControlResp::Cursor { cursor, order } => Some((cursor, order)),
+            ControlResp::Cursor {
+                cursor,
+                order,
+                generation,
+            } => Some((cursor, order, generation)),
             _ => None,
         }))
         .await?;
@@ -575,7 +584,52 @@ impl Client {
                  resume before its last acknowledged commit"
             );
         }
-        Ok(newest_position(answers))
+        let newest = newest_position(answers);
+        // (the generation its next commits go under)
+        (self
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .insert((group.into(), stream.into()), newest.2);
+        Ok(newest)
+    }
+
+    /// `group`'s generation on `stream` by rule A: as this client last resumed or rewound it,
+    /// or read from the nodes (`position_`) before its first commit.
+    async fn generation(&self, group: &str, stream: &str) -> anyhow::Result<u64> {
+        let key = (group.to_string(), stream.to_string());
+        let known = |c: &Self| {
+            (c.generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+            .get(&key)
+            .copied()
+        };
+        if let Some(g) = known(self) {
+            return Ok(g);
+        }
+        self.position_(group, stream).await?;
+        Ok(known(self).unwrap_or(0))
+    }
+
+    /// Takes `group` back on `stream` to `cursor` on purpose (the start: an empty cursor):
+    /// a commit of the group's next generation, which every node keeps over any commit of
+    /// the one before (the Resume model's rule A), a late or retried one too; a plain commit
+    /// never moves a group back. A reader still committing under the generation before (one
+    /// that resumed before this) has its commits ignored, until it resumes again.
+    pub async fn rewind(&self, group: &str, stream: &str, cursor: &Cursor) -> Result<()> {
+        self.rewind_(group, stream, cursor).await.map_err(Error)
+    }
+
+    async fn rewind_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
+        let g = self.generation(group, stream).await? + 1;
+        self.send_commit(group, stream, cursor, g).await?;
+        (self
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .insert((group.into(), stream.into()), g);
+        Ok(())
     }
 
     /// Stores `cursor` as `group`'s position on `stream`: a reader that reads ahead of what it
@@ -586,10 +640,22 @@ impl Client {
     }
 
     async fn commit_(&self, group: &str, stream: &str, cursor: &Cursor) -> anyhow::Result<()> {
+        let g = self.generation(group, stream).await?;
+        self.send_commit(group, stream, cursor, g).await
+    }
+
+    async fn send_commit(
+        &self,
+        group: &str,
+        stream: &str,
+        cursor: &Cursor,
+        generation: u64,
+    ) -> anyhow::Result<()> {
         let c = Control::Commit {
             group: group.into(),
             stream: stream.into(),
             cursor: cursor_to_wire(cursor, stream),
+            generation,
         };
         match self.control(self.preferred(stream), &c).await?.1 {
             ControlResp::Committed => Ok(()),
@@ -2424,6 +2490,95 @@ mod props {
         );
     }
 
+    /// Why (the Resume model's rule A): a commit says the generation its client resumed with;
+    /// a rewind is the next generation, which a commit of the generation before, from a client
+    /// that resumed before it, does not undo, though a node takes it last. A scripted node of
+    /// one copy that keeps the join of its commits (`join_positions`), as `apply_compacted`
+    /// does.
+    #[tokio::test]
+    async fn a_rewind_is_the_next_generation_and_a_commit_of_the_one_before_does_not_undo_it() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("tcp://{}", l.local_addr().unwrap());
+        let sent = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = sent.clone();
+        let kept: Arc<std::sync::Mutex<Option<cursor::Position>>> = Arc::default();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (seen, kept) = (seen.clone(), kept.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let r = match f.kind {
+                            Kind::Hello => crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                            _ => serde_json::to_vec(
+                                &match serde_json::from_slice(&f.body).unwrap() {
+                                    Control::Nodes { .. } => ControlResp::Nodes {
+                                        nodes: vec![Member {
+                                            id: 0,
+                                            domain: "".into(),
+                                            addr: "".into(),
+                                        }],
+                                        dedup: None,
+                                    },
+                                    Control::Commit {
+                                        cursor, generation, ..
+                                    } => {
+                                        seen.lock().unwrap().push(generation);
+                                        let mut kept = kept.lock().unwrap();
+                                        let joined = match kept.take() {
+                                            Some(k) => {
+                                                cursor::join_positions(k, (generation, cursor))
+                                            }
+                                            None => (generation, cursor),
+                                        };
+                                        *kept = Some(joined);
+                                        ControlResp::Committed
+                                    }
+                                    Control::Position { .. } => {
+                                        let kept = kept.lock().unwrap();
+                                        ControlResp::Cursor {
+                                            order: vec![],
+                                            cursor: kept.as_ref().map(|k| k.1.clone()),
+                                            generation: kept.as_ref().map_or(0, |k| k.0),
+                                        }
+                                    }
+                                    c => panic!("{c:?}"),
+                                },
+                            )
+                            .unwrap(),
+                        };
+                        let kind = if f.kind == Kind::Hello {
+                            Kind::Ack
+                        } else {
+                            Kind::ControlResp
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        Frame::new(kind, f.req_id, r.into()).encode_into(&mut b);
+                        c.write_all(&b).await.unwrap();
+                    }
+                });
+            }
+        });
+        let at = |s: u64| cursor_from_wire(vec![("w".into(), 1, s)], "s");
+        let (reader, late) = (
+            Client::connect(&[&node], "t").unwrap(),
+            Client::connect(&[&node], "t").unwrap(),
+        );
+        reader.commit("g", "s", &at(5)).await.unwrap();
+        late.position("g", "s").await.unwrap();
+        reader.commit("g", "s", &at(9)).await.unwrap();
+        reader.rewind("g", "s", &Cursor::new()).await.unwrap();
+        // (resumed before the rewind: its commit, though stamped after it, moves nothing)
+        late.commit("g", "s", &at(7)).await.unwrap();
+        reader.commit("g", "s", &at(2)).await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), [0, 0, 1, 0, 1]);
+        let back = Client::connect(&[&node], "t").unwrap();
+        let p = back.position("g", "s").await.unwrap();
+        assert_eq!((p.0, p.2), (Some(vec![("w".into(), 1, 2)]), 1));
+    }
+
     /// Why: a group resumes where it committed (`Client::commit`, `Start::Committed`), and one
     /// with nothing committed starts where it is told: the stream's end as its nodes say it
     /// (`Client::end`, `Start::End`). A scripted node of one copy, which keeps what it is
@@ -2455,6 +2610,7 @@ mod props {
                             Control::CursorAt { .. } => ControlResp::Cursor {
                                 order: vec![],
                                 cursor: Some(end.clone()),
+                                generation: 0,
                             },
                             Control::Commit { cursor, .. } => {
                                 kept = Some(cursor);
@@ -2463,6 +2619,7 @@ mod props {
                             Control::Position { .. } => ControlResp::Cursor {
                                 order: vec![],
                                 cursor: kept.clone(),
+                                generation: 0,
                             },
                             c => panic!("{c:?}"),
                         })
@@ -3811,6 +3968,7 @@ mod model_rebuild {
                                             json(ControlResp::Cursor {
                                                 order: vec![],
                                                 cursor: Some(vec![at("b", 1), at("c", 1)]),
+                                                generation: 0,
                                             })
                                         }
                                         (true, _) if matches!(read, Read::Straddles) => {
@@ -3821,11 +3979,13 @@ mod model_rebuild {
                                                     at("b", 1),
                                                     at("c", 1),
                                                 ]),
+                                                generation: 0,
                                             })
                                         }
                                         (true, _) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 1), at("b", 1), at("c", 1)]),
+                                            generation: 0,
                                         }),
                                         (false, true) if matches!(read, Read::Timed) => {
                                             let by =
@@ -3833,6 +3993,7 @@ mod model_rebuild {
                                             json(ControlResp::Cursor {
                                                 order: vec![],
                                                 cursor: Some(vec![by("a"), by("b"), by("c")]),
+                                                generation: 0,
                                             })
                                         }
                                         // (a window from the epoch: a time of 0 gone by)
@@ -3845,15 +4006,18 @@ mod model_rebuild {
                                                     at("b", 0),
                                                     at("c", 0),
                                                 ]),
+                                                generation: 0,
                                             })
                                         }
                                         (false, true) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: Some(vec![at("a", 0), at("b", 0), at("c", 0)]),
+                                            generation: 0,
                                         }),
                                         (false, false) => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: None,
+                                            generation: 0,
                                         }),
                                     }
                                 }
@@ -3930,6 +4094,7 @@ mod model_rebuild {
                                         Read::Unexpected => json(ControlResp::Cursor {
                                             order: vec![],
                                             cursor: None,
+                                            generation: 0,
                                         }),
                                         Read::Empty if past("a") => {
                                             batches(&[keyed("b", b"x"), keyed("c", b"y")])
@@ -4532,39 +4697,35 @@ mod props_latest {
     }
 
     proptest! {
-        /// Why: a reopen keeps the newest of the positions its nodes answer (`newest_position`,
-        /// the Resume model's `quorum_read`) by the order each node keeps its record by, when
-        /// every one that holds a position says it; an order says only that its node is of
-        /// protocol 8, not that its record is newer than one a node of 7 answers without it
-        /// (a node just restarted into 8, behind), so with one of those among them the first
-        /// asked's is taken, as a reopen did before; of equal orders, the first asked's; an
-        /// answer of no position says nothing of the others. Here against a reference that
-        /// takes the same steps in the order asked.
+        /// Why (the Resume model's rule A, `ResumeLogs`' `LogFloor`): a reopen keeps the join
+        /// of its nodes' positions of the highest generation, whatever their orders say (a late
+        /// commit stamped after an acknowledged one is behind it on some log, and the join
+        /// keeps the acknowledged), and whichever node is asked first; a node before protocol 9
+        /// answers generation 0. An answer of no position says nothing of the others. Here
+        /// against a reference: per writer log the highest seq of the top generation's answers.
         #[test]
-        fn a_reopen_keeps_the_newest_position_by_its_order_only_when_every_one_says_it(
-            answers in prop::collection::vec((0u8..3, 0u64..3, 0u64..3), 1..4),
+        fn a_reopen_keeps_the_join_of_its_nodes_positions_of_the_highest_generation(
+            answers in prop::collection::vec(
+                (prop::option::of(prop::collection::btree_map(0u64..2, 0u64..9, 1..3)), 0u64..3), 1..4),
         ) {
-            // (kind 0: no position; 1: one of protocol 7; 2: one with its order (time, "w", 1, seq))
-            let wire = |(i, &(kind, t, s)): (usize, &(u8, u64, u64))| {
-                let cursor = (kind > 0).then(|| vec![("w".to_string(), i as u64, t * 3 + s)]);
-                let order = if kind == 2 { vec![(t, "w".to_string(), 1, s)] } else { vec![] };
-                (i, (cursor, order))
-            };
-            let asked: Vec<_> = answers.iter().enumerate().map(wire).collect();
-            let held: Vec<_> = asked.iter().filter(|a| a.1.0.is_some()).collect();
-            let keyed = held.iter().all(|a| !a.1.1.is_empty());
-            let mut want: Option<(usize, Option<LatestOrder>)> = None;
-            for (i, (_, order)) in held {
-                let o = order.first().cloned();
-                if want.as_ref().is_none_or(|(_, w)| keyed && o > *w) {
-                    want = Some((*i, o));
+            let asked: Vec<_> = answers.iter().enumerate().map(|(i, (c, g))| {
+                let cursor = c.as_ref().map(|c| c.iter().map(|(&e, &s)| ("w".to_string(), e, s)).collect());
+                (i, (cursor, vec![(i as u64, "w".to_string(), 1, 0)], *g))
+            }).collect();
+            let top = answers.iter().filter(|a| a.0.is_some()).map(|a| a.1).max();
+            let mut want: BTreeMap<u64, u64> = BTreeMap::new();
+            for (c, g) in &answers {
+                if let (Some(c), true) = (c, Some(*g) == top) {
+                    c.iter().for_each(|(&e, &s)| { let x = want.entry(e).or_default(); *x = (*x).max(s); });
                 }
             }
-            let want = want.map(|(i, _)| asked[i].1.0.clone().unwrap());
+            // (an entry at its start reads as one not named: either way)
+            let read = |c: Option<proto::WireCursor>| c.map(|c| c.into_iter().filter(|x| x.2 > 0).collect::<Vec<_>>());
+            let want = read(top.map(|_| want.into_iter().map(|(e, s)| ("w".to_string(), e, s)).collect()));
             let mut back = asked.clone();
             back.reverse();
-            prop_assert_eq!(newest_position(asked).0, want.clone());
-            prop_assert_eq!(newest_position(back).0, want);
+            prop_assert_eq!(read(newest_position(asked).0), want.clone());
+            prop_assert_eq!(read(newest_position(back).0), want);
         }
     }
 
@@ -4574,6 +4735,7 @@ mod props_latest {
         ControlResp::Cursor {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: time.into_iter().map(|t| (t, "w".into(), 1, 0)).collect(),
+            generation: 0,
         }
     }
 
@@ -4615,6 +4777,7 @@ mod props_latest {
         let nothing = latest_node(ControlResp::Cursor {
             cursor: None,
             order: vec![],
+            generation: 0,
         })
         .await;
         for stale in [&behind, &nothing] {
@@ -4628,38 +4791,35 @@ mod props_latest {
                     "{at:?}"
                 );
                 // (and as a door answers it, with its order: `Client::position`)
-                let want = (Some(vec![("w".into(), 1, 18)]), vec![(2, "w".into(), 1, 0)]);
+                let want = (
+                    Some(vec![("w".into(), 1, 18)]),
+                    vec![(2, "w".into(), 1, 0)],
+                    0,
+                );
                 assert_eq!(client.position("g", "s").await.unwrap(), want, "{at:?}");
             }
         }
     }
 
-    /// Why: during an upgrade a node of protocol 7 answers a position without its order, and a
-    /// node just restarted into 8 (the one behind, not yet repaired) answers its older record
-    /// with one: an order cannot rank answers of both. A reopen then takes the stream's
-    /// preferred node's answer, as before, never one by a guess that is worse than it: here
-    /// node A of 8 behind at 15, B and C of 7 at 18, whichever is preferred.
+    /// Why: during an upgrade nodes of protocol 7 and 8 answer a position as their newest
+    /// record by their own clock, and a node just restarted (the one behind, not yet repaired)
+    /// its older one. A reopen joins them, whichever is preferred, so it resumes at what the
+    /// commit's two copies say, never behind: here node A behind at 15, B and C at 18.
     #[tokio::test]
-    async fn a_reopen_takes_the_preferred_node_s_answer_while_one_of_them_says_no_order() {
+    async fn a_reopen_joins_the_answers_of_nodes_before_rule_a_whichever_is_preferred() {
         let resumed = |nodes: Vec<String>| async move {
             let client = Client::connect(&nodes, "tok").unwrap();
-            let first = client.preferred("s");
             let start = Start::Committed {
                 or: Box::new(Start::Beginning),
             };
             let c = client.consumer("s", "g", start).await.unwrap();
-            (first, c.cursor().values().copied().collect::<Vec<_>>())
+            c.cursor().values().copied().collect::<Vec<_>>()
         };
         let old = |seq| latest_node(at(seq, None));
-        let olds = vec![old(5).await, old(6).await, old(7).await];
-        let (first, got) = resumed(olds).await;
-        assert_eq!(got, vec![[5, 6, 7][first]], "every node of 7");
         let behind = latest_node(at(15, Some(9))).await;
-        let mut nodes = vec![behind.clone(), old(18).await, old(18).await];
+        let mut nodes = vec![behind, old(18).await, old(18).await];
         for _ in 0..3 {
-            let (first, got) = resumed(nodes.clone()).await;
-            let want = if nodes[first] == behind { 15 } else { 18 };
-            assert_eq!(got, vec![want], "the preferred: {first}");
+            assert_eq!(resumed(nodes.clone()).await, vec![18]);
             nodes.rotate_left(1);
         }
     }

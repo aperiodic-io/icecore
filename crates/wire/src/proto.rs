@@ -157,6 +157,12 @@ pub const MAX_PARTS_PER_FRAME: usize = 4096;
 const _: () = assert!(10 * MAX_PARTS_PER_FRAME <= MAX_FRAME_BYTES);
 pub const MAX_EVENTS_PER_BATCH: u32 = 65_536;
 pub const MAX_NAME: usize = 255;
+// The limits checked before a length is written in its field's width (`len() as u16`, `as u32`:
+// a name and a key in a u16, a batch and a frame in a u32), so none truncates (TigerStyle R2.7)
+const _: () = assert!(MAX_NAME <= u16::MAX as usize);
+const _: () = assert!(MAX_KEY <= u16::MAX as usize);
+const _: () = assert!(MAX_BATCH_BYTES <= MAX_FRAME_BYTES);
+const _: () = assert!(MAX_FRAME_BYTES <= u32::MAX as usize);
 /// Most writer logs a cursor from the wire names (`Subscribe::cursor`, `Control::ReadCursor`,
 /// `Control::Commit`): a feed holds its cursor for as long as it is open and a read copies it,
 /// an entry a log, and a feed is not counted by a node's admission. A stream has a writer log
@@ -1042,9 +1048,17 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 8: `ControlResp::Cursor` says a position's order (`order`), by which a client keeps the
 /// newest of several nodes' positions; a node of 7 says none, which a client ranks below one
 /// that says it (`newest_position`), so at 8 a hello answer of 7 (and of 6) is still taken.
+/// 9: a group's position is the join of its commits of the highest generation (the Resume
+/// model's rule A): `Control::Commit` says the reader's generation, and `ControlResp::Cursor`
+/// answers a `Position` with its record's. A node of 8 ignores both (it keeps the newest by its clock, and answers
+/// neither, read as 0), so at 9 a hello answer of 8 (and of 6 and 7) is still taken: a
+/// rewind is the newest commit there by the node's clock, and the highest generation here.
+/// 10: `ControlResp::Status` names at most `STATUS_LOGS` logs and says how many there are
+/// (`logs_total`); a node of 9 names every log and says none, read as 0, so at 10 a hello answer
+/// of 9 (and of 6 to 8) is still taken.
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 8;
+pub const PEER_PROTOCOL: u32 = 10;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
@@ -1053,8 +1067,10 @@ pub const TIMED_PROTOCOL: u32 = 7;
 /// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's:
 /// a node of 6 speaks every kind this version sends, and a read that asks it for times it
 /// answers without them (it ignores the field), which a reader takes by its own clock, counted;
-/// a node of 6 or 7 answers a position without its order, ranked below one with it; so a
-/// cluster rolls from 6 or 7 to 8 a node at a time (features/upgrade.feature).
+/// a node of 6 or 7 answers a position without its order, ranked below one with it; a node of
+/// 6 to 8 a position without its generation, read as 0; a node of 6 to 9 a status of every log
+/// without its total; so a cluster rolls from 6, 7, 8 or 9 to 10 a node at a time
+/// (features/upgrade.feature).
 pub const OLDEST_PEER_PROTOCOL: u32 = 6;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
@@ -1550,11 +1566,19 @@ pub enum Control {
         stream: String,
         time_ms: u64,
     },
-    /// Store a reader group's position.
+    /// Store a reader group's position. A node keeps the join of a group's commits of its
+    /// highest `generation` (the Resume model's rule A, crates/models/src/consumers.rs; per writer
+    /// log the higher seq, less what is below its writer's floor: `join_positions`): a commit
+    /// behind the group's moves nothing; a rewind is a commit of the next generation. Sent from
+    /// peer protocol 9; read as generation 0 from a client before it.
     Commit {
         group: String,
         stream: String,
         cursor: WireCursor,
+        /// The generation the reader resumed with (`ControlResp::Cursor`'s), one more for a
+        /// rewind.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        generation: u64,
     },
     /// A reader group's committed position.
     Position {
@@ -1809,6 +1833,11 @@ pub enum ControlResp {
         /// 7, and to any other request.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         order: Vec<(u64, String, u64, u64)>,
+        /// To `Position`, the record's generation (`Control::Commit`'s): a client joins several
+        /// nodes' answers of the highest and commits on under it. Sent from peer protocol 9;
+        /// read as 0 from a node before it.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        generation: u64,
     },
     /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
     /// retention took it to, one past the highest sequence it holds or has reserved); per
@@ -1915,6 +1944,11 @@ pub enum ControlResp {
         /// it is handed. None from a node of a release before it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ckpt: Option<u64>,
+        /// How much of its log an owner told the node was acknowledged: a node new to the
+        /// stream that takes this copy (`Node::pull_copies`) holds the log as gone no
+        /// further. 0 from a node of a release before it, and of a copy told nothing.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        acked: u64,
     },
 }
 
@@ -2083,6 +2117,11 @@ impl Inventory {
     }
 }
 
+/// The most logs a `Status` names: their frontiers fit a frame at the longest names, each
+/// character escaped (`props_status`). A walk of every log was over `MAX_FRAME_BYTES` past ~150k
+/// logs, and the connection dropped (docs/MEMORY.md finding 7).
+pub const STATUS_LOGS: usize = 4096;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub node_id: u32,
@@ -2106,7 +2145,12 @@ pub struct Status {
     pub dedup_entries: u64,
     #[serde(default)]
     pub dedup_window_s: u64,
+    /// The frontiers of the node's first `STATUS_LOGS` logs, in order.
     pub logs: Vec<Frontier>,
+    /// How many logs the node holds: more than `logs` names when the list is cut. A node of
+    /// protocol 9 or before says none (0), and its `logs` are every log.
+    #[serde(default)]
+    pub logs_total: u64,
     /// Streams in RAM, and streams that are only a summary on disk (dormant).
     #[serde(default)]
     pub streams_hot: u64,
@@ -2761,6 +2805,20 @@ mod props {
             prop_assert_eq!(back.ident(), b.ident());
         }
 
+        /// Why: a node new to an owned stream takes an earlier node's copy with what an
+        /// owner told that node was acknowledged, and holds the log as gone no further: `acked`
+        /// reads back as sent, is left out when 0, and an answer of a node before it reads as 0.
+        #[test]
+        fn a_copy_says_what_was_acknowledged_only_when_it_is_not_0(acked in prop_oneof![Just(0u64), any::<u64>()]) {
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt: None, acked };
+            let json = serde_json::to_string(&r).unwrap();
+            prop_assert_eq!(json.contains("acked"), acked != 0);
+            match serde_json::from_str::<ControlResp>(&json).unwrap() {
+                ControlResp::Copy { acked: back, .. } => prop_assert_eq!(back, acked),
+                r => prop_assert!(false, "{r:?}"),
+            }
+        }
+
         /// Why: every request of an owner carries `Control::Own`, and `gone` says something
         /// only on a catch-up past a source's retention: left out when 0 (as the Go SDK's
         /// `omitempty`), and read back as it was either way.
@@ -2802,7 +2860,7 @@ mod props {
                 Control::Own { ckpt: back, .. } => prop_assert_eq!(back, ckpt),
                 c => prop_assert!(false, "{c:?}"),
             }
-            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt };
+            let r = ControlResp::Copy { fence: 1, log: vec![(1, 0)], held: 3, refused: None, ckpt, acked: 0 };
             let json = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(json.contains("ckpt"), ckpt.is_some());
             match serde_json::from_str::<ControlResp>(&json).unwrap() {
@@ -3148,7 +3206,7 @@ mod props {
             order in prop::option::of((any::<u64>(), "[a-z\u{2028}]{0,4}", any::<u64>(), any::<u64>())),
         ) {
             let order: Vec<_> = order.into_iter().collect();
-            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone() };
+            let r = ControlResp::Cursor { cursor: Some(vec![("w".into(), 1, 2)]), order: order.clone(), generation: 0 };
             let j = serde_json::to_string(&r).unwrap();
             prop_assert_eq!(j.contains("order"), !order.is_empty());
             match serde_json::from_str::<ControlResp>(&j).unwrap() {
@@ -3316,7 +3374,8 @@ mod props {
         assert_eq!(
             ControlResp::Cursor {
                 order: vec![],
-                cursor: None
+                cursor: None,
+                generation: 0,
             }
             .ends(),
             None
@@ -3358,12 +3417,14 @@ mod props {
         let answer = ControlResp::Cursor {
             order: vec![],
             cursor: Some(c.clone()),
+            generation: 0,
         };
         assert_eq!(answer.cursor(), Some(c));
         assert_eq!(
             ControlResp::Cursor {
                 order: vec![],
-                cursor: None
+                cursor: None,
+                generation: 0,
             }
             .cursor(),
             None
@@ -3841,6 +3902,53 @@ mod props_golden {
              d24fe6"
         );
         assert!(Batch::encode_v1(&log, 0, &[]).is_err());
+    }
+}
+
+/// `Status::logs_total` (peer protocol 10).
+#[cfg(test)]
+mod props_status {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: a status whose logs are cut at `STATUS_LOGS` says how many there are, or a
+        /// reader takes the cut list as every log; a node of protocol 8 says none, and its
+        /// list is whole: its answer reads as 0, which a reader takes as the list's length.
+        #[test]
+        fn a_status_carries_its_logs_total_and_an_older_node_s_reads_as_none(total in any::<u64>()) {
+            let s = Status { logs_total: total, ..Status::default() };
+            let back: Status = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            prop_assert_eq!(back.logs_total, total);
+            let mut old = serde_json::to_value(&s).unwrap();
+            old.as_object_mut().unwrap().remove("logs_total");
+            let back: Status = serde_json::from_value(old).unwrap();
+            prop_assert_eq!(back.logs_total, 0);
+        }
+    }
+
+    /// Why: `STATUS_LOGS` frontiers fit a frame at the longest names, every character escaped.
+    #[test]
+    fn a_status_of_its_cap_of_logs_fits_a_frame() {
+        let name = "\u{1}".repeat(MAX_NAME);
+        let log = LogId {
+            stream: name.clone(),
+            writer: name,
+            epoch: u64::MAX,
+        };
+        let f = Frontier {
+            log,
+            contiguous: u64::MAX,
+            high: u64::MAX,
+        };
+        let s = Status {
+            logs: vec![f; STATUS_LOGS],
+            logs_total: u64::MAX,
+            domain: "\u{1}".repeat(MAX_NAME),
+            ..Status::default()
+        };
+        let body = ControlResp::Status(s).encode().unwrap();
+        assert!(body.len() < MAX_FRAME_BYTES, "{} bytes", body.len());
     }
 }
 

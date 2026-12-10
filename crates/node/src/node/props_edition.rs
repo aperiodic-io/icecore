@@ -114,6 +114,85 @@ async fn a_node_keeps_an_owned_stream_s_checkpoint_through_retention() {
 }
 
 #[tokio::test]
+async fn a_hand_off_hands_the_copy_with_how_far_the_node_holds_it() {
+    // Why: a node that got an owned stream by hand-off alone had no copy and said it
+    // held none of it, and a takeover from such nodes started at 0. The copy a hand-off hands
+    // over is the log the node took, at its epoch, with its mark as the owner last told it
+    // (the newer one in RAM) and how far it holds the log as gone, retention's holes
+    // included (OwnedLists rules `handoff_copy`, `handoff_gone`); a node that took no log
+    // hands none. The node it is handed to says it holds the log that far.
+    let d = tempfile::tempdir().unwrap();
+    let ask = async |node: &Arc<LocalNode>, c: Control| match node.owned_control(c).await {
+        Ok(ControlResp::Copy {
+            held,
+            refused: None,
+            ..
+        }) => held,
+        r => panic!("{r:?}"),
+    };
+    let owner = LogId {
+        stream: "s".into(),
+        writer: OWNER.into(),
+        epoch: 1,
+    };
+    let own = |q: u64| Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: Some(
+            Batch::encode(&owner, q, &[(q, &b"e"[..])])
+                .unwrap()
+                .to_vec(),
+        ),
+        gone: 0,
+        acked: q,
+        ckpt: None,
+    };
+    let promise = Control::Promise {
+        stream: "s".into(),
+        epoch: 1,
+    };
+    let node = LocalNode::start(community(d.path())).await.unwrap();
+    assert!(node.handed_copy("s").unwrap().is_none(), "no log taken");
+    ask(&node, promise.clone()).await;
+    for q in 0..4 {
+        ask(&node, own(q)).await;
+    }
+    // retention takes all four (no checkpoint keeps any): held as gone, the log still held
+    // to 4, with none of its batches here
+    assert_eq!(node.store.trim_stream("s", Some(0), None, 0), 4);
+    let handed = node.handed_copy("s").unwrap().expect("the log it took");
+    let want = Control::Own {
+        stream: "s".into(),
+        epoch: 1,
+        log: vec![(1, 0)],
+        batch: None,
+        // (held to 4, no further than the mark: `Copy::go` takes no more of an owner's word)
+        gone: 3,
+        acked: 3,
+        ckpt: None,
+    };
+    let json = |c: &Control| serde_json::to_value(c).unwrap();
+    assert_eq!(json(&handed), json(&want));
+    // (a peer's look hands the same mark: `Node::pull_copies`)
+    let look = node
+        .owned_control(Control::Owned { stream: "s".into() })
+        .await;
+    assert!(
+        matches!(look, Ok(ControlResp::Copy { acked: 3, .. })),
+        "{look:?}"
+    );
+    let to = tempfile::tempdir().unwrap();
+    let other = LocalNode::start(community(to.path())).await.unwrap();
+    ask(&other, promise).await;
+    assert_eq!(
+        ask(&other, handed).await,
+        3,
+        "the node handed to holds it as far"
+    );
+}
+
+#[tokio::test]
 async fn a_promise_hands_the_runs_the_node_holds_to() {
     // Why (model rule `rank_held`): a node that took owner 2's runs and holds less than
     // their inherited prefix (owner 2's catch-up lost its source) ranks by the run it

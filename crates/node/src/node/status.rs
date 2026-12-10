@@ -3,10 +3,19 @@
 use super::*;
 
 impl LocalNode {
-    /// The node's status, with every log's frontier (a read of every dormant stream's summary).
+    /// The node's status, with the first `STATUS_LOGS` logs' frontiers (a read of every
+    /// dormant stream's summary) and how many logs there are.
     pub fn status(&self) -> Status {
+        self.status_capped(STATUS_LOGS)
+    }
+
+    fn status_capped(&self, cap: usize) -> Status {
+        let mut logs = self.store.frontiers(None);
+        let logs_total = logs.len() as u64;
+        logs.truncate(cap);
         Status {
-            logs: self.store.frontiers(None),
+            logs,
+            logs_total,
             ..self.counters()
         }
     }
@@ -36,6 +45,7 @@ impl LocalNode {
             dedup_entries,
             dedup_window_s,
             logs: vec![],
+            logs_total: 0,
             streams_hot: h.hot,
             streams_dormant: h.dormant,
         }
@@ -59,21 +69,34 @@ impl LocalNode {
         self.wal.fatal.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Applies the configured retention to the log and forgets trimmed batches.
     /// Commits a reader group's position in a stream, durably on as many nodes as possible
-    /// (up to 2); the newest commit wins.
+    /// (up to 2), at generation 0 (`commit_ranked`).
     pub async fn commit_position(
         self: &Arc<Self>,
         group: &str,
         stream: &str,
         cursor: &Cursor,
     ) -> Result<()> {
-        let entries: Vec<(&str, u64, u64)> = cursor
+        self.commit_ranked(group, stream, cursor, 0).await
+    }
+
+    /// `commit_position` at the reader's `generation`: every node keeps the join of a group's
+    /// commits of its highest generation (`join_positions`, the Resume model's rule A), so a
+    /// commit behind the group's, a late or retried one, moves nothing, and a rewind (the next
+    /// generation) moves it anywhere.
+    pub async fn commit_ranked(
+        self: &Arc<Self>,
+        group: &str,
+        stream: &str,
+        cursor: &Cursor,
+        generation: u64,
+    ) -> Result<()> {
+        let entries: Vec<(String, u64, u64)> = cursor
             .iter()
             .filter(|(l, _)| l.stream == stream)
-            .map(|(l, s)| (l.writer.as_str(), l.epoch, *s))
+            .map(|(l, s)| (l.writer.clone(), l.epoch, *s))
             .collect();
-        let payload = serde_json::to_vec(&entries)?;
+        let payload = encode_position(generation, &entries);
         // before the commit takes its number: one refused after it would leave a sequence of
         // this node's log that nobody wrote, which feeds and repair then wait for
         let name = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.contains('\0');
@@ -91,10 +114,8 @@ impl LocalNode {
             payload.len()
         );
         let seq = self.pos_seq.fetch_add(1, Ordering::Relaxed);
-        // the commit time orders commits across nodes (the newest wins everywhere); on this node
-        // it never goes back (equal times fall to the sequence). Limitation: commits through two
-        // nodes closer together than their clock skew may keep the earlier one; an order from
-        // the reader if that matters.
+        // the commit time ages the position (`expire_positions`) and orders it for a client of
+        // protocol 8; on this node it never goes back (equal times fall to the sequence)
         let now = crate::store::now_ms() * 1000;
         let time = self.pos_time.fetch_max(now, Ordering::Relaxed).max(now);
         // (format 2: the node's own record, which its peers of a release before 3 take)
@@ -109,5 +130,35 @@ impl LocalNode {
             "position commit not acknowledged: {ack:?}"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+
+    /// Why: a status walked every log on the node into one frame, and past ~150k logs the
+    /// frame was over `MAX_FRAME_BYTES` and the connection dropped (docs/MEMORY.md finding 7).
+    /// It names at most a cap of logs, the first in order, and says how many there are, so a
+    /// reader knows the list is cut.
+    #[tokio::test]
+    async fn a_status_names_at_most_its_cap_of_logs_and_says_how_many_there_are() {
+        let d = tempfile::tempdir().unwrap();
+        let c = NodeConfig::single(0, "a", d.path().into(), "tok".into());
+        let node = Node::open(c).await.unwrap();
+        for s in ["a", "b", "c"] {
+            let log = LogId {
+                stream: s.into(),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, &b"x"[..])]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+        let all = node.store.frontiers(None);
+        let cut = node.status_capped(2);
+        assert_eq!((cut.logs.as_slice(), cut.logs_total), (&all[..2], 3));
+        let whole = node.status();
+        assert_eq!((whole.logs, whole.logs_total), (all, 3));
     }
 }

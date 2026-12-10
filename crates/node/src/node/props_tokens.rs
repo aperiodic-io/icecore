@@ -112,6 +112,7 @@ fn every_request_about_one_stream_needs_that_stream_and_the_others_everything() 
                 group: "g".into(),
                 stream: s.clone(),
                 cursor: vec![],
+                generation: 0,
             },
             read,
         ),
@@ -329,6 +330,7 @@ async fn commit(
         group: group.into(),
         stream: stream.into(),
         cursor: c,
+        generation: 0,
     };
     control(node, ident, &c).await
 }

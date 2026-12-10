@@ -1453,6 +1453,7 @@ mod props {
         let down = fake(|_, id| Some(error(id, "node shutting down"))).await;
         let fenced = fake(|_, id| {
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 9,
                 log: vec![],
                 held: 0,
@@ -1477,6 +1478,7 @@ mod props {
             _ => (0, None),
         };
         let r = ControlResp::Copy {
+            acked: 0,
             fence: 1,
             log: vec![],
             held,
@@ -1571,6 +1573,7 @@ mod props {
                 panic!("the copy was taken over");
             }
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 1,
                 log: vec![(1, 3)],
                 held: 5,
@@ -1594,6 +1597,7 @@ mod props {
     async fn a_read_below_the_owner_s_log_is_an_error() {
         let node = fake(|_, id| {
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 1,
                 log: vec![],
                 held: 3,
@@ -1625,6 +1629,7 @@ mod props {
                 _ => (vec![(1, 3)], 5),
             };
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 1,
                 log,
                 held,
@@ -1664,6 +1669,7 @@ mod props {
                     return Some(crate::proto::Frame::new(Kind::Batches, id, v.into()));
                 }
                 _ => ControlResp::Copy {
+                    acked: 0,
                     fence: 1,
                     log: vec![(1, 0)],
                     held: 2,
@@ -1695,6 +1701,7 @@ mod props {
                     return Some(crate::proto::Frame::new(Kind::Batches, id, v.into()));
                 }
                 _ => ControlResp::Copy {
+                    acked: 0,
                     fence: 1,
                     log: vec![(1, 0)],
                     held: 1,
@@ -1720,6 +1727,7 @@ mod props {
     async fn a_checkpoint_past_the_log_taken_is_not_kept() {
         let node = fake(|_, id| {
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 1,
                 log: vec![(1, 0)],
                 held: 1,
@@ -1746,6 +1754,7 @@ mod props {
                 return None;
             }
             let r = ControlResp::Copy {
+                acked: 0,
                 fence: 0,
                 log: vec![],
                 held: 0,

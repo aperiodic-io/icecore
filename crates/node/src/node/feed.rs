@@ -121,6 +121,11 @@ impl LocalNode {
                 return Read::Ended;
             }
         };
+        // (a contested batch settled since: what its log held behind it, sent first below)
+        let mut freed = {
+            let (start, next, held) = &mut *live;
+            self.settled_held(*start, next, held)
+        };
         let sent = !due.is_empty();
         for (stream_name, b) in due {
             if let Some(t) = traffic {
@@ -133,16 +138,23 @@ impl LocalNode {
         }
         // (an owner log's backlog is sent a read's worth at a time: one sent reads again, and
         // does not wait for the next wake-up: an earlier change's review, finding 1)
-        if batches.is_empty() && sent {
+        if batches.is_empty() && freed.is_empty() && sent {
             return Read::Sent;
         }
-        if batches.is_empty() {
+        if batches.is_empty() && freed.is_empty() {
             return if moved { Read::Moved } else { Read::Nothing };
         }
-        for (log, first_seq, end_seq, bytes) in batches {
-            let stream_name = log.stream.clone();
-            let (start, next, held) = &mut *live;
-            let (b, then) = self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
+        for item in std::iter::once(None).chain(batches.into_iter().map(Some)) {
+            let (stream_name, b, then) = match item {
+                None => (stream.to_string(), None, std::mem::take(&mut freed)),
+                Some((log, first_seq, end_seq, bytes)) => {
+                    let stream_name = log.stream.clone();
+                    let (start, next, held) = &mut *live;
+                    let (b, then) =
+                        self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
+                    (stream_name, b, then)
+                }
+            };
             // what it releases is read as it is sent: a log's backlog behind a gap is never in
             // memory at once
             let then = then.into_iter().map(|id| self.store.try_get_raw(&id));

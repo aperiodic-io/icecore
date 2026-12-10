@@ -834,9 +834,8 @@ pub fn next_run(
     synced: icecore_storage::Lsn,
 ) -> Result<Option<Run>> {
     let (mut range, mut run) = (None, vec![]);
-    let below = node
-        .store
-        .log_batches_below(log, at.max(local), CHUNK_BYTES, synced);
+    // (to the first contested batch: the archive is a restore's)
+    let below = node.log_batches_shared(log, at.max(local), CHUNK_BYTES, synced);
     for (bytes, lsn) in below.map_err(anyhow::Error::msg)? {
         let b = Batch::parse(bytes)?;
         let (first, end) = (b.id.first_seq, b.end_seq());
@@ -1937,7 +1936,8 @@ impl<'a> Sync<'a> {
         let left = (node.store)
             .log_batches_below(log, at.max(local), 1, icecore_storage::Lsn::MAX)
             .map_err(anyhow::Error::msg)?;
-        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced))
+        let contested = node.hidden_end(log) != u64::MAX;
+        Ok(contiguous >= high && left.iter().all(|b| b.1 < self.synced) && !contested)
     }
 
     /// `item` of `log` to wait for its pack, what waits put first if the item would take its
@@ -3042,6 +3042,41 @@ mod props_tier {
         // (synced again: nothing of it left past what was put, and done with)
         let synced = node.wal.sync().await.unwrap();
         assert_eq!(run_w(&node, synced).await, (vec![log("w")], vec![]));
+    }
+
+    /// Why (`Sync::log`'s `b.1 < self.synced`): the sync's LSN is the next one written
+    /// (`flush_res`), so a batch appended right after it sits exactly at it, past the sync:
+    /// the pass puts none of it and is not done with the log (`<=`, `==` would be). Synced
+    /// again, the batch is put and the log done with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_with_a_batch_exactly_at_the_pass_s_sync_is_not_done_with() {
+        let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = LocalNode::open(alone(d.path(), store.path()))
+            .await
+            .unwrap();
+        let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let synced = node.wal.sync().await.unwrap();
+        let b = Batch::encode(&log("w"), 1, &[(1, &b"y"[..])]).unwrap();
+        assert!(node.append(1, b).await.is_success());
+        let at = node
+            .store
+            .log_batches_below(&log("w"), 1, 1, icecore_storage::Lsn::MAX);
+        assert_eq!(
+            at.unwrap()[0].1,
+            synced,
+            "the batch sits exactly at the sync"
+        );
+        assert_eq!(run_w(&node, synced).await, (vec![], vec![log("w")]));
+        let db = node.store.db();
+        assert_eq!(
+            db.remote_ends(&log("w")).unwrap(),
+            Some((1, 1)),
+            "only 0 put"
+        );
+        let synced = node.wal.sync().await.unwrap();
+        assert_eq!(run_w(&node, synced).await, (vec![log("w")], vec![]));
+        assert_eq!(db.remote_ends(&log("w")).unwrap(), Some((1, 2)));
     }
 
     /// One run of the node alone's loop over log `w` as of `synced`: what it was done with,

@@ -722,7 +722,21 @@ impl Http {
                             return refuse(StatusCode::BAD_REQUEST, format!("{why:#}"));
                         }
                     }
-                    return match self.client.commit(group, stream, &cursor).await {
+                    // (`?rewind=true`: the group back to this position on purpose, its next
+                    // generation; else a commit, at the generation its nodes have now, read
+                    // first: another door's rewind is this door's to follow, and a commit
+                    // behind the group's moves nothing, the Resume model's rule A)
+                    let committed = match q.get("rewind").map(|r| r.as_str()) {
+                        Some("true") => self.client.rewind(group, stream, &cursor).await,
+                        Some(_) => {
+                            return refuse(StatusCode::BAD_REQUEST, "?rewind= is true or absent");
+                        }
+                        None => match self.client.position(group, stream).await {
+                            Ok(_) => self.client.commit(group, stream, &cursor).await,
+                            Err(e) => Err(e),
+                        },
+                    };
+                    return match committed {
                         Ok(()) => Ok(json(
                             StatusCode::OK,
                             serde_json::json!({ "committed": true }),
@@ -730,21 +744,19 @@ impl Http {
                         Err(e) => unknown(e),
                     };
                 }
-                let start = icecore_client::Start::Committed {
-                    or: Box::new(icecore_client::Start::Beginning),
-                };
-                let c = match self.client.consumer(stream, group, start).await {
-                    Ok(c) => c,
+                let (at, _, generation) = match self.client.position(group, stream).await {
+                    Ok(p) => p,
                     Err(e) => return unknown(e),
                 };
                 // (none committed: the stream's start, the empty position)
-                let cursor = match c.cursor().is_empty() {
-                    true => String::new(),
-                    false => cursor_token(c.cursor(), stream),
+                let at = at.map(|w| cursor_from_wire(w, stream));
+                let cursor = match at.filter(|c| !c.is_empty()) {
+                    None => String::new(),
+                    Some(c) => cursor_token(&c, stream),
                 };
                 Ok(json(
                     StatusCode::OK,
-                    serde_json::json!({ "cursor": cursor }),
+                    serde_json::json!({ "cursor": cursor, "generation": generation }),
                 ))
             }
             Route::Share(stream) => {

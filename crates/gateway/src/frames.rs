@@ -625,8 +625,13 @@ impl Gateway {
                         ref group,
                         ref stream,
                     } => {
-                        let (cursor, order) = self.client.position(group, stream).await?;
-                        let r = ControlResp::Cursor { cursor, order };
+                        let (cursor, order, generation) =
+                            self.client.position(group, stream).await?;
+                        let r = ControlResp::Cursor {
+                            cursor,
+                            order,
+                            generation,
+                        };
                         Frame::new(Kind::ControlResp, id, serde_json::to_vec(&r)?.into())
                     }
                     // applied again, a delete forgets a writer that started in between: sent
@@ -1438,6 +1443,7 @@ mod model_latest {
         let at = |seq, time| ControlResp::Cursor {
             cursor: Some(vec![("w".into(), 1, seq)]),
             order: vec![(time, "w".into(), 1, 0)],
+            generation: 0,
         };
         let behind = node(at(15, 1)).await;
         let (a, b) = (node(at(18, 2)).await, node(at(18, 2)).await);

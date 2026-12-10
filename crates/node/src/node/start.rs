@@ -581,6 +581,8 @@ impl LocalNode {
             owned,
             held: Default::default(),
             committed: parking_lot::Mutex::new(committed),
+            contested: Default::default(),
+            hidden: AtomicUsize::new(0),
         });
         for (s, c) in &gone {
             node.gone_below(s, c, c.gone);

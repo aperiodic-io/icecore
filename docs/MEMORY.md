@@ -32,7 +32,7 @@ How to read the last column:
 | The checkpoint in flight (`begin_checkpoint`): every changed stream's summary, encoded, at once | streams changed since the last pass | nothing (~100 B a stream, transient) | **weak** |
 | The event-time read (`Store::read`, `Control::Read`) | before: every event of the stream, decoded, sorted, then cut to `limit`. Now: `limit` events (10,000) and `READ_BYTES` (4 MiB) of them | `READ_BYTES`, `limit` | a shorter page (finding 1) |
 | Reads by cursor, by id, repair's `FetchLog`, a feed's `tail` | the bytes asked for | `max_bytes` capped at 8 MiB, plus one batch | a shorter page |
-| `frontiers(None)`, `live_start(None)`, `Status` | every writer log on the node, dormant ones included (a read of every summary) | nothing; `Status` and `/metrics` run `ADMIN_READS` (2) at once, on blocking threads, each holding its place to the end of its walk (a scrape cut short too) | **unbounded** in size; a `Status` of more than ~150k logs does not fit a frame, so the node builds it and the client drops the connection (finding 7). A flood of them waits for its own places, not the data reads' |
+| `frontiers(None)`, `live_start(None)`, `Status` | every writer log on the node, dormant ones included (a read of every summary) | nothing; `Status` and `/metrics` run `ADMIN_READS` (2) at once, on blocking threads, each holding its place to the end of its walk (a scrape cut short too) | `Status` **bounded**: it names the first `STATUS_LOGS` (4096) logs and says how many there are (`logs_total`), within a frame at the longest names (finding 7); the walk itself is still every log, in RAM for the length of the answer. `frontiers(None)` (startup, backup, the archive) **unbounded**. A flood of them waits for its own places, not the data reads' |
 | `inventory` (repair's page) | 256 records a page (`INVENTORY_PAGE`); wakes each record's stream | the page; the woken streams by the first row | a next page |
 | The cleaner's picks (`retain_segments`: `keep`, `class_streams`) | batches retained in the segments being dropped (24 B each), their streams' names | the segments' records | **weak** (a segment's worth) |
 | The streams a retention pass wakes (to trim a class's streams, to pick and to copy what they retain) | streams with batches in the segments being dropped | `hot_streams_bytes`, an eighth over | **evicted** within the pass (`relieve_in_pass`). Before: all of them stayed until the pass ended |
@@ -50,7 +50,7 @@ How to read the last column:
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
 | A live feed's `held` (batches that landed before their predecessor) | batches past a gap in a writer log, until the gap is filled. Before: the batches, whole, in every feed of the stream. Now: their sequences (16 B each); the batches are read from the log as they are sent | nothing | **weak**: 16 B a batch past a gap, per feed (finding 9) |
 | A live feed's task after its connection closed | feeds of streams that get no more batches: the task ends when it next has something to send | nothing | **unbounded** in closed connections' idle feeds (a task and its `next` each). an earlier change ends them with the connection (`feeding`) |
-| An append's remaining copies after its ack (`append`'s task) | appends acknowledged at `copies` while a peer is slow | each batch for its peer deadline, `rpc_timeout_ms` (1 s) and its bytes at 4 MB/s (`rpc::deadline`: an 8 MiB batch ~3 s, 16 MiB ~5 s), × the append rate | **weak** (time, not bytes; a batch's time grows with its size, so its bytes held grow as its size squared) |
+| An append's remaining copies after its ack (`append_timed`'s task) | appends acknowledged at `copies` while a peer is slow, each held for its peer deadline (`rpc_timeout_ms` and its bytes at 4 MB/s, `rpc::deadline`) | `inflight_bytes` (`Node::tail`). Before: time, not bytes, so a batch's bytes held grew as its size squared | **waits**: with no room, an append is acknowledged once its copies end, as without the early ack |
 | A peer's link (`RpcClient`: 4,096 frames queued, `pending`) | replicates in flight to it | the requests in flight | waits |
 | The WAL's queue (`wal.rs`, an unbounded channel) | batches submitted and not yet written | the requests in flight (above): each queued batch is a request whose body `inflight_bytes` holds until its ack | by admission, in bytes. A count here would refuse a batch already admitted, maybe with its dedup ids claimed, which fences the node (`begin_local`), and could fail one batch of a writer log and not the next (an earlier change's review; `a_stalled_disk_queues_every_admitted_batch`) |
 | The log's group buffer | the largest group | `MAX_GROUP` (32 MiB) | refused (`Error::Invalid`) |
@@ -116,7 +116,7 @@ measured under a large one):
 | Budget | Part of the limit | Without a limit |
 |---|---|---|
 | `tail_cache_bytes` | a sixteenth | 64 MiB |
-| `inflight_bytes` (clients', and as much for peers) | a sixteenth each | 256 MiB each |
+| `inflight_bytes` (clients', as much for peers, and as much for copies after an ack) | a sixteenth each | 256 MiB each |
 | `dedup_max_total_entries` (~28 bytes an id) | an eighth | 32,000,000 ids |
 | `memory_reserve_bytes` (the write gate's memory half) | a tenth | none |
 
@@ -148,7 +148,9 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
    else that asks gets no answer past ~150k logs: the answer is over the frame limit, and the
    client drops the connection.
 7. **`Status` and `frontiers(None)` build a list of every writer log**
-   on the node, dormant ones included.
+   on the node, dormant ones included. *Fixed for `Status`* (peer protocol 10): it names the
+   first 4096 logs and says how many there are, so it fits a frame
+   (`features/dormant.feature`); `frontiers(None)`'s other callers still walk every log.
 8. **One stream of many writer logs** is in RAM whole or not at all. *Fixed for logs that hold
    nothing*: they retire to records on disk; a stream of many writers that each
    still hold a batch is still in RAM whole.

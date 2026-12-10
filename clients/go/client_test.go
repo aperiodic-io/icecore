@@ -23,8 +23,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/zeebo/xxh3"
 )
 
 // frameServer is a node over TCP that answers a hello with this client's protocol and every
@@ -577,9 +575,8 @@ func TestWritersSpreadAcrossHoldersWithoutDedupAndPinWithDedup(t *testing.T) {
 // the ordering rule's, MC_resume_node_time, not this read's). A group reopens from as many
 // nodes as meet every two, the newest by the order each node keeps its record by (Rust's
 // newest_position, the Resume model's `quorum_read`), wherever the node behind is, the
-// stream's preferred node too. An order says only that its node is of protocol 8: with an
-// answer of 7 (no order) among them, the preferred node's is taken, as before, a node of 8
-// behind too. With fewer nodes up than it needs (5 nodes, 2 down) it reads on from those that
+// stream's preferred node too, joining the nodes' answers (rule A), whatever their order or
+// protocol says: a node of 8 behind among nodes of 7 too. With fewer nodes up than it needs (5 nodes, 2 down) it reads on from those that
 // answer; with none, it fails, saying so.
 func TestAGroupReopensAtACommitItsPreferredNodeMissed(t *testing.T) {
 	node := func(answer string) string {
@@ -614,20 +611,11 @@ func TestAGroupReopensAtACommitItsPreferredNodeMissed(t *testing.T) {
 			}
 		}
 	}
-	olds := []string{node(at(5, "")), node(at(6, "")), node(at(7, ""))}
-	first := int(xxh3.HashString("s") % 3)
-	if got, err := resumed(olds); err != nil || got != uint64(5+first) {
-		t.Fatalf("every node of 7, the preferred %d: %d %v", first, got, err)
-	}
 	behind := node(at(15, `,"order":[[9,"w",1,0]]`))
 	mixed := []string{behind, node(at(18, "")), node(at(18, ""))}
 	for range 3 {
-		want := uint64(18)
-		if mixed[first] == behind {
-			want = 15
-		}
-		if got, err := resumed(mixed); err != nil || got != want {
-			t.Fatalf("a node of 8 behind, the others of 7, the preferred %d: %d %v", first, got, err)
+		if got, err := resumed(mixed); err != nil || got != 18 {
+			t.Fatalf("a node of 8 behind, the others of 7: %d %v", got, err)
 		}
 		mixed = append(mixed[1:], mixed[0])
 	}
@@ -649,5 +637,102 @@ func TestAGroupReopensAtACommitItsPreferredNodeMissed(t *testing.T) {
 	other := node(`{"op":"committed"}`)
 	if _, err := resumed([]string{other, other, down()}); err == nil || !strings.Contains(err.Error(), "0 of the 2 nodes needed answered") {
 		t.Fatalf("none: %v", err)
+	}
+}
+
+// Why (the Resume model's rule A, icecore's crates/models/src/consumers.rs MC_resume_max_merge,
+// ResumeLogs' LogFloor): a group reopens at the join of its nodes' positions of the highest
+// generation, whatever their order says (a late commit stamped after an acknowledged one is
+// behind it, and the join keeps the acknowledged); a commit says its group's generation; a
+// rewind is the next generation, which a commit of the generation before, from a consumer
+// opened before it, does not undo. A scripted node of one copy that keeps the join of its
+// commits, as icecore's apply_compacted does.
+func TestARewindIsTheNextGenerationAndALateCommitDoesNotUndoIt(t *testing.T) {
+	answer := func(seq, g, time int) string {
+		return fmt.Sprintf(`{"op":"cursor","cursor":[["w",1,%d]],"order":[[%d,"w",1,0]],"generation":%d}`, seq, time, g)
+	}
+	answers := []placed{}
+	for i, a := range []string{answer(18, 0, 1), answer(15, 0, 9), answer(3, 1, 0)} {
+		var r controlResp
+		if err := json.Unmarshal([]byte(a), &r); err != nil {
+			t.Fatal(err)
+		}
+		answers = append(answers, placed{at: i, r: r})
+	}
+	if got := newestPosition(answers[:2]); (*got.Cursor)[0].Seq != 18 {
+		t.Fatalf("a late commit stamped later: %v", got.Cursor)
+	}
+	if got := newestPosition(answers); (*got.Cursor)[0].Seq != 3 || got.Generation != 1 {
+		t.Fatalf("a rewind's generation: %v %d", got.Cursor, got.Generation)
+	}
+	var mu sync.Mutex
+	var kept *controlResp
+	var sent []uint64
+	addr, _ := frameServer(t, func(_ byte, body []byte) (byte, []byte, bool) {
+		var c control
+		if err := json.Unmarshal(body, &c); err != nil {
+			return kindError, []byte(err.Error()), true
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch c.Op {
+		case "commit":
+			sent = append(sent, c.Generation)
+			r := controlResp{Op: "cursor", Cursor: c.Cursor, Generation: c.Generation}
+			if kept != nil {
+				r.Generation, r.Cursor = joinPositions(kept.Generation, *kept.Cursor, c.Generation, *c.Cursor)
+			}
+			kept = &r
+			return kindControlResp, []byte(`{"op":"committed"}`), true
+		case "position":
+			if kept == nil {
+				return kindControlResp, []byte(`{"op":"cursor","cursor":null}`), true
+			}
+			b, _ := json.Marshal(map[string]any{"op": "cursor", "cursor": kept.Cursor, "generation": kept.Generation})
+			return kindControlResp, b, true
+		}
+		return kindError, []byte("no"), true
+	})
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	at := func(c *Consumer, seq uint64) error {
+		c.cursor = Cursor{Log{"w", 1}: seq}
+		return c.Commit(ctx)
+	}
+	reader, _ := cl.Consumer(ctx, "s", "g", Beginning())
+	late, _ := cl.Consumer(ctx, "s", "g", Beginning())
+	if err := errors.Join(at(reader, 5), at(late, 6), at(reader, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Rewind(ctx, "s", "g", Cursor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := at(late, 7); err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint64{0, 0, 0, 1, 0}; !slices.Equal(sent, want) {
+		t.Fatalf("sent %v, want %v", sent, want)
+	}
+	again, err := cl.Consumer(ctx, "s", "g", Committed(Beginning()))
+	if err != nil || len(again.cursor) != 0 {
+		t.Fatalf("reopened after the rewind and a late commit at %v %v", again.cursor, err)
+	}
+}
+
+// Why (ResumeLogs' NoResurrect, NameUnread): a fold read epoch 1 for good and dropped it while
+// epoch 0 is still unread below its mark; a commit from before the fold that names epoch 1 does
+// not bring it back, in either order, and epoch 0 stays where the newer one reads it.
+func TestAJoinKeepsAFoldedLogReadAndAnUnreadOneNamed(t *testing.T) {
+	older := wireCursor{{"w", 0, 100}, {"w", 1, 300}}
+	newer := wireCursor{{"w", 0, 500}, {"w", 2, folded}}
+	for _, ab := range [][2]wireCursor{{older, newer}, {newer, older}} {
+		_, got := joinPositions(0, ab[0], 0, ab[1])
+		if want := (wireCursor{{"w", 0, 500}, {"w", 2, folded}}); !slices.Equal(*got, want) {
+			t.Fatalf("joined %v, want %v", *got, want)
+		}
 	}
 }

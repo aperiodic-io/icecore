@@ -139,6 +139,7 @@ fn a_connection_s_room_fits_two_of_the_largest_answers_and_a_feed_s_read() {
         group: "g".into(),
         stream: "s".into(),
         cursor: vec![],
+        generation: 0,
     };
     assert_eq!(answer_bound(&commit), 0);
     // within a pass: an eighth over the budget, or over what could not leave last time
