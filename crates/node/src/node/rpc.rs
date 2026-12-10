@@ -281,6 +281,14 @@ impl LocalNode {
             let answer = x
                 .forward(stream.into(), Kind::Control, request, once)
                 .await?;
+            // a read passed on is answered by another node: its "nothing more" is not this
+            // node's, and counts toward no reader's end (Placement rule `own_end`:
+            // crates/models/src/mesh_b.rs, MC_move_end_passed_on)
+            ensure!(
+                !matches!(c, Control::ReadCursor { .. }) || !no_batches(&answer),
+                "this node does not hold stream {stream:?} by its list: the node it passed the \
+                 read to says nothing for it"
+            );
             return Ok((Frame::new(answer.kind, id, answer.body), room));
         }
         // the request is parsed: its bytes are gone, and the answer's room comes first
@@ -661,6 +669,20 @@ impl LocalNode {
             // (the reader's cursor is its own, moved by what it is sent: one held back is
             // asked for again until it is read)
             batches.retain(|(b, _)| Self::is_readable(b, &end));
+            // a node new to the stream may lack what its earlier nodes acknowledged: its
+            // "nothing more" counts toward no reader's end (Placement rule `gained_unheard`:
+            // crates/models/src/mesh_b.rs, MC_move_end_heard)
+            // (and one that started looks first, `restart_looks`)
+            if batches.is_empty()
+                && let Some(x) = self.ext()
+            {
+                x.look().await;
+            }
+            ensure!(
+                !batches.is_empty() || !self.ext().is_some_and(|x| x.unsettled(stream)),
+                "this node says nothing more of stream {stream:?}: it is new to it since it last \
+                 settled, or has heard no peer since it started"
+            );
             for (b, _) in &batches {
                 out.put_u32_le(b.len() as u32);
                 out.put_slice(b);
@@ -919,5 +941,15 @@ impl LocalNode {
                 }
             }
         })
+    }
+}
+
+/// Whether a read's answer holds no batch (`Kind::Batches` empty, or `Kind::TimedBatches` of
+/// none).
+pub(super) fn no_batches(f: &Frame) -> bool {
+    match f.kind {
+        Kind::Batches => f.body.is_empty(),
+        Kind::TimedBatches => f.body.get(..4).is_some_and(|n| n == [0; 4]),
+        _ => false,
     }
 }

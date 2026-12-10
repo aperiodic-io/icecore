@@ -102,6 +102,16 @@ The types worth keeping around are `icecore_client::{LogId, Cursor, Error}`: a w
 reader's position and what a call failed with (`Error::refused` says an owner was refused; a
 producer's failed batches, below).
 
+## Batching without linger
+
+While 8 of a producer's appends are unanswered (`COALESCE_AT`), a `flush` does not send its
+events as a batch of their own: they join one batch held, up to the batch limits (4,096 events,
+1 MiB), which goes as soon as fewer are unanswered. A burst of `send` then `flush` with no linger
+goes as a few large batches, not one per message; a `flush` below 8 goes at once. A batch, once
+sent, never changes: a retry carries its very bytes. Each `flush` keeps its own outcome, told oldest
+first as below: those that joined a batch are told after its first, acked with it or refused with
+it. `in_flight` counts them as before; `MAX_IN_FLIGHT` counts the batches.
+
 ## When an append fails
 
 A producer keeps up to 128 batches (8 MiB) in flight and tells you their outcomes oldest first,

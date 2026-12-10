@@ -171,6 +171,12 @@ pub const MAX_IN_FLIGHT: usize = 128;
 /// Bytes of batches a producer keeps waiting for their acks (eight full batches).
 pub const MAX_IN_FLIGHT_BYTES: usize = 8 * MAX_BATCH_BYTES;
 
+/// Appends a producer may have unanswered before `flush` stops sending each batch at once:
+/// past it, what `flush` is given joins one batch held until fewer are (or until it is full),
+/// so a burst without linger goes as a few large batches, not thousands of tiny ones that
+/// saturate the node. Below it a `flush` sends at once.
+pub const COALESCE_AT: usize = 8;
+
 /// A dedup id as it travels: itself, up to `proto::MAX_KEY` bytes (an empty id stays empty:
 /// never deduplicated), and a longer one its 16-byte xxh3.
 ///
@@ -480,6 +486,8 @@ impl Client {
             refused: None,
             failed: None,
             open: false,
+            gate: Default::default(),
+            riders: 0,
         }
     }
 
@@ -1097,10 +1105,12 @@ impl Producer {
         let epoch = self.log.epoch;
         self.in_flight.push_back(Flight {
             ids,
+            size: bytes.len(),
             bytes,
             epoch,
             retried,
-            task,
+            task: Some(task),
+            sealed: None,
         });
     }
 
@@ -1134,12 +1144,75 @@ struct Flight {
     bytes: Bytes,
     epoch: u64,
     retried: bool,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    /// None: a rider, a flush that joined the batch held, with no bytes and acked at once,
+    /// told past that batch's first (`Producer::hold`).
+    task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    /// What it adds to `flying_bytes`; `sealed`: the first of a batch held (`Gate`), its bytes
+    /// there once sent.
+    size: usize,
+    sealed: Option<Arc<std::sync::OnceLock<Bytes>>>,
+}
+
+/// A producer's appends unanswered (`COALESCE_AT`), shared with their tasks, and the batch
+/// `flush` fills meanwhile, sent once fewer are (`Producer::hold`).
+#[derive(Default)]
+struct Gate {
+    busy: usize,
+    held: Option<Held>,
+    /// Tests: the node's answer to an attempt of a batch (none: the stream's nodes).
+    #[cfg(test)]
+    answer: Option<Answer>,
+}
+
+#[cfg(test)]
+type Answer = Arc<
+    dyn Fn(Bytes) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A batch not sent yet: events of contiguous sequences from `first`, their bytes as `push`
+/// counts them. `go` takes its bytes once encoded, and `sealed` keeps them: never changed
+/// after, every attempt sends them.
+struct Held {
+    log: LogId,
+    first: u64,
+    events: Vec<(u64, Vec<u8>, Vec<u8>)>,
+    bytes: usize,
+    codec: Option<BatchCodec>,
+    go: tokio::sync::oneshot::Sender<Bytes>,
+    sealed: Arc<std::sync::OnceLock<Bytes>>,
+}
+
+impl Gate {
+    /// Sends the batch held, if one is: its events encoded once, its attempt counted.
+    // Limitation: encoded under the gate's lock (up to 1 MiB, about a millisecond); encode
+    // outside it if a flush is seen waiting on it
+    fn launch(&mut self) {
+        let Some(h) = self.held.take() else { return };
+        let evs: Vec<(u64, &[u8], &[u8])> = (h.events.iter())
+            .map(|(t, k, p)| (*t, &k[..], &p[..]))
+            .collect();
+        // (an error is not reached: `hold` kept it within the batch limits; its task, given
+        // nothing, panics: its outcome unknown)
+        let b = match h.codec {
+            Some(c) => Batch::encode_with(c, &h.log, h.first, &evs),
+            None => Batch::encode_keyed(&h.log, h.first, &evs),
+        };
+        if let Ok(b) = b {
+            let _ = h.sealed.set(b.clone());
+            if h.go.send(b).is_ok() {
+                self.busy += 1;
+            }
+        }
+    }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        self.task.abort(); // (a producer dropped leaves no append running for it)
+        if let Some(t) = &self.task {
+            t.abort(); // (a producer dropped leaves no append running for it)
+        }
     }
 }
 
@@ -1180,6 +1253,9 @@ pub struct Producer {
     failed: Option<String>,
     /// An appendable message is open (`begin`).
     open: bool,
+    gate: Arc<std::sync::Mutex<Gate>>,
+    /// The riders in flight, which `MAX_IN_FLIGHT` does not count: the batches do (`hold`).
+    riders: usize,
 }
 
 impl Producer {
@@ -1379,7 +1455,9 @@ impl Producer {
         self.events.push((time_us, key.to_vec(), payload));
     }
 
-    /// Batches sent and not yet acknowledged.
+    /// Batches sent and not yet acknowledged: one a `flush` (one a batch of a chunked
+    /// producer's), those that joined the batch held while `COALESCE_AT` appends were
+    /// unanswered included.
     pub fn in_flight(&self) -> usize {
         self.in_flight.len()
     }
@@ -1414,11 +1492,17 @@ impl Producer {
     async fn take_oldest(&mut self) -> anyhow::Result<()> {
         let extents = self.extents_on();
         let f = self.in_flight.front_mut().expect("a batch in flight");
-        let r = match (&mut f.task).await {
-            Ok(r) => r,
-            // (a task that panicked: what it did is not known)
-            Err(e) => Err(anyhow::Error::new(e).context("an append's task failed")),
+        let r = match &mut f.task {
+            None => Ok(()), // (a rider: past its batch's first, refused or not by its epoch)
+            Some(task) => match task.await {
+                Ok(r) => r,
+                // (a task that panicked: what it did is not known)
+                Err(e) => Err(anyhow::Error::new(e).context("an append's task failed")),
+            },
         };
+        if let Some(sealed) = f.sealed.take() {
+            f.bytes = sealed.get().cloned().unwrap_or_default(); // (sent: its outcome came)
+        }
         let (dead, b) = (f.epoch != self.log.epoch, f.bytes.clone());
         // (what settles a batch: a refusal; a node of an older protocol, which was sent nothing
         // and says so to every attempt; a task that panicked; nothing else does, and it is sent
@@ -1435,16 +1519,17 @@ impl Producer {
             // (in its place first an append that says it is to be sent again: a wait dropped
             // while the next is spawned takes this one again, never the finished one)
             let again = || Err(anyhow::anyhow!("not sent again yet"));
-            (f.task, f.retried) = (tokio::spawn(async move { again() }), true);
+            (f.task, f.retried) = (Some(tokio::spawn(async move { again() })), true);
             let task = self.spawn_append(b).await;
-            self.in_flight.front_mut().expect("a batch in flight").task = task;
+            self.in_flight.front_mut().expect("a batch in flight").task = Some(task);
             return Err(r.unwrap_err().context(StillInFlight));
         }
         let f = self.in_flight.pop_front().expect("a batch in flight");
         for id in &f.ids {
             self.flying.remove(id);
         }
-        self.flying_bytes -= f.bytes.len();
+        self.flying_bytes -= f.size;
+        self.riders -= usize::from(f.task.is_none());
         if dead {
             return Err(match self.unsure {
                 true => OutcomeUnknown("past a batch of its epoch whose outcome is unknown".into())
@@ -1529,6 +1614,20 @@ impl Producer {
                 true => 1,
                 false => MAX_IN_FLIGHT,
             };
+            // (room for it first; an id in flight empties the window, so none is unanswered
+            // and nothing is held)
+            let raw: usize = self.events[..n]
+                .iter()
+                .map(|e| 14 + e.1.len() + e.2.len())
+                .sum();
+            while self.in_flight.len() - self.riders >= most
+                || (!self.in_flight.is_empty() && self.flying_bytes + raw > MAX_IN_FLIGHT_BYTES)
+            {
+                self.take_oldest().await?;
+            }
+            if self.hold(&ids, n, raw) {
+                continue;
+            }
             let evs: Vec<(u64, &[u8], &[u8])> = (self.events[..n].iter())
                 .map(|(t, k, p)| (*t, &k[..], &p[..]))
                 .collect();
@@ -1538,7 +1637,7 @@ impl Producer {
             };
             // (a batch alone goes whatever its size; encoded before the wait, which changes
             // nothing it holds: an outcome that moves the epoch or the sequence errs out here)
-            while self.in_flight.len() >= most
+            while self.in_flight.len() - self.riders >= most
                 || (!self.in_flight.is_empty() && self.flying_bytes + b.len() > MAX_IN_FLIGHT_BYTES)
             {
                 self.take_oldest().await?;
@@ -1551,19 +1650,85 @@ impl Producer {
         Ok(())
     }
 
+    /// Puts the first `n` buffered events, `raw` bytes as `push` counts them, carrying dedup
+    /// ids `ids`, in the batch held while `COALESCE_AT` appends are unanswered, and whether it
+    /// did: they join it while their sequences follow its own and it stays within the batch
+    /// limits; otherwise they start a new one, and the one held before, full or of an older
+    /// epoch, goes now. Joined or not, a batch sent is never changed, so a retry is its very
+    /// bytes. Each flush keeps its own place in flight, told oldest first: the first of a
+    /// batch held waits for its outcome, and each that joined it (a rider) is told only past
+    /// that one: acked with it, or past its refusal as the younger of its epoch are
+    /// (`take_oldest`).
+    fn hold(&mut self, ids: &[u64], n: usize, raw: usize) -> bool {
+        let Some(to) = self.home else { return false };
+        let mut g = self.gate.lock().expect("the gate");
+        if g.busy < COALESCE_AT {
+            return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
+        }
+        let mut f = Flight {
+            ids: ids.to_vec(),
+            bytes: Bytes::new(),
+            epoch: self.log.epoch,
+            retried: false,
+            task: None,
+            size: raw,
+            sealed: None,
+        };
+        let joins = g.held.as_mut().filter(|h| {
+            h.log == self.log
+                && h.first + h.events.len() as u64 == self.next_seq
+                && h.events.len() + n <= MAX_BATCH_EVENTS
+                && h.bytes + raw <= MAX_BATCH_BYTES
+        });
+        if let Some(h) = joins {
+            h.events.extend(self.events.drain(..n));
+            h.bytes += raw;
+            self.riders += 1;
+        } else {
+            g.launch();
+            let (go, bytes) = tokio::sync::oneshot::channel::<Bytes>();
+            let sealed = Arc::<std::sync::OnceLock<Bytes>>::default();
+            g.held = Some(Held {
+                log: self.log.clone(),
+                first: self.next_seq,
+                events: self.events.drain(..n).collect(),
+                bytes: raw,
+                codec: self.compress,
+                go,
+                sealed: sealed.clone(),
+            });
+            drop(g);
+            // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
+            // what `hold` kept within the batch limits)
+            f.task =
+                Some(self.attempt(
+                    to,
+                    async move { Ok(bytes.await.expect("a batch held is sent")) },
+                ));
+            f.sealed = Some(sealed);
+        }
+        self.in_flight.push_back(f);
+        self.flying.extend(ids);
+        self.flying_bytes += raw;
+        self.next_seq += n as u64;
+        true
+    }
+
     /// Sends batch `b`, carrying dedup ids `ids`, to its stream's nodes, as one more in flight.
     async fn put_batch(&mut self, ids: Vec<u64>, b: Bytes) {
         // (counted in flight once it is: a flush dropped while it asks a node sent nothing)
-        let task = self.spawn_append(b.clone()).await;
+        let task = Some(self.spawn_append(b.clone()).await);
         self.flying.extend(&ids);
         self.flying_bytes += b.len();
         let (epoch, retried) = (self.log.epoch, false);
         let f = Flight {
             ids,
+            size: b.len(),
             bytes: b,
             epoch,
             retried,
             task,
+            sealed: None,
         };
         self.in_flight.push_back(f);
     }
@@ -1594,14 +1759,42 @@ impl Producer {
             }
         };
         self.home = Some(to);
-        let copies = self.copies;
+        self.gate.lock().expect("the gate").busy += 1;
+        self.attempt(to, async move { Ok(b) })
+    }
+
+    /// An append task: `append_to`'s attempts of the bytes `b` gives, until a node settles it
+    /// or its deadline passes with its outcome unknown. Its answer leaves one fewer unanswered
+    /// (counted when it was sent), and sends the batch held once fewer than `COALESCE_AT` are.
+    fn attempt(
+        &self,
+        to: (usize, u32),
+        b: impl Future<Output = anyhow::Result<Bytes>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
         let (gone, order) = (self.moved.clone(), self.tries.clone());
+        #[cfg(test)]
+        let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
-            mc.append_to(&order, &b, copies).await.map(|r| {
-                if moved(to, r.node, r.ack.nodes) {
-                    gone.store(true, std::sync::atomic::Ordering::Release);
+            let b = b.await?;
+            let r = async {
+                #[cfg(test)]
+                if let Some(a) = answer {
+                    return a(b).await;
                 }
-            })
+                mc.append_to(&order, &b, copies).await.map(|r| {
+                    if moved(to, r.node, r.ack.nodes) {
+                        gone.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                })
+            }
+            .await;
+            let mut g = gate.lock().expect("the gate");
+            g.busy -= 1;
+            if g.busy < COALESCE_AT {
+                g.launch();
+            }
+            r
         })
     }
 }
@@ -4923,14 +5116,22 @@ mod model_window {
                 client.set_append_deadline(std::time::Duration::from_secs(600)).unwrap();
                 let mut p = client.producer("s", "w");
                 p.set_compression(false);
-                let (mut n, mut bytes) = (0usize, 0usize);
+                // in flight, the batches of them and their bytes; unanswered appends; the batch
+                // held, its events and bytes (past COALESCE_AT unanswered, events join it while
+                // it stays within the batch limits, else start a new one and send the one held:
+                // the window counts batches, and each flush keeps its own place in flight)
+                let (mut n, mut batches, mut bytes) = (0usize, 0usize, 0usize);
+                let (mut busy, mut held, mut held_events, mut held_bytes) = (0, false, 0, 0);
                 for size in sizes {
                     let payload = vec![7; size];
                     p.send(0, b"", &payload);
                     let len = Batch::encode_keyed(&p.log, p.next_seq, &[(0, &b""[..], &payload[..])])
                         .unwrap()
                         .len();
-                    let goes = n == 0 || (n < 128 && bytes + len <= 8 << 20);
+                    let raw = 14 + size;
+                    let holds = busy >= 8 && batches < 128 && bytes + raw <= 8 << 20;
+                    let joins = holds && held && held_events < 4096 && held_bytes + raw <= 1 << 20;
+                    let goes = holds || n == 0 || (batches < 128 && bytes + len <= 8 << 20);
                     // (one that goes has all the time it takes; one that waits waits for good)
                     let wait = std::time::Duration::from_millis(if goes { 10_000 } else { 50 });
                     let went = tokio::time::timeout(wait, p.flush()).await;
@@ -4939,7 +5140,16 @@ mod model_window {
                         break;
                     }
                     prop_assert!(went.unwrap().is_ok());
-                    (n, bytes) = (n + 1, bytes + len);
+                    if joins {
+                        (held_events, held_bytes) = (held_events + 1, held_bytes + raw);
+                        (n, bytes) = (n + 1, bytes + raw);
+                    } else if holds {
+                        busy += held as usize;
+                        (held, held_events, held_bytes) = (true, 1, raw);
+                        (n, batches, bytes) = (n + 1, batches + 1, bytes + raw);
+                    } else {
+                        (n, batches, bytes, busy) = (n + 1, batches + 1, bytes + len, busy + 1);
+                    }
                     prop_assert_eq!(p.in_flight(), n);
                 }
                 Ok(())
@@ -4978,6 +5188,336 @@ mod model_window {
             );
         }
         assert_eq!(p.in_flight(), 3);
+    }
+}
+
+/// Coalescing while the window is busy (`COALESCE_AT`, `Producer::hold`), against a reference
+/// that keeps every event sent in order.
+#[cfg(test)]
+mod model_coalesce {
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A producer whose node answers each attempt as `answer` says, after the while it says,
+    /// and each attempt's bytes in the order sent.
+    fn faked(
+        answer: impl Fn(&Bytes) -> (Duration, anyhow::Result<()>) + Send + Sync + 'static,
+    ) -> (Producer, Arc<Mutex<Vec<Bytes>>>) {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        (p.home, p.tries) = (Some((0, 0)), Arc::new([0]));
+        let sent = Arc::new(Mutex::new(vec![]));
+        let (seen, answer) = (sent.clone(), Arc::new(answer));
+        p.gate.lock().unwrap().answer = Some(Arc::new(move |b: Bytes| {
+            seen.lock().unwrap().push(b.clone());
+            let (wait, r) = answer(&b);
+            Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                r
+            })
+        }));
+        (p, sent)
+    }
+
+    /// Why: with no linger a batch grew only while the window was full, so at 128 batches a
+    /// burst of send-then-flush went as thousands of tiny batches and saturated each node's
+    /// runtime thread (market-data benchmark: replay p99 18 → 76 ms, saturation 684k → 54k
+    /// msg/s). While `COALESCE_AT` appends are unanswered, the burst's sends join one batch.
+    #[tokio::test]
+    async fn a_burst_without_linger_while_the_window_is_busy_goes_as_few_batches() {
+        let (mut p, sent) = faked(|_| (Duration::from_millis(2), Ok(())));
+        let n = 2000;
+        for _ in 0..n {
+            p.send(0, b"", b"tick");
+            p.flush().await.unwrap();
+        }
+        p.sync().await.unwrap();
+        let batches = sent.lock().unwrap().len();
+        assert!(batches <= n / 20, "{n} sends went as {batches} batches");
+    }
+
+    /// An answer that waits `wait(i)` for the `i`th attempt, then acks it.
+    fn timed(
+        wait: impl Fn(usize) -> Duration + Send + Sync + 'static,
+    ) -> (Producer, Arc<Mutex<Vec<Bytes>>>) {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        faked(move |_| {
+            (
+                wait(n.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+                Ok(()),
+            )
+        })
+    }
+
+    /// The events of each batch sent, in the order sent.
+    fn counts(sent: &Mutex<Vec<Bytes>>) -> Vec<u32> {
+        let sent = sent.lock().unwrap();
+        sent.iter()
+            .map(|b| Batch::parse(b.clone()).unwrap().count)
+            .collect()
+    }
+
+    /// Why: a node keeps the first copy of a dedup id that reaches it, and batches in flight
+    /// reach it in any order: a flush that repeats an id in flight waits for them all and goes
+    /// alone, busy window or not, never joining the batch held.
+    #[tokio::test]
+    async fn a_flush_repeating_an_id_in_flight_is_never_held() {
+        let (mut p, sent) = timed(|_| Duration::from_millis(300));
+        for i in 0..COALESCE_AT {
+            p.send(0, format!("id-{i}").as_bytes(), b"x");
+            p.flush().await.unwrap();
+        }
+        let t0 = crate::clock::now();
+        p.send(0, b"id-0", b"x");
+        p.flush().await.unwrap();
+        assert!(
+            crate::clock::now() - t0 >= Duration::from_millis(200),
+            "it waited for the window to drain"
+        );
+        assert_eq!(p.in_flight(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            counts(&sent),
+            vec![1; COALESCE_AT + 1],
+            "it went as a batch of its own"
+        );
+    }
+
+    /// Why: a batch held stays within the batch limits, counted as `push` counts events (14
+    /// bytes, the key and the payload): one more event, or one more byte, starts a new batch.
+    #[tokio::test]
+    async fn a_batch_held_fills_to_the_batch_limits_exactly() {
+        // (events and bytes: 4,096 of 1 byte; and 32 of exactly a 32nd of 1 MiB with ids of
+        // 1,024 bytes, which a 33rd would fit if the ids were not counted)
+        for (events, payload, key) in [
+            (MAX_BATCH_EVENTS, 1, 0),
+            (32, MAX_BATCH_BYTES / 32 - 14 - 1024, 1024),
+        ] {
+            let (mut p, sent) = timed(|i| match i < COALESCE_AT {
+                true => Duration::from_millis(500),
+                false => Duration::ZERO,
+            });
+            p.set_compression(false);
+            for _ in 0..COALESCE_AT {
+                p.send(0, b"", b"x");
+                p.flush().await.unwrap();
+            }
+            for i in 0..events + 1 {
+                let mut id = format!("{i:04}").into_bytes();
+                id.resize(key.max(id.len()) * usize::from(key > 0), b'.');
+                p.send(0, &id, &vec![7; payload]);
+                p.flush().await.unwrap();
+            }
+            p.sync().await.unwrap();
+            let held: Vec<u32> = counts(&sent)[COALESCE_AT..].to_vec();
+            assert_eq!(
+                held,
+                vec![events as u32, 1],
+                "{events} events of {payload} bytes"
+            );
+        }
+    }
+
+    /// Why: the window's bytes bound counts what a flush adds: one that fits it exactly goes
+    /// at once, and the batches it counts are not the riders.
+    #[tokio::test]
+    async fn the_window_counts_bytes_to_its_bound_and_batches_not_riders() {
+        let (mut p, _sent) = timed(|i| match i < COALESCE_AT {
+            true => Duration::from_millis(400),
+            false => Duration::from_secs(600),
+        });
+        p.set_compression(false);
+        for _ in 0..COALESCE_AT {
+            p.send(0, b"", b"x");
+            p.flush().await.unwrap();
+        }
+        // (a batch held and 149 riders behind it: the window's count is 9 batches)
+        for _ in 0..150 {
+            p.send(0, b"", b"y");
+            p.flush().await.unwrap();
+        }
+        assert_eq!((p.in_flight(), p.riders), (COALESCE_AT + 150, 149));
+        // (the 8 answered, the batch held sent, unanswered: below COALESCE_AT, a flush goes
+        // directly, past 158 in flight of which 149 riders, taking none of their outcomes)
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        p.send(0, b"", b"z");
+        p.flush().await.unwrap();
+        assert_eq!(p.in_flight(), COALESCE_AT + 151);
+        // (to the bytes' bound exactly: no wait)
+        let room = MAX_IN_FLIGHT_BYTES - p.flying_bytes;
+        let fill = |p: &mut Producer, raw: usize| p.send(0, b"", &vec![1; raw - 14]);
+        for _ in 0..(room - 1) / MAX_BATCH_BYTES {
+            fill(&mut p, MAX_BATCH_BYTES);
+            p.flush().await.unwrap();
+        }
+        let last = MAX_IN_FLIGHT_BYTES - p.flying_bytes;
+        p.send(0, b"", &vec![1; last.min(MAX_BATCH_BYTES) - 14]);
+        let went = tokio::time::timeout(Duration::from_secs(5), p.flush()).await;
+        assert!(
+            went.is_ok(),
+            "a flush that fits the bytes' bound exactly waited"
+        );
+        assert_eq!(p.flying_bytes, MAX_IN_FLIGHT_BYTES);
+    }
+
+    /// Why: the batch held goes when fewer than `COALESCE_AT` appends are unanswered, not
+    /// before: with 9 unanswered, one answer leaves 8, and it stays held.
+    #[tokio::test]
+    async fn the_batch_held_goes_below_coalesce_at_and_not_at_it() {
+        let (mut p, sent) = timed(|i| match i {
+            0 => Duration::from_millis(100),
+            _ => Duration::from_secs(600),
+        });
+        p.set_compression(false);
+        for _ in 0..COALESCE_AT {
+            p.send(0, b"", b"x");
+            p.flush().await.unwrap();
+        }
+        // (two events of half a batch fill one held; a third sends it, 9 unanswered, and
+        // starts the next)
+        for _ in 0..3 {
+            p.send(0, b"", &vec![2; MAX_BATCH_BYTES / 2 - 14]);
+            p.flush().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            COALESCE_AT + 1,
+            "the second held went at 8 unanswered"
+        );
+    }
+
+    /// Why: coalescing must not add latency at low load: a flush while fewer than
+    /// `COALESCE_AT` appends are unanswered sends its batch at once, as its own batch, and one
+    /// with the window idle too.
+    #[tokio::test]
+    async fn a_flush_below_coalesce_at_goes_at_once() {
+        let (mut p, sent) = faked(|_| (Duration::from_secs(600), Ok(())));
+        for i in 0..COALESCE_AT {
+            p.send(0, b"", b"tick");
+            p.flush().await.unwrap();
+            for _ in 0..5000 {
+                if sent.lock().unwrap().len() > i {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!((sent.lock().unwrap().len(), p.in_flight()), (i + 1, i + 1));
+        }
+    }
+
+    /// Why: each flush keeps its own outcome when its events joined the batch held: an
+    /// application that sends a refused event again must know which were refused. Told oldest
+    /// first, the batch's first flush is refused and each that joined it is told refused past
+    /// it (none acked); a merged batch acked acks each of them.
+    #[tokio::test]
+    async fn each_flush_of_a_merged_batch_is_told_its_outcome() {
+        for refuse in [false, true] {
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            let (mut p, sent) = faked(move |_| {
+                match n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < COALESCE_AT {
+                    true => (Duration::from_millis(300), Ok(())),
+                    false if refuse => (Duration::ZERO, refused_with(proto::AckStatus::Rejected)),
+                    false => (Duration::ZERO, Ok(())),
+                }
+            });
+            let flushes = 20;
+            for i in 0..flushes {
+                p.send(0, b"", &[i as u8]);
+                p.flush().await.unwrap();
+            }
+            assert_eq!(p.in_flight(), flushes);
+            let (mut acked, mut refused) = (0, 0);
+            while p.in_flight() > 0 {
+                let before = p.in_flight();
+                let r = p.sync().await;
+                let popped = before - p.in_flight();
+                match r {
+                    Ok(()) => acked += popped,
+                    Err(e) if e.append_refused() => {
+                        (acked, refused) = (acked + popped - 1, refused + 1)
+                    }
+                    Err(e) => panic!("refuse {refuse}: {e:#}"),
+                }
+            }
+            let want = match refuse {
+                true => (COALESCE_AT, flushes - COALESCE_AT),
+                false => (flushes, 0),
+            };
+            assert_eq!((acked, refused), want, "refuse {refuse}");
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                COALESCE_AT + 1,
+                "refuse {refuse}"
+            );
+        }
+    }
+
+    /// Why: a batch's identity is (writer, epoch, first_seq) and a retry must be its very
+    /// bytes, or a node takes it for a conflict or stores it twice. Against a reference that
+    /// keeps every event sent in order: the batches sent, merged or not, cover the events
+    /// exactly once in order, in contiguous sequence ranges; every attempt of a range is
+    /// byte-identical; each fits the batch limits. The node answers each attempt after a
+    /// random while, sometimes with a lost answer (the batch is sent again in its place).
+    #[test]
+    fn merged_batches_keep_identity_and_order_across_retries() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sends = prop::collection::vec((1usize..4, prop::bool::weighted(0.02)), 100..600);
+        proptest!(ProptestConfig::with_cases(12), |(sends in sends, seed in any::<u64>(), zstd in any::<bool>())| {
+            rt.block_on(async {
+                // (each attempt's wait and loss from the seed and the attempt's number)
+                let tries = std::sync::atomic::AtomicU64::new(seed);
+                let (mut p, sent) = faked(move |_| {
+                    let roll = tries.fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed);
+                    let r = match roll % 8 {
+                        0 => Err(anyhow::anyhow!("an answer lost")),
+                        _ => Ok(()),
+                    };
+                    (Duration::from_micros(roll % 3000), r)
+                });
+                p.set_compression(zstd);
+                let mut want: Vec<Vec<u8>> = vec![];
+                for (k, big) in sends {
+                    for _ in 0..k {
+                        let mut payload = (want.len() as u32).to_le_bytes().to_vec();
+                        if big {
+                            payload.resize(300 << 10, 7);
+                        }
+                        p.send(0, b"", &payload);
+                        want.push(payload);
+                    }
+                    while let Err(e) = p.flush().await {
+                        prop_assert!(e.still_in_flight(), "{e:#}");
+                    }
+                }
+                while let Err(e) = p.sync().await {
+                    prop_assert!(e.still_in_flight(), "{e:#}");
+                }
+                let mut by_first = BTreeMap::new();
+                for b in sent.lock().unwrap().iter() {
+                    let batch = Batch::parse(b.clone()).unwrap();
+                    prop_assert_eq!(&batch.id.log, &p.log);
+                    prop_assert!(batch.count as usize <= MAX_BATCH_EVENTS);
+                    prop_assert!(b.len() <= MAX_BATCH_BYTES + MAX_BATCH_BYTES / 8);
+                    match by_first.get(&batch.id.first_seq) {
+                        Some(old) => prop_assert_eq!(old, b, "a batch sent again with other bytes"),
+                        None => _ = by_first.insert(batch.id.first_seq, b.clone()),
+                    }
+                }
+                let (mut got, mut next) = (vec![], 0);
+                while let Some(b) = by_first.remove(&next) {
+                    let batch = Batch::parse(b).unwrap();
+                    got.extend(batch.events().map(|e| e.payload.to_vec()));
+                    next = batch.end_seq();
+                }
+                prop_assert!(by_first.is_empty(), "batches overlap others or lie past the events");
+                prop_assert_eq!(got.len(), want.len());
+                prop_assert!(got == want, "the events differ");
+                Ok(())
+            })?;
+        });
     }
 }
 

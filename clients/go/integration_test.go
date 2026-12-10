@@ -563,9 +563,12 @@ func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 	// (on every node before Sync returns: a node fences an epoch once it holds a later one, and
 	// one that has not yet taken the newest start's batch, an ack's 2 copies of 3 aside, keeps
 	// the start before it open, unfolded; the fold is right to leave it)
+	// (asked here, as its first flush would: that ask takes a producer's copies back to two,
+	// min(nodes, 2), and a start acknowledged on two of three nodes left the third's fence of
+	// it behind the fold: CI's "a cursor of 3 logs after a poll", an earlier change's run 48594080145)
 	start := func() *Producer {
 		p := cl.Producer(stream, "w")
-		p.copies = 3
+		p.home, p.copies, p.asked = cl.preferred(stream), 3, true
 		return p
 	}
 	for i := range 20 {
@@ -573,6 +576,9 @@ func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 		p.Send(uint64(i), []byte(fmt.Sprint(i)), []byte(fmt.Sprint(i)))
 		if err := p.Sync(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if p.copies != 3 {
+			t.Fatalf("a start sent with %d copies, not 3: one node may not fence it yet", p.copies)
 		}
 		time.Sleep(3 * time.Millisecond) // (a new epoch: the clock's)
 	}

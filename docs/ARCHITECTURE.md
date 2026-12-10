@@ -1953,7 +1953,9 @@ then put each of its streams back on `target_copies` nodes. Off by default.
   times `repair_interval_ms` plus `rpc_timeout_ms` is refused at the start.
 - **Its rules** (each a switch of the model, with a config that turns it off and fails):
   exactly one node of the list is gone (One); every other answered, goes by the leader's list
-  and has settled under it, `handed_off` in its answer, the leader too (Settle); the nodes
+  and has settled under it, `handed_off` in its answer, or waits only for the node gone
+  (`waits` in its answer: a node killed before its peers settled holds them unsettled until it
+  is replaced), the leader too (Settle); the nodes
   left are in as many failure domains as a stream is on, `target_copies` or a class's
   `copies` (Floor). A cluster of three is never cut to two: a node down there stays down
   until it is back or an operator acts.

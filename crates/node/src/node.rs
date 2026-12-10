@@ -295,6 +295,16 @@ pub mod ext {
         fn class_unknown(&self, stream: &str) -> bool;
         /// Whether a request of `ident` for the stream goes to one of the stream's nodes.
         fn passes_on(&self, ident: Ident, stream: &str) -> bool;
+        /// Whether the node is new to the stream since it last settled (Placement rule
+        /// `gained_unheard`): its read answer with nothing past the cursor says nothing.
+        fn unsettled(&self, _stream: &str) -> bool {
+            false
+        }
+        /// Asks the peers' lists once the node started (Placement rule `restart_looks`):
+        /// whether a majority of its list answered.
+        fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
+            Box::pin(async { true })
+        }
         /// Whether peer `peer` is one of the stream's nodes.
         fn peer_holds(&self, peer: u32, stream: &str) -> bool;
         /// A request one of the stream's nodes answers (`Node::forward`); `once`: one that

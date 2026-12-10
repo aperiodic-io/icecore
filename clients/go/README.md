@@ -38,6 +38,16 @@ any number of streams.
 outcome unknown, and a request after it fails with `ErrClosed`. A `Follow` has a connection of
 its own: close it with its own `Close`.
 
+## Batching without linger
+
+While 8 of a producer's appends are unanswered (`CoalesceAt`), a `Flush` does not send its
+events as a batch of their own: they join one batch held, up to the batch limits (4,096 events,
+1 MiB), which goes as soon as fewer are unanswered. A burst of `Send` then `Flush` with no linger
+goes as a few large batches, not one per message; a `Flush` below 8 goes at once. A batch, once
+sent, never changes: a retry carries its very bytes. Each `Flush` keeps its own outcome, told oldest
+first as below: those that joined a batch are told after its first, acked with it or refused with
+it. `InFlight` and `Reap` count them as before; `MaxInFlight` counts the batches.
+
 ## When an append fails
 
 A producer keeps up to 128 batches (8 MiB) in flight and tells you their outcomes oldest first,

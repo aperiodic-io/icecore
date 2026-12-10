@@ -1038,3 +1038,23 @@ async fn the_cap_s_forced_cuts_of_a_class_are_one_series() {
             .contains("icecore_retention_forced_total{stream=\"s/*\"}")
     );
 }
+
+proptest! {
+    /// Why (Placement rule `own_end`, `MC_move_end_passed_on`): a node that passes a read on
+    /// must not take the other node's "nothing more" for its reader's end, and must pass on
+    /// every answer that holds a batch. An answer holds none exactly when it is a plain read
+    /// of no bytes or a timed read of no times; any other kind is no read's answer.
+    #[test]
+    fn a_read_s_answer_holds_no_batch_exactly_when_it_carries_none(
+        times in prop::collection::vec(any::<u64>(), 0..4),
+        req in any::<u64>(),
+    ) {
+        let batches: Vec<u8> = times.iter().flat_map(|_| [1, 0, 0, 0, 7]).collect();
+        let none = times.is_empty();
+        let timed = Frame::new(Kind::TimedBatches, req, encode_timed_batches(&times, &batches));
+        prop_assert_eq!(rpc::no_batches(&timed), none);
+        let plain = Frame::new(Kind::Batches, req, Bytes::from(batches));
+        prop_assert_eq!(rpc::no_batches(&plain), none);
+        prop_assert!(!rpc::no_batches(&Frame::new(Kind::Control, req, Bytes::new())));
+    }
+}

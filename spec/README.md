@@ -788,6 +788,17 @@ up (`Store::release`).
 | `MC_move_lostdisk` | the move with one disk lost (the node returns empty, on its config's list) | `AckedDurable` |
 | `Nightly_move` | 5 nodes, {a, b, c} becomes {c, d, e}, 2 batches; the nodes in the same placements ({a, b}, {d, e}) taken as alike (`SYMMETRY Alike`) | `AckedDurable`, `Settled`: 108,925,216 distinct states, 92 min on celesto-memory (the nightly job's tla shard 2: 2 h) |
 | `MC_move_novouch` | a node gives the stream up as soon as it is not its own | expects `AckedDurable` to fail: the two leaving nodes held the only copies |
+| `MC_move_end` | 4 nodes, {a, b, c} becomes {b, c, d}, 1 batch, copies 2, crashes; the reader's end (`EndCoversAckedMoved`: a reader asking the stream's nodes by the list some up node goes by finds every acknowledged batch in any `n - copies + 1` of the nodes that answer for themselves) and `QuiesceSettles` (once faults stop, every up node settles under the newest list), with `AckedDurable`, `Settled` | 3,651,596 distinct states |
+| `MC_move_end_heard` | rule `gained_unheard` off | expects `EndCoversAckedMoved` to fail: d, new and empty, and c, not yet repaired, say they hold nothing more |
+| `MC_move_end_passed_on` | rule `own_end` off | expects it to fail: d, still on the list before, passes the read to c, and c's answer counts for both |
+| `MC_move_end_single_ack` | rule `joint_ack` off | expects it to fail: d acknowledges on {b, d} by the new list; a reader by the old one asks {a, b, c}, of which {a, c} hold nothing |
+| `MC_move_end_settle_early` | rule `settle_waits` off | expects it to fail: d settles while a, b, c go by the old list, then acknowledges by the new one alone |
+| `MC_move_end_forget_any` | rule `forget_dropped` off (any node down is forgotten) | expects it to fail: a node still on a list is forgotten, and a settle no longer waits for it |
+| `MC_move_end_no_look` | rule `restart_looks` off | expects it to fail: a node forgotten when the list dropped it comes back on its old list and answers by it |
+| `MC_move_end_cut` | partitions (a node cut off is up and answers readers on its side, heard by no other node), and forgetting | expects `EndCoversAckedMoved` to fail: the partition case below |
+| `Nightly_move_end_cut_unforgotten` | partitions, no node forgotten | holds: 13,719,776 distinct states, 133 s |
+| `MC_move_join` | d joins with a config list naming it, then the list moves the stream to {b, c, d} | expects `EndCoversAckedMoved` to fail: the known limit below (a joiner answers before it takes the list) |
+| `MC_move_join_config_settled` | rule `config_unsettled` off | expects it to fail: d went by its config's list, which names it, and counts holding nothing |
 | `MC_move_notown` | a node vouches for a stream that is not its own by its own version | expects it to fail: {a, b} leave under version 1 on the word of {c, d}, which are on version 2 and leave on the word of {a, b} |
 | `MC_move_norecompare` | a node gives up whatever it holds once it has its vouches | expects it to fail: a batch whose write was in flight when the node left the stream, durable and confirmed after the vouches |
 | `MC_move_noquiesce` | a node gives the stream up with a write of it in flight | expects it to fail: the write completes into a stream that is gone, and is confirmed |
@@ -825,6 +836,50 @@ Not in the model:
   that passes, and the node that answers is one of the stream's (`props_placement`);
 - how a list reaches a node, and which of two lists with one version wins (`rank`: a test
   of `props_move`); the model's versions are totally ordered and issued by one operator;
+A reader across a move (the Jepsen suite's `dedup`: a consumer caught up without a batch
+acknowledged before the move, which the nodes the stream left still held). A consumer is caught
+up when `n - copies + 1` of the stream's nodes say they hold nothing more; while a stream moves,
+a node new to it, one passing the read on, one on the list before and one restarted can each
+say so holding less. The rules, each a switch with a config that fails without it, and where
+each is in the code:
+- `gained_unheard`: a node new to the stream since it last settled (`Node::gained`, an earlier change's
+  `since` record) answers an empty `ReadCursor` with an error, which the SDKs take for "not
+  caught up" (`Ext::unsettled`); `config_unsettled`: a config list the node never settled under
+  places nothing (`Listed::version` 0; the placement record's format 4).
+- `own_end`: a read passed on (`Node::serve`'s pass-on) answered with no batch is an error.
+- `joint_ack`: a node acknowledges at `copies` of the stream's nodes by its list and by each list
+  since it last settled (`Node::joint`, both counts of `append_timed`). Where the old and new
+  nodes of a stream share fewer than `copies`, an append waits (Unknown, sent again) till the
+  node settles; joint fan-out, a leaving node taking the batches of what it hands off, is the
+  follow-up.
+- `settle_waits`: a node settles (`Node::record_handed_off`) once every node of its list, and
+  every node only an earlier list since names, goes by its list or a newer one
+  (`Node::peers_go_by`; `icecore_settle_waits_for{node}`); `forget_dropped`: one the newest list
+  drops that does not answer is forgotten, one that answers is asked as any.
+- `restart_looks`: a node restarted with what it held acknowledges nothing and says nothing more
+  till it heard a peer's list and goes by the newest (`Node::look`, `icecore_looked`). The model
+  needs one peer at its bound (a stream's list of three, whose majority is the node and one
+  other); none fails. A node that starts empty, with no list adopted, has looked.
+
+Liveness, checked as `QuiesceSettles` in every state rather than under fairness: once faults
+stop, every up node settles. It assumes every node is eventually up or forgotten: a node only
+temporarily down during a move holds every settle up till it returns (reads say "behind", and
+writes to a stream whose old and new nodes share fewer than `copies` wait).
+
+Not verified:
+- a node added with a config naming it answers reads by that list before it adopts the
+  operator's (`MC_move_join`, a known limit; a replaced node with an empty disk is the same
+  case): a read that carries the list version its reader goes by closes it (the next pull
+  request, protocol 11);
+- partitions, one case: a node dropped by the newest list and forgotten while it was down comes
+  back, looks before its peers took the newest list, and is then cut off on its old list,
+  answering readers on its side by it (`MC_move_end_cut`, which keeps the counterexample). With
+  no node forgotten, partitions keep the end (`Nightly_move_end_cut_unforgotten`, a node cut off
+  is up and answers readers on its side, heard by no other node: 13,719,776 states): a node cut
+  off holds every settle up, so `joint_ack` keeps every acknowledgement on the old list's nodes
+  too;
+- a look that hears one peer: enough at the model's bound of three; a stream on five nodes may
+  need a majority (a node cut off hears none, and does not look);
 - what a hand-off sends (the model's vouch is "holds everything the node holds"; the code
   asks by batch identity and hands over what is lacking: `props_move`);
 - a delete or retention during a move (the store's `release` refuses a stream that changed:
@@ -844,7 +899,9 @@ decide, which is more than Raft allows: the log, not leadership, orders two deci
 faults: a node dies with its disk, goes down and comes back with it, or is cut off from the
 deciders while up; one at a time, a death or a stop only while the cluster is `Calm` (every
 node of the newest list up and settled under it, every acknowledged batch on each of the
-stream's nodes, no cut, no decision in flight).
+stream's nodes, no cut, no decision in flight). With `die_any`, a death also while nodes are
+still settling under a list (a node killed during a hand-off or a repair), as long as no node of
+the newest list is down: one at a time still.
 
 | Config | Bounds | Checks |
 |---|---|---|
@@ -858,6 +915,9 @@ stream's nodes, no cut, no decision in flight).
 | `MC_replace_noone` | One off, 5 nodes | expects `OneAtATime` to fail: a dead node and one cut off leave together |
 | `MC_replace_nosettle` | Settle off, 5 nodes | expects `OneAtATime` to fail: a second node is taken out before a node that missed the first list learns it, and it sees two leave |
 | `MC_replace_nocommit` | Commit off (a decision is published whatever was committed) | expects `VersionUp` to fail: two deciders each give a list of one version without another node, and a node goes from one to the other |
+| `MC_replace_dies_unsettled` | Waits off, 4 nodes, copies 2, a stop taken out, then a death before the others settled (`die_any`), under weak fairness | expects `Heals` to fail: the nodes left wait for the dead one to settle, the decider waits for them to settle, and nothing moves (the scenario "A node switched off is replaced" raced into it) |
+| `MC_replace_heals_unsettled` | the same with Waits on | `Heals`: 357,358 distinct states, 0.4 s |
+| `MC_replace_unsettled` | Waits on, 4 nodes, copies 2, acks at 2, a death at any time, a stop and a cut-off | `AckedKept`, `FloorKept`, `OneAtATime`, `NoReAdd`, `VersionUp`: 12,090,090 distinct states, 25 s. The node dropped while the others waited for it (its log not yet followed, a hand-off to it not done) takes no acknowledged batch with it: one of `Ack` of them still holds it |
 
 What the model settled before the code:
 - **Why a decision carries the version it was made from.** Look and Publish are two steps
@@ -869,6 +929,15 @@ What the model settled before the code:
   a batch acknowledged on two nodes after it is on two until repair copies it, and two deaths
   in that window lose it (`MC_replace_twice` found it with the first `Calm`). That is the
   window of acks at 2 of 3, not the controller's; the fault model waits for repair.
+- **Settle is "settled, or waits only for the node gone" (rule `waits`).** A node settles once
+  it followed every peer and handed off to each, so one killed before its peers settled
+  holds them unsettled until it is replaced, and Settle held its replacement until they
+  settled: `MC_replace_dies_unsettled`, found by the acceptance scenario after the read rules
+  (`settle_waits`) made the window wider. Each node's Placement answer says which nodes it
+  waits for (`waits`: the peers its last repair pass, hand-off or `peers_go_by` did not hear,
+  itself for anything else, `Node::waits`); `replacement` counts a node, and `Node::replace`
+  the leader itself, as settled when it waits only for the node gone (`settles`).
+  `model_replace` gives its nodes the peers down as what they wait for.
 - **A cut-off past the grace is a fault.** With a death after it, a cluster of four ends at
   three nodes with one dead, which Floor rightly does not cut (`MC_replace_heals` found it with
   a cut-off allowed); ARCHITECTURE's Limits say so.
@@ -2544,10 +2613,11 @@ protocol is the spans' (`OtlpRetry`, below): a log record is another record to i
 | A request cut anywhere is refused, or (protobuf, cut between resource spans) holds only whole spans that were sent; JSON cut anywhere is refused | `otlp::props::a_cut_request_is_refused_...` | 256 cases |
 | Any bytes, and a byte changed anywhere in a request, never panic either decoder; a known field of the wrong wire type, a group, field 0 or past 2^29 - 1, a varint past 64 bits, values nested past `MAX_DEPTH` (arrays and maps), more than `MAX_SPANS` spans are refused; a span whose ids are of the wrong length, not hex or signed is not taken and the others are | `otlp::props` | 256 cases; by example |
 | `varint` reads what a reference reads; `fields` never panics and takes no byte past the message; `maybe_id` (a log record's ids) is none, its length, or refused | Kani, `otlp::proofs` | every pattern of up to 10, 8 and 17 bytes |
-| Where a span goes (a conversation id of `[A-Za-z0-9._~-]` alone, else not taken), what is stored of it, the answer in the request's encoding (`{}`, nothing, or `partialSuccess`), gzip of any number of members within its bound | `otlp::props_route` | by example; 256 cases (gzip) |
+| Where a span goes (a conversation id of `[A-Za-z0-9._~-]` alone, else not taken; with no `gen_ai.conversation.id`, its `session.id`, Claude Code's, under the same rules, so a log record of no trace is taken), what is stored of it, the answer in the request's encoding (`{}`, nothing, or `partialSuccess`), gzip of any number of members within its bound | `otlp::props_route` (`a_record_of_a_claude_code_session_goes_to_its_session_s_stream`) | by example; 256 cases (gzip) |
 | The door's memory of spans is a window of the latest each tenant stored, against a list of every span stored; one tenant's spans push none of another's out | `otlp::props_route::the_door_s_memory_of_spans_...`, `..._do_not_push_another_s_out_...` | 256 runs of 60 steps; by example |
 | Through the door and one node over loopback: spans fill their streams once after a lost answer, a 503 to retry, and a retry while the first try stores; bad data 400 (a `google.rpc.Status` for a protobuf request), encodings it does not speak 415, a token that does not write 403, a body past the bound (said or inflated) 413, a chunked body taken; a span no stream takes is `partialSuccess` and the others are stored. A compressed request is held among the door's requests in flight as what it may inflate to, all of a request's room until its spans are stored, and the store stops at its deadline between two spans, 503 for the rest | `otlp::model` | one run each |
 | The OpenTelemetry Python SDK's exporter (protobuf, gzip) through a network that loses every fourth answer (at least one lost, asserted), the node the gateway writes to first killed mid-way: each span once, with its GenAI fields, every other attribute and its messages; the same once the node is back. A span with more attributes, an event and a link, and a log record of its reply, through a network that loses every second answer: each once, the log record (no conversation of its own) in its trace's stream, found by its span's id, its reply as a message out | `features/otlp.feature` | 200 spans; one call |
+| Claude Code's OTLP/JSON as it exports a session (a prompt event of no trace, an API request event in a trace, the interaction span, each with `session.id`), exported twice: the session's stream holds each once. Not verified: Claude Code itself (the scenario sends what its documentation says it sends; whether its spans carry `session.id` is not documented, and a span without one goes to its trace's stream) | `features/otlp.feature` | one session |
 | Through the door and one node: log records fill their conversation's or trace's stream once after a lost answer; one of no trace is `partialSuccess` (`rejectedLogRecords`) | `otlp::model::an_exporter_s_log_records_fill_their_streams_once` | one run |
 
 The protocol is `private:crates/models/src/otlp.rs` (`OtlpRetry`): an exporter's tries, lost answers
@@ -4422,6 +4492,59 @@ a batch goes at once while fewer than 128 are in flight and it fits 8 MiB with t
 is), and waits otherwise. Both failed first at the ninth small batch. An append task that
 panics leaves no bytes counted in the window once none is in flight
 (`a_task_that_panicked_leaves_no_bytes_in_the_window`, failed first: the window stayed one batch).
+
+## Coalescing while the window is busy: `Coalesce` (`private:crates/models/src/client.rs`), `model_coalesce`
+
+With no linger a batch grew only while the window was full, so at 128 batches a burst of
+send-then-flush went as thousands of tiny batches and saturated each node's runtime thread (the
+market-data benchmark: live replay p99 18 → 76 ms, saturation 684k → 54k msg/s). A window of 8
+fixed that and gave back what 128 was for (one record a send: 16k → 47k batches/s). So the window
+stays, and while 8 of a producer's appends are unanswered (`COALESCE_AT`, Go's `CoalesceAt`) what
+a flush is given joins one batch held, sent by the answer that leaves fewer unanswered; below 8 a
+flush sends at once.
+
+**Model.** `Producer::hold`, `Producer::attempt` and `Gate::launch` (Rust); `Producer.hold`,
+`gate.send` and `gate.launch` (Go). Five single-event flushes and `k` 2; an attempt's answer on
+its own task, interleaved with flushes; a lost answer, the batch sent again; a flush that finds
+the window full (its bytes or batches, or a dedup id in flight) sends directly, past the batch
+held. A batch is its first sequence and length, the bytes every attempt of it sends. Not
+modelled here: each flush's outcome. A flush that joins the batch held keeps its own place in
+flight (a rider, behind the batch's first flush, its outcome given at once), and outcomes are
+taken oldest first, so a rider is told only once its batch's first has settled: acked if that was
+(its events are in that batch), else past its refusal or its unknown outcome in a moved epoch,
+which `Pipeline`'s `fails_younger` and `unsure` tell as they tell a younger batch stored past
+the gap (`each_flush_of_a_merged_batch_is_told_its_outcome`, Go's
+`TestEachFlushOfAMergedBatchIsToldItsOutcome`). The window counts batches, not riders; the bytes
+bound counts both. Not modelled either: the batch limits (`model_coalesce` and `TestMergedBatchesKeepIdentityAndOrderAcrossRetries`
+check them at the code), refusals and epochs (a batch held of an older epoch is sent as it is,
+and told by `Pipeline`'s rules: it is the youngest in flight, taken oldest first as any other).
+
+**Properties.** `SentNeverChanges` (every attempt of a batch is its first attempt's bytes),
+`NoOverlap` (one event a sequence), `InOrder`, `NoStrand` (no batch held with fewer than `k`
+unanswered: none would send it).
+
+**Rules.** `seal` (a batch sent is no longer held), `contiguous` (events join the batch held only
+while their sequence follows its own), `atomic_hold` (sending the batch held before and holding
+a new one is one step under the gate's lock, as is an answer's check of `k` and its send: a first
+draft of Go's `hold` let the lock go between them).
+
+| Config | Bound | Result |
+|---|---|---|
+| `MC_coalesce` | 5 flushes, `k` 2, a lost answer, the rules | holds, 576 states |
+| `MC_coalesce_unsealed` (expect) | but `seal` | `SentNeverChanges` fails |
+| `MC_coalesce_any_join` (expect) | but `contiguous` | `NoOverlap` fails |
+| `MC_coalesce_split_hold` (expect) | but `atomic_hold` | `NoStrand` fails |
+
+**At the code.** `model_coalesce` (Rust; Go's `coalesce_test.go` the same four):
+`merged_batches_keep_identity_and_order_across_retries` (proptest, 12 runs of 100 to 600 flushes
+of 1 to 3 events, some of 300 KiB, compressed or not, each attempt answered after up to 3 ms
+and about one in eight answers lost) against a reference that keeps every event sent: the
+batches sent cover the events once each in order, in contiguous ranges of the producer's writer
+and epoch, every attempt of a range byte-identical, each within the batch limits; it fails with
+a retry that sends other bytes. `a_burst_without_linger_while_the_window_is_busy_goes_as_few_batches`
+(2,000 flushes, at most 100 batches; failed first: 2,000), `a_flush_below_coalesce_at_goes_at_once`
+and the riders' outcomes above. `model_window` and
+`TestABatchGoesAtOnceWhileTheWindowHasRoomForIt` take `COALESCE_AT` into their reference.
 
 ## Dedup past a gap: `DedupGap` (`private:crates/models/src/dedup_gap.rs`), `model_dedup_gap`
 

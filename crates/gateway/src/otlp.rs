@@ -4,8 +4,8 @@
 //! - **Encodings.** `application/x-protobuf` (`decode_protobuf`, a hand-written decoder of the
 //!   few messages a span or a log record takes) or `application/json` (`decode_json`: hex ids,
 //!   integer enums, 64-bit numbers as strings or numbers); either may be `Content-Encoding: gzip`.
-//! - **Where a record goes** (`stream_of`): one with `gen_ai.conversation.id` to
-//!   `{prefix}/{conversation id}`, the others to `{prefix}/traces/{trace id}`, under the
+//! - **Where a record goes** (`stream_of`): one with `gen_ai.conversation.id` (else
+//!   `session.id`, Claude Code's) to `{prefix}/{conversation id}`, the others to `{prefix}/traces/{trace id}`, under the
 //!   tenant's first prefix (a log record of neither is not taken). Each is one event, its JSON
 //!   (`span_json`, `log_json`, `SPAN_VERSION`): every attribute it was sent (the GenAI ones of
 //!   `TYPED` as fields of their own, the rest a map within `MAX_ATTRIBUTES`), a span's events and
@@ -827,16 +827,20 @@ pub const NO_TRACE: Bad =
     "a log record of no trace id and no conversation id: no stream of a trace takes it";
 
 /// The stream a record is stored to, under the tenant's `prefix`: its conversation's (a
-/// non-empty string `gen_ai.conversation.id`), else its trace's (`NO_TRACE`: a log record of
+/// non-empty string `gen_ai.conversation.id`, else `session.id`), else its trace's (`NO_TRACE`: a log record of
 /// none). A conversation id is the name's last part and nothing else, so none names another
 /// stream (`traces/…`), a request on one (`…/events`), a query or a line: `NO_STREAM`
 /// otherwise.
 pub fn stream_of<R: Record>(prefix: &str, s: &R) -> Result<String, Bad> {
     let prefix = prefix.trim_end_matches('/');
-    let conversation = s.attributes().iter().rev().find_map(|(k, v)| match v {
-        Value::Str(c) if k == "gen_ai.conversation.id" && !c.is_empty() => Some(c),
-        _ => None,
-    });
+    let named_by = |key: &str| {
+        s.attributes().iter().rev().find_map(|(k, v)| match v {
+            Value::Str(c) if k == key && !c.is_empty() => Some(c),
+            _ => None,
+        })
+    };
+    // (Claude Code names its session `session.id`, and sends most log records of no trace)
+    let conversation = named_by("gen_ai.conversation.id").or_else(|| named_by("session.id"));
     let Some(c) = conversation else {
         let trace = s.trace().ok_or(NO_TRACE)?;
         return Ok(format!("{prefix}/traces/{}", hex(&trace)));
@@ -3187,6 +3191,44 @@ mod props_route {
         // (an id that is no string, or an empty one, is no conversation)
         assert_eq!(c(Value::Int(7)), trace);
         assert_eq!(c(Value::Str(String::new())), trace);
+    }
+
+    /// Why: Claude Code names its session `session.id`, never `gen_ai.conversation.id`, and
+    /// sends most of its log records with no trace id: by `session.id` a session's records
+    /// are one stream, `{prefix}/{session id}`, not one per prompt or not stored at all
+    /// (`NO_TRACE`). A record that names both is its conversation's, whatever their order,
+    /// and a session id is held to a conversation id's rules (`NO_STREAM`).
+    #[test]
+    fn a_record_of_a_claude_code_session_goes_to_its_session_s_stream() {
+        let session = |v: &str| ("session.id".to_string(), Value::Str(v.into()));
+        let log = |attributes| Log {
+            attributes,
+            event_name: "claude_code.user_prompt".into(),
+            ..Log::default()
+        };
+        assert_eq!(
+            stream_of("acme/", &log(vec![session("s-1")])),
+            Ok("acme/s-1".into())
+        );
+        assert_eq!(
+            stream_of("acme/", &span(vec![session("s-1")])),
+            Ok("acme/s-1".into())
+        );
+        let both = vec![
+            session("s-1"),
+            conversation(Value::Str("c-1".into())).remove(0),
+        ];
+        assert_eq!(
+            stream_of("acme/", &span(both.clone())),
+            Ok("acme/c-1".into())
+        );
+        let both: Vec<_> = both.into_iter().rev().collect();
+        assert_eq!(stream_of("acme/", &span(both)), Ok("acme/c-1".into()));
+        assert_eq!(
+            stream_of("acme/", &log(vec![session("traces/ab")])),
+            Err(NO_STREAM)
+        );
+        assert_eq!(stream_of("acme/", &log(vec![session("")])), Err(NO_TRACE));
     }
 
     /// Why: the stored span is what a reader of the conversation gets (version 3, an earlier change E4):

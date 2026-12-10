@@ -1917,6 +1917,12 @@ pub enum ControlResp {
         /// says nothing, which is false.
         #[serde(default)]
         settled: bool,
+        /// The nodes the node's settle waits for, if it has not settled: peers that did not
+        /// answer its last repair or hand-off, and itself for anything else (Replace rule
+        /// `waits`: the leader replaces a node others wait for only). None from a node of a
+        /// version without it, which counts as waiting for itself.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waits: Vec<u32>,
     },
     /// Whether the node took the list it was sent (it did not if its own is as new).
     Placed {

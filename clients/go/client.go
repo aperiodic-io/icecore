@@ -44,6 +44,11 @@ const (
 	// MaxInFlightBytes is how many bytes of batches a producer keeps waiting for their acks
 	// (eight full batches); a batch alone goes whatever its size.
 	MaxInFlightBytes = 8 * MaxBatchBytes
+	// CoalesceAt is how many of a producer's appends may be unanswered before Flush stops
+	// sending each batch at once: past it, what Flush is given joins one batch held until fewer
+	// are (or until it is full), so a burst without linger goes as a few large batches, not
+	// thousands of tiny ones that saturate the node. Below it a Flush sends at once.
+	CoalesceAt = 8
 	// MaxBatchEvents is the events per batch before IsFull asks for a flush.
 	MaxBatchEvents = 4096
 	// MaxBatchBytes is the bytes per batch before IsFull asks for a flush.
@@ -1192,6 +1197,68 @@ type Producer struct {
 	// its younger batches are told the same (the Pipeline model's `unsure`)
 	unsure bool
 	dedups bool
+	gate   gate
+	// the riders in flight, which MaxInFlight does not count: the batches do (Producer.hold)
+	riders int
+}
+
+// gate counts a producer's appends unanswered (CoalesceAt), shared with their goroutines, and
+// holds the batch Flush fills meanwhile, sent once fewer are unanswered (Producer.hold).
+type gate struct {
+	mu   sync.Mutex
+	busy int
+	held *held
+	// tests: the node's answer to an attempt of b (nil: the client's append)
+	appendFn func(b []byte) error
+}
+
+// held is a batch not sent yet: the events of contiguous sequences from first, their bytes as
+// Put counts them, and, once sent, its bytes (never changed after: a retry sends them again).
+type held struct {
+	log    logID
+	first  uint64
+	events []pending
+	bytes  int
+	codec  BatchCodec
+	ack    chan error
+	batch  []byte
+}
+
+// send sends b in the background, its outcome on ch, counted unanswered meanwhile (g.mu held).
+// Its answer sends the batch held once fewer than CoalesceAt are unanswered.
+func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
+	g.busy++
+	go func() {
+		var err error
+		if g.appendFn != nil {
+			err = g.appendFn(b)
+		} else {
+			err = cl.append(cl.ctx, node, b, copies)
+		}
+		g.mu.Lock()
+		if g.busy--; g.busy < CoalesceAt {
+			g.launch(cl, node, copies)
+		}
+		g.mu.Unlock()
+		ch <- err
+	}()
+}
+
+// launch sends the batch held, if one is (g.mu held): its events encoded once, the bytes every
+// attempt sends.
+func (g *gate) launch(cl *Client, node int, copies byte) {
+	h := g.held
+	if h == nil {
+		return
+	}
+	g.held = nil
+	b, err := encodeBatch(h.log, h.first, h.events, h.codec)
+	if err != nil { // (not reached: hold kept it within the batch limits; nothing sent)
+		h.ack <- fmt.Errorf("%w: %w", ErrRefused, err)
+		return
+	}
+	h.batch = b
+	g.send(cl, node, copies, b, h.ack)
 }
 
 // flight is a batch sent: its outcome, the dedup ids it carried, its epoch, and whether an
@@ -1202,7 +1269,15 @@ type flight struct {
 	batch   []byte
 	epoch   uint64
 	retried bool
+	// what it adds to flyingBytes; held: the first of a batch not sent yet, its bytes there once
+	// sent; rider: a Flush that joined it, with no bytes and its outcome at once (Producer.hold)
+	size  int
+	held  *held
+	rider bool
 }
+
+// given is a rider's outcome (closed: nil to every receive).
+var given = func() chan error { c := make(chan error); close(c); return c }()
 
 // SetCompression turns payload compression (one zstd block per batch, the default) on or off.
 func (p *Producer) SetCompression(on bool) {
@@ -1234,7 +1309,8 @@ func (p *Producer) IsFull() bool {
 	return len(p.events) >= MaxBatchEvents || p.bytes >= MaxBatchBytes
 }
 
-// InFlight is the number of batches sent and not yet acknowledged.
+// InFlight is the number of Flushes whose batches are sent and not yet acknowledged, those that
+// joined the batch held while CoalesceAt appends were unanswered included.
 func (p *Producer) InFlight() int { return len(p.inFlight) }
 
 // Flush sends the buffered events as one batch, keeping up to MaxInFlight batches of up to
@@ -1267,13 +1343,23 @@ func (p *Producer) Flush(ctx context.Context) error {
 			most = 1
 		}
 	}
+	// (room for it first; an id in flight empties the window, so none is unanswered and nothing
+	// is held)
+	for len(p.inFlight)-p.riders >= most || (len(p.inFlight) > 0 && p.flyingBytes+p.bytes > MaxInFlightBytes) {
+		if err := p.waitOldest(ctx); err != nil {
+			return err
+		}
+	}
+	if p.hold(ids) {
+		return nil
+	}
 	// (encoded before the wait, which changes nothing it holds: an outcome that moves the
 	// epoch or the sequence returns here)
 	b, err := encodeBatch(p.log, p.nextSeq, p.events, p.codec)
 	if err != nil {
 		return err
 	}
-	for len(p.inFlight) >= most || (len(p.inFlight) > 0 && p.flyingBytes+len(b) > MaxInFlightBytes) {
+	for len(p.inFlight)-p.riders >= most || (len(p.inFlight) > 0 && p.flyingBytes+len(b) > MaxInFlightBytes) {
 		if err := p.waitOldest(ctx); err != nil {
 			return err
 		}
@@ -1305,12 +1391,50 @@ func (p *Producer) Flush(ctx context.Context) error {
 	return nil
 }
 
+// hold puts the buffered events in the batch held while CoalesceAt appends are unanswered, and
+// whether it did: they join it while their sequences follow its own and it stays within the
+// batch limits; otherwise they start a new one, and the one held before, full or of an older
+// epoch, goes now. Joined or not, a batch sent is never changed, so a retry is its very bytes.
+// Each Flush keeps its own place in flight, told oldest first: the first of a batch held waits
+// for its outcome, and each that joined it (a rider, its outcome given at once) is told only
+// past that one: acked with it, or past its refusal as the younger of its epoch are (finish).
+func (p *Producer) hold(ids []uint64) bool {
+	g := &p.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy < CoalesceAt {
+		return false // (none is held below CoalesceAt: the answer that drops below sends it)
+	}
+	f := flight{ids: ids, epoch: p.log.Epoch, size: p.bytes}
+	if h := g.held; h != nil && h.log == p.log && h.first+uint64(len(h.events)) == p.nextSeq &&
+		len(h.events)+len(p.events) <= MaxBatchEvents && h.bytes+p.bytes <= MaxBatchBytes {
+		h.events = append(h.events, p.events...)
+		h.bytes += p.bytes
+		f.ack, f.rider = given, true
+		p.riders++
+	} else {
+		g.launch(p.cl, p.home, p.copies)
+		f.ack = make(chan error, 1)
+		g.held = &held{log: p.log, first: p.nextSeq, events: append([]pending(nil), p.events...), bytes: p.bytes, codec: p.codec, ack: f.ack}
+		f.held = g.held
+	}
+	p.inFlight = append(p.inFlight, f)
+	for _, id := range ids {
+		p.flying[id] = true
+	}
+	p.flyingBytes += p.bytes
+	p.nextSeq += uint64(len(p.events))
+	p.events, p.bytes = p.events[:0], 0
+	return true
+}
+
 // put sends batch b of `epoch`, carrying dedup ids `ids`, as one more in flight.
 func (p *Producer) put(ctx context.Context, ids []uint64, b []byte, epoch uint64) {
 	ch := make(chan error, 1)
-	cl, node, copies := p.cl, p.home, p.copies
-	go func() { ch <- cl.append(cl.ctx, node, b, copies) }()
-	p.inFlight = append(p.inFlight, flight{ch, ids, b, epoch, false})
+	p.gate.mu.Lock()
+	p.gate.send(p.cl, p.home, p.copies, b, ch)
+	p.gate.mu.Unlock()
+	p.inFlight = append(p.inFlight, flight{ack: ch, ids: ids, batch: b, epoch: epoch, size: len(b)})
 	p.flyingBytes += len(b)
 }
 
@@ -1389,6 +1513,9 @@ func (p *Producer) Reaped(err error) error {
 // `fails_younger`, `unsure`).
 func (p *Producer) finish(err error) (bool, error) {
 	f := &p.inFlight[0]
+	if f.held != nil {
+		f.batch, f.held = f.held.batch, nil // (sent: its outcome came)
+	}
 	dead := f.epoch != p.log.Epoch
 	// (what settles a batch: a refusal; a node of an older protocol, which was sent nothing and
 	// says so to every attempt; the client's Close; nothing else does, and it is sent again)
@@ -1396,8 +1523,9 @@ func (p *Producer) finish(err error) (bool, error) {
 	closed := p.cl != nil && p.cl.ctx.Err() != nil
 	if !dead && err != nil && !nothing && !errors.Is(err, ErrOutcomeUnknown) && !closed {
 		ch := make(chan error, 1)
-		cl, node, copies, b := p.cl, p.home, p.copies, f.batch
-		go func() { ch <- cl.append(cl.ctx, node, b, copies) }()
+		p.gate.mu.Lock()
+		p.gate.send(p.cl, p.home, p.copies, f.batch, ch)
+		p.gate.mu.Unlock()
 		f.ack, f.retried = ch, true
 		return false, fmt.Errorf("%w: %w", ErrStillInFlight, err)
 	}
@@ -1405,7 +1533,10 @@ func (p *Producer) finish(err error) (bool, error) {
 	for _, id := range f.ids {
 		delete(p.flying, id)
 	}
-	p.flyingBytes -= len(f.batch)
+	p.flyingBytes -= f.size
+	if f.rider {
+		p.riders--
+	}
 	retried := f.retried
 	p.inFlight = p.inFlight[1:]
 	switch {
