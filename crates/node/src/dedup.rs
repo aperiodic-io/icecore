@@ -51,6 +51,8 @@ pub struct Dedup {
     started_s: Option<u64>,
     /// the newest second it saw an id
     last_s: u64,
+    /// Ids its own cap dropped within the window (`Streams::counted` adds them up)
+    capped: u64,
 }
 
 /// One index per stream (a node accepts some streams and replicates others; a replica only
@@ -74,6 +76,8 @@ pub struct Streams {
     pub capped: (u64, u64),
     /// When the cap last warned that it dropped a second's ids (once a minute at most).
     warned_s: Option<u64>,
+    /// When a stream's own cap last warned that it shortened the stream's window.
+    warned_window_s: Option<u64>,
 }
 
 impl Streams {
@@ -88,6 +92,7 @@ impl Streams {
             squeezes: 0,
             capped: (0, 0),
             warned_s: None,
+            warned_window_s: None,
         }
     }
 
@@ -123,11 +128,24 @@ impl Streams {
     /// events then is not a duplicate (dedup ids are best effort past the cap; a batch's
     /// identity still makes its byte-identical retry one, `Store::reserve`).
     fn counted(&mut self, stream: &str, now_s: u64, f: impl FnOnce(&mut Dedup)) {
+        let max_entries = self.max_entries;
         let d = self.of(stream);
-        let before = d.len();
+        let (before, cut) = (d.len(), d.capped);
         f(d);
-        let after = d.len();
+        let (after, cut) = (d.len(), d.capped - cut);
+        let window = d.effective_window_s(now_s);
         self.total = self.total + after - before;
+        // the stream's own cap: counted as the cross-stream cap's are, and said once a minute
+        self.capped.0 += cut;
+        if cut > 0 && self.warned_window_s.is_none_or(|t| t + 60 <= now_s) {
+            self.warned_window_s = Some(now_s);
+            tracing::warn!(
+                "dedup: {stream} past dedup_max_entries ({max_entries}): its window is {window} s \
+                 of {} s, a resend from before then is stored again \
+                 (icecore_dedup_capped_ids_total{{dropped=\"window\"}})",
+                self.window_s
+            );
+        }
         while self.total > self.max_total {
             self.squeezes += 1;
             let mut old = false;
@@ -285,6 +303,7 @@ impl Dedup {
             oldest_s: 0,
             started_s: None,
             last_s: 0,
+            capped: 0,
         }
     }
 
@@ -301,10 +320,23 @@ impl Dedup {
         let window_start = now_s.saturating_sub(self.window_s);
         self.oldest_s = self.oldest_s.max(window_start);
         if full {
-            self.oldest_s += (now_s.saturating_sub(self.oldest_s) / 4).max(1);
+            // from the oldest second it holds, as `squeeze`: a burst holds seconds of a window
+            // of minutes, and a step through seconds that hold no id takes nothing
+            if let Some(r) = self.seen.values().map(|&t| t - 1).min() {
+                self.oldest_s = self.oldest_s.max(self.abs(r));
+            }
+            if self.oldest_s < now_s {
+                self.oldest_s += ((now_s - self.oldest_s) / 4).max(1);
+            }
         }
-        let oldest = self.rel(self.oldest_s);
-        self.seen.retain(|_, t| *t > oldest); // (kept as second + 1)
+        let (oldest, floor) = (self.rel(self.oldest_s), self.rel(window_start));
+        let mut capped = 0;
+        self.seen.retain(|_, t| {
+            // (kept as second + 1; one past the window's start goes by the cap)
+            capped += (*t <= oldest && *t > floor) as u64;
+            *t > oldest
+        });
+        self.capped += capped;
         self.swept_s = now_s;
     }
 
@@ -384,6 +416,7 @@ impl Dedup {
                 let t = self.abs(self.pending[n - 1].1);
                 self.pending.drain(..n);
                 self.oldest_s = self.oldest_s.max(t + 1);
+                self.capped += n as u64;
             }
         }
         self.pending.extend(digests.iter().map(|&h| (h, now)));
@@ -624,6 +657,35 @@ mod tests {
         assert_eq!(d.effective_window_s(170), 128);
     }
 
+    /// Why: at its cap a stream's window lost a quarter of the time from its start, not from
+    /// its oldest id. A burst (a market's open) holds seconds of ids in a window of minutes:
+    /// on a real clock the cap stepped through the empty seconds before them, a walk of every
+    /// id under the node's dedup lock at each batch, and dropped nothing for about 20 batches
+    /// while the stream grew past its cap (features/dedup.feature: 4,000 ids at a cap of
+    /// 1,000, a batch a second, kept them all). The first batch past it drops the oldest
+    /// quarter of what the stream holds, as the cross-stream cap's `squeeze` does.
+    #[test]
+    fn past_its_cap_a_stream_drops_its_oldest_ids_at_the_next_batch_whatever_its_window() {
+        let mut d = Dedup::new(300, 3, 10);
+        let now = 1_765_000_000; // (a clock's seconds: the window starts far after 0)
+        for t in 0..3 {
+            dups(
+                &mut d,
+                &(t * 10..t * 10 + 10).collect::<Vec<u64>>(),
+                now + t,
+            );
+        }
+        assert_eq!(
+            d.len(),
+            20,
+            "the oldest second's ids went at the third batch"
+        );
+        assert_eq!(d.capped, 10);
+        assert_eq!(d.effective_window_s(now + 2), 1);
+        // (still past it: this batch takes the next second's, and catches the newest)
+        assert_eq!(dups(&mut d, &[0, 10, 20], now + 2), [false, false, true]);
+    }
+
     #[test]
     fn recorded_ids_past_the_cap_lose_their_oldest_quarter() {
         let mut d = Dedup::new(300, 3, 100);
@@ -824,6 +886,35 @@ mod model {
             prop_assert_eq!(s.total, 0);
         }
 
+        /// Why: a burst (a market's open) past `dedup_max_entries` on one stream drops the
+        /// oldest quarter of its ids, and a resend of one of them is new to the write path.
+        /// The cross-stream cap's drops were counted (`icecore_dedup_capped_ids_total`) and a
+        /// stream's own were not: its window shortened with nothing to say so but the
+        /// shortest window of any stream (features/dedup.feature). Every id a stream's cap
+        /// drops within the window is counted, once: what it keeps and what the caps dropped
+        /// are every id it took (a window nothing expires in), checked or recorded, the
+        /// current second's soft edge included.
+        #[test]
+        fn past_a_stream_s_own_cap_every_id_it_drops_is_counted(
+            cap in 1usize..16,
+            ops in prop::collection::vec((0usize..2, any::<bool>(), 1usize..6, 0u64..3), 1..60),
+        ) {
+            let mut s = Streams::new(1 << 30, 3, cap);
+            let (mut now, mut next, mut dup) = (100, 0u64, vec![]);
+            for (st, check, n, tick) in ops {
+                let ids: Vec<u64> = (next..next + n as u64).collect();
+                next += n as u64;
+                match check {
+                    true => s.check(["a", "b"][st], &ids, now, &mut dup),
+                    false => s.record(["a", "b"][st], &ids, now),
+                }
+                let (window, second) = s.capped;
+                prop_assert_eq!(second, 0, "no cross-stream cap");
+                prop_assert_eq!(s.len() as u64 + window, next, "kept and dropped");
+                now += tick;
+            }
+        }
+
         /// Why (DedupGap's `release`): the ids of a batch stranded past a gap leave the
         /// window, no duplicates from then; the stream's others stay duplicates and expire with
         /// the window as before, and the count the cap keeps stays exact.
@@ -846,6 +937,51 @@ mod model {
             s.sweep(101 + 31);
             prop_assert_eq!((s.total, s.len()), (0, 0));
         }
+    }
+
+    /// Why: a stream past its own cap says so in the log at most once a minute (`counted`),
+    /// and only when its cap took ids: a batch that takes none says nothing, and a warning a
+    /// batch would flood the log through a market's open (mutants of `counted`'s condition).
+    #[test]
+    fn a_stream_s_own_cap_is_said_once_a_minute_and_only_when_it_took_ids() {
+        let mut s = Streams::new(300, 3, 2);
+        let mut dup = vec![];
+        let now = 1_765_000_000;
+        s.check("a", &[1, 2], now, &mut dup);
+        s.check("a", &[3], now + 1, &mut dup);
+        assert_eq!(
+            (s.capped.0, s.warned_window_s),
+            (0, None),
+            "nothing taken, nothing said"
+        );
+        s.check("a", &[4], now + 2, &mut dup); // past the cap: ids go
+        let first = s.capped.0;
+        assert!(first > 0);
+        assert_eq!(s.warned_window_s, Some(now + 2));
+        s.check("a", &[5], now + 30, &mut dup);
+        s.check("a", &[6], now + 31, &mut dup); // taken again within the minute: not said
+        assert!(s.capped.0 > first);
+        assert_eq!(s.warned_window_s, Some(now + 2));
+        let second = s.capped.0;
+        s.check("a", &[7], now + 62, &mut dup);
+        s.check("a", &[8], now + 62, &mut dup); // a minute on: said again
+        assert!(s.capped.0 > second);
+        assert_eq!(s.warned_window_s, Some(now + 62));
+        let mut b = Streams::new(300, 3, 100);
+        b.check("b", &[1], now, &mut dup);
+        b.check("b", &[2], now + 400, &mut dup); // (expired by the window, not the cap)
+        assert_eq!((b.capped.0, b.warned_window_s), (0, None));
+    }
+
+    /// Why: an id the window expired is not one the cap dropped (`sweep`'s `floor`): an id of
+    /// the second just before the window's start, swept as the cap bites, is not counted.
+    #[test]
+    fn an_id_the_window_expired_is_not_counted_as_the_cap_s() {
+        let (mut d, mut dup) = (Dedup::new(10, 0, 1), vec![]);
+        d.check(&[1], 100, &mut dup);
+        d.check(&[2], 105, &mut dup);
+        d.check(&[3], 111, &mut dup); // past the cap: 1 (of 100, the window from 101) expired
+        assert_eq!((d.capped, d.len()), (0, 2));
     }
 
     /// Why: the cap bounds memory, not only a count. A stream's map keeps its capacity when

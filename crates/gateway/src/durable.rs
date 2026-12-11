@@ -265,7 +265,7 @@ const MAX_SAFE: u64 = (1 << 53) - 1;
 /// the readers waiting on it.
 #[derive(Default)]
 pub struct Streams {
-    held: parking_lot::Mutex<HashMap<String, Arc<Held>>>,
+    held: parking_lot::Mutex<crate::lru::Lru<String, Arc<Held>>>,
 }
 
 struct Held {
@@ -434,17 +434,19 @@ async fn load(http: &Http, stream: &str) -> anyhow::Result<Ds> {
 /// Limitation: the delete is not one step with the takeover before it: a gateway that takes
 /// the stream over and appends in between loses that append; a delete below an epoch on the
 /// wire if streams expire while written.
+/// `now`: when the request came, which the TTL and expiry are judged at, however long its
+/// looks take (`a_request_judges_a_stream_s_ttl_as_of_when_it_came`).
 async fn ready<'a>(
     http: &Http,
     held: &Held,
     stream: &str,
     g: &'a mut Option<Ds>,
+    now: u64,
 ) -> Result<(&'a mut Ds, bool), Response<Body>> {
     let mut fresh = g.is_none();
     if fresh {
         *g = Some(load(http, stream).await.map_err(|e| failed(&e))?);
     }
-    let now = icecore_client::now_ms();
     let expired = |g: &Option<Ds>| g.as_ref().is_some_and(|ds| ds.expired(now));
     if expired(g) && !fresh {
         // (model rule `fenced_delete`: decided on the log as it is, by its owner)
@@ -478,12 +480,13 @@ async fn ready_unless<'a>(
     g: &'a mut Option<Ds>,
     stale: impl Fn(&Ds) -> bool,
     take_over: impl FnOnce() -> bool,
+    now: u64,
 ) -> Result<&'a mut Ds, Response<Body>> {
-    let (ds, fresh) = ready(http, held, stream, g).await?;
+    let (ds, fresh) = ready(http, held, stream, g, now).await?;
     if !fresh && stale(ds) && !ds.owner.current().await.unwrap_or(false) && take_over() {
         *g = None;
     }
-    Ok(ready(http, held, stream, g).await?.0)
+    Ok(ready(http, held, stream, g, now).await?.0)
 }
 
 /// A response, with the headers every one of the protocol's carries.
@@ -536,21 +539,60 @@ fn bad(why: &str) -> Response<Body> {
 }
 
 impl Streams {
-    /// The stream's state, held for a request: past `most` streams, those no request holds
-    /// are let go (each one's next request takes its stream over again).
+    /// The stream's state, held for a request: past `most` streams, the one used longest ago
+    /// that no request holds is let go (its next request takes its stream over again).
     fn held(&self, stream: &str, most: usize) -> Arc<Held> {
         let mut held = self.held.lock();
-        if held.len() >= most {
-            held.retain(|_, h| Arc::strong_count(h) > 1);
+        if let Some(h) = held.get(stream) {
+            return h.clone();
         }
-        let new = || {
-            Arc::new(Held {
-                ds: tokio::sync::RwLock::new(None),
-                tail: tokio::sync::watch::channel(0).0,
-                refreshed: Default::default(),
-            })
+        if held.len() >= most {
+            held.put_out(|h| Arc::strong_count(h) == 1);
+        }
+        let h = Arc::new(Held {
+            ds: tokio::sync::RwLock::new(None),
+            tail: tokio::sync::watch::channel(0).0,
+            refreshed: Default::default(),
+        });
+        held.insert(stream.into(), h.clone());
+        h
+    }
+}
+
+/// Durable Streams (`PATH`) as a product of the door: the streams it serves, how long a long
+/// poll waits and an SSE response lasts (fields for tests).
+pub struct Durable {
+    pub(crate) streams: Streams,
+    pub long_poll: Duration,
+    pub sse_for: Duration,
+}
+
+impl Default for Durable {
+    fn default() -> Self {
+        let (long_poll, sse_for) = (LONG_POLL, SSE_FOR);
+        let streams = Streams::default();
+        Durable {
+            streams,
+            long_poll,
+            sse_for,
+        }
+    }
+}
+
+impl crate::http::Adapter for Durable {
+    fn take(
+        &self,
+        door: &Arc<Http>,
+        req: Request<Incoming>,
+    ) -> Result<crate::http::Answer, Request<Incoming>> {
+        let Some(name) = req.uri().path().strip_prefix(PATH).map(str::to_string) else {
+            return Err(req);
         };
-        held.entry(stream.into()).or_insert_with(new).clone()
+        let door = door.clone();
+        Ok(Box::pin(async move {
+            let tenant = door.tenant(&req).await?;
+            serve(&door, &tenant, &name, req).await
+        }))
     }
 }
 
@@ -604,7 +646,10 @@ async fn answer(
     if !allowed {
         return refused(StatusCode::FORBIDDEN, &format!("forbidden: {stream}"), &[]);
     }
-    let held = http.durable.held(&stream, http.open_streams);
+    let held = http
+        .part::<Durable>()
+        .streams
+        .held(&stream, http.open_streams);
     match req.method().clone() {
         Method::PUT => put(http, tenant, &held, &stream, &name, req).await,
         Method::POST => post(http, tenant, &held, &stream, req).await,
@@ -693,9 +738,9 @@ async fn store(
     g: &mut Option<Ds>,
     mut plan: impl FnMut(&Ds) -> Plan,
 ) -> Result<u64, Response<Body>> {
-    let mut again = false;
+    let (mut again, now) = (false, icecore_client::now_ms());
     loop {
-        let (ds, fresh) = ready(http, held, stream, g).await?;
+        let (ds, fresh) = ready(http, held, stream, g, now).await?;
         let items = match plan(ds) {
             // (model rule `fresh_answers`: a cached state's answer is made again from the log)
             Plan::Answer(_) if !fresh && !ds.owner.current().await.unwrap_or(false) => {
@@ -739,7 +784,16 @@ async fn store(
 
 async fn delete(http: &Http, held: &Held, stream: &str) -> Result<Response<Body>, Response<Body>> {
     let mut g = held.ds.write().await;
-    let ds = ready_unless(http, held, stream, &mut g, |ds| !ds.exists(), || true).await?;
+    let ds = ready_unless(
+        http,
+        held,
+        stream,
+        &mut g,
+        |ds| !ds.exists(),
+        || true,
+        icecore_client::now_ms(),
+    )
+    .await?;
     if !ds.exists() {
         return Err(not_found());
     }
@@ -939,10 +993,10 @@ async fn fork(
     // against its room if bodies of forks crowd the door
     drop(room);
     // the source, as its log says: its config, and where the fork ends
-    let from_held = http.durable.held(&src, http.open_streams);
+    let from_held = http.part::<Durable>().streams.held(&src, http.open_streams);
     let (source, at, part) = {
         let mut g = from_held.ds.write().await;
-        let (ds, _) = ready(http, &from_held, &src, &mut g).await?;
+        let (ds, _) = ready(http, &from_held, &src, &mut g, icecore_client::now_ms()).await?;
         if !ds.exists() {
             return Err(not_found());
         }
@@ -994,7 +1048,7 @@ async fn fork(
     // the stream: another's (or another fork) refused, this fork's the same; a copy not
     // finished, or not begun, goes on (its config, if any, is its source's)
     let mut g = held.ds.write().await;
-    let (ds, _) = ready(http, held, stream, &mut g).await?;
+    let (ds, _) = ready(http, held, stream, &mut g, icecore_client::now_ms()).await?;
     if ds.foreign {
         let why = "an owned stream that is not a Durable Streams stream";
         return Err(refused(StatusCode::CONFLICT, why, &[]));
@@ -1288,7 +1342,17 @@ async fn post(
 async fn head(http: &Http, held: &Held, stream: &str, writer: bool) -> Response<Body> {
     let mut g = held.ds.write().await;
     let take_over = || writer && held.may_refresh();
-    match ready_unless(http, held, stream, &mut g, |ds| !ds.exists(), take_over).await {
+    match ready_unless(
+        http,
+        held,
+        stream,
+        &mut g,
+        |ds| !ds.exists(),
+        take_over,
+        icecore_client::now_ms(),
+    )
+    .await
+    {
         Err(r) => r,
         Ok(ds) if !ds.exists() => not_found(),
         Ok(ds) => {
@@ -1351,7 +1415,16 @@ async fn found(
     let mut g = held.ds.write().await;
     let stale = |ds: &Ds| !ds.exists() || from.is_some_and(|f| f > ds.owner.len());
     let take_over = || writer && held.may_refresh();
-    let ds = ready_unless(http, held, stream, &mut g, stale, take_over).await?;
+    let ds = ready_unless(
+        http,
+        held,
+        stream,
+        &mut g,
+        stale,
+        take_over,
+        icecore_client::now_ms(),
+    )
+    .await?;
     if !ds.exists() {
         return Err(not_found());
     }
@@ -1513,7 +1586,7 @@ async fn long_poll(
     mut rx: tokio::sync::watch::Receiver<u64>,
     cursor: impl Fn() -> String,
 ) -> Response<Body> {
-    let deadline = crate::clock::tokio_now() + http.long_poll;
+    let deadline = crate::clock::tokio_now() + http.part::<Durable>().long_poll;
     while f.msgs.is_empty() && f.next >= f.len && !f.closed {
         if tokio::time::timeout_at(deadline, rx.changed())
             .await
@@ -1637,7 +1710,7 @@ impl Sse {
                 return Some(out);
             }
             sent = true;
-            if crate::clock::elapsed(self.started) >= self.http.sse_for {
+            if crate::clock::elapsed(self.started) >= self.http.part::<Durable>().sse_for {
                 return None;
             }
             let mut rx = rx;
@@ -1811,8 +1884,9 @@ mod props {
     }
 
     /// Why: the door holds a stream's state for as long as a request holds it: past `most`
-    /// streams, those none holds are let go (each taken over again at its next request),
-    /// and one a request holds is kept.
+    /// streams, the one used longest ago that none holds is let go (taken over again at its
+    /// next request), one a request holds is kept, and so is one used since: a busy door
+    /// does not take every stream it serves over again at once.
     #[test]
     fn streams_no_request_holds_are_let_go_past_the_most() {
         let s = Streams::default();
@@ -1821,8 +1895,15 @@ mod props {
         assert_eq!(s.held.lock().len(), 2);
         drop(a);
         let _c = s.held("c", 2);
-        let names: std::collections::BTreeSet<_> = s.held.lock().keys().cloned().collect();
-        assert_eq!(names, ["b", "c"].map(String::from).into());
+        let has = |n: &str| s.held.lock().contains(n);
+        assert!(!has("a") && has("b") && has("c"));
+        drop((_b, _c));
+        drop(s.held("b", 2));
+        drop(s.held("d", 2));
+        assert!(
+            has("b") && !has("c") && has("d"),
+            "the one used longest ago goes"
+        );
     }
 
     /// Why: a writer's read takes a stream over to answer, but not in a loop: once a
@@ -2855,7 +2936,10 @@ mod model {
     #[tokio::test]
     async fn a_closed_stream_says_so_and_takes_no_more() {
         let (node, _n, _d) = node().await;
-        let (_h, at) = door(node, |h| h.long_poll = Duration::from_secs(30)).await;
+        let (_h, at) = door(node, |h| {
+            h.part_mut::<Durable>().long_poll = Duration::from_secs(30)
+        })
+        .await;
         let s = "/v1/stream/c";
         assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
         let close = format!("{}stream-closed: true\r\n", producing("p", 0, 0));
@@ -2938,7 +3022,10 @@ mod model {
     #[tokio::test]
     async fn a_long_poll_is_woken_by_an_append_or_answers_204() {
         let (node, _n, _d) = node().await;
-        let (_h, at) = door(node, |h| h.long_poll = Duration::from_millis(500)).await;
+        let (_h, at) = door(node, |h| {
+            h.part_mut::<Durable>().long_poll = Duration::from_millis(500)
+        })
+        .await;
         let s = "/v1/stream/lp";
         let made = ask(at, "PUT", s, TEXT, "").await;
         let tail = made.h("stream-next-offset").unwrap().to_string();
@@ -2964,7 +3051,10 @@ mod model {
         )
         .await;
         assert!(later.h("stream-cursor").unwrap().parse::<u64>().unwrap() > cursor);
-        let (_h2, at2) = door(node, |h| h.long_poll = Duration::from_secs(30)).await;
+        let (_h2, at2) = door(node, |h| {
+            h.part_mut::<Durable>().long_poll = Duration::from_secs(30)
+        })
+        .await;
         let poll = tokio::spawn({
             let path = format!("{s}?offset=now&live=long-poll");
             async move { ask(at2, "GET", &path, "", "").await }
@@ -3309,8 +3399,8 @@ mod model {
     async fn a_stream_closes_with_no_body_and_live_reads_end() {
         let (node, _n, _d) = node().await;
         let (_h, at) = door(node, |h| {
-            (h.sse_for, h.keep_alive, h.open_streams) =
-                (Duration::from_millis(400), Duration::from_millis(100), 1);
+            (h.keep_alive, h.open_streams) = (Duration::from_millis(100), 1);
+            h.part_mut::<Durable>().sse_for = Duration::from_millis(400);
         })
         .await;
         let s = "/v1/stream/end";
@@ -3436,20 +3526,50 @@ mod model {
     /// Why: a stream's TTL counts from its last write, whichever gateway wrote it. A gateway
     /// that was taken over goes by its own cache, and deleted a stream another kept writing,
     /// with its acknowledged events (the review of an earlier change; model rule `recheck_expiry`).
+    /// (A TTL of 2 s, written every 300 ms for 3 s. A write is stamped as its request comes,
+    /// so with 1 s a request that took 700 ms left the stream unwritten past its TTL on a
+    /// crowded runner, and it was rightly deleted: an earlier change.)
     #[tokio::test]
     async fn a_stream_written_through_another_gateway_is_not_expired() {
         let (node, _n, _d) = node().await;
         let ((_a, a), (_b, b)) = (door(node, |_| {}).await, door(node, |_| {}).await);
         let s = "/v1/stream/kept";
-        let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
+        let ttl = "content-type: text/plain\r\nstream-ttl: 2\r\n";
         assert_eq!(ask(a, "PUT", s, ttl, "a").await.status, 201);
-        for _ in 0..6 {
+        for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(ask(b, "POST", s, TEXT, "b").await.status, 204);
         }
         let head = ask(a, "HEAD", s, "", "").await;
         assert_eq!(head.status, 200, "{head:?}");
-        assert_eq!(ask(a, "GET", s, "", "").await.body, "abbbbbb");
+        assert_eq!(ask(a, "GET", s, "", "").await.body, "abbbbbbbbbb");
+    }
+
+    /// Why: a stream's TTL is judged as of when the request came. A request whose cached state
+    /// is behind reloads the stream and asks again (`ready_unless`), and the second look read
+    /// the clock anew: on a loaded machine that look came 1.4 s later and deleted a stream
+    /// written 4 ms before the request came, within its TTL then (an earlier change's CI failure). Here the
+    /// wait between the looks is the request's own (`stale`), past the TTL.
+    #[tokio::test]
+    async fn a_request_judges_a_stream_s_ttl_as_of_when_it_came() {
+        let (node, _n, _d) = node().await;
+        let (http, a) = door(node, |_| {}).await;
+        let ttl = "content-type: text/plain\r\nstream-ttl: 1\r\n";
+        assert_eq!(ask(a, "PUT", "/v1/stream/kept", ttl, "a").await.status, 201);
+        let held = Held {
+            ds: Default::default(),
+            tail: tokio::sync::watch::channel(0).0,
+            refreshed: Default::default(),
+        };
+        let mut g = Some(load(&http, "acme/kept").await.unwrap());
+        let slow = |_: &Ds| {
+            std::thread::sleep(Duration::from_millis(1_200));
+            false
+        };
+        let now = icecore_client::now_ms();
+        let ds = ready_unless(&http, &held, "acme/kept", &mut g, slow, || false, now).await;
+        let ds = ds.unwrap_or_else(|r| panic!("{}", r.status()));
+        assert!(ds.exists(), "deleted by the request's second look");
     }
 
     /// Why: a stream past its expiry is deleted, and its name may be created again through

@@ -469,3 +469,41 @@ async fn card_with_host(
         "{said}"
     );
 }
+
+#[then(
+    regex = r#"^tenant "(\w+)"'s cancel of the task is refused as one of no task, before and after the worker completes it as tenant "(\w+)"$"#
+)]
+async fn cancel_says_nothing(w: &mut Mesh, other: String, owner: String) {
+    let (agent, task) = (w.a2a.agent.clone(), w.a2a.task.clone());
+    let cancel = |w: &Mesh, id: &str| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "CancelTask", "params": {"id": id}});
+        let args = [
+            "-X",
+            "POST",
+            "-H",
+            "content-type: application/json",
+            "--data-binary",
+        ];
+        let body = body.to_string();
+        let args = [&args[..], &[body.as_str()]].concat();
+        let (status, said) = curl(w, &other, &args, &format!("/a2a/{agent}"));
+        let said: Value = serde_json::from_str(&said).unwrap();
+        (
+            status,
+            said["error"]["code"].clone(),
+            said["error"]["data"]["code"].clone(),
+        )
+    };
+    let none = cancel(w, &"0".repeat(32));
+    assert_eq!(none.0, 403, "{none:?}");
+    assert_eq!(cancel(w, &task), none, "a working task");
+    update(
+        w,
+        &owner,
+        &agent,
+        "statusUpdate",
+        status("TASK_STATE_COMPLETED"),
+        &task,
+    );
+    assert_eq!(cancel(w, &task), none, "a completed task");
+}

@@ -386,6 +386,26 @@ test('maxBytes is sent when given, zero included, and left out when omitted', as
   assert.equal(await asked(() => o.read()), null);
 });
 
+// Why: a mailbox's first read the door answers 503 was sent again after a backoff whatever its
+// length, each try with the client's whole timeout, so a wait of 100 ms read on past 300 ms and
+// took a request that came after it (the Python SDK's an earlier change). One deadline bounds the wait: a
+// 503, then (a second read, which must not be made) a request.
+test('a mailbox\'s retried read never outlasts its wait', async () => {
+  const reads = [];
+  const fetch = async (url) => {
+    if (url.includes('/cursor?')) return new Response('{"cursor":""}');
+    reads.push(url);
+    if (reads.length === 1) return new Response('{"code":"unavailable"}', { status: 503 });
+    return new Response(JSON.stringify({ events: [{ seq: 0, text: '["late",""]\nx' }], cursor: 'c2' }));
+  };
+  const c = new Icecore({ url: 'http://door.invalid', key: 'good', fetch, backoffMs: 300 });
+  const t0 = performance.now();
+  assert.deepEqual(await c.mailbox('acme', 'a10').next({ waitMs: 100 }), []);
+  assert.ok(performance.now() - t0 < 250, `took ${performance.now() - t0} ms`);
+  await new Promise((ok) => setTimeout(ok, 400)); // (a second read, if one were to come, has come)
+  assert.equal(reads.length, 1);
+});
+
 // Why: a requester's deadline (and a mailbox's wait) is an abort signal on the tail, but the
 // tail's reconnect backoff slept on, so a reply that timed out in a backoff returned late
 // (audit 2026-12-10, finding 3). With the timer mocked and never ticked, the iterator must end
@@ -598,4 +618,20 @@ test('the SDK loads where there is no node:fs, and only an encoder needs it', ()
   assert.equal(loaded.stdout.trim(), 'loaded', loaded.stderr);
   const encoder = run("const { Encoder } = await import('./codec.js'); try { new Encoder(); } catch (e) { console.log(e.name, e.message) }");
   assert.match(encoder.stdout, /^Error .*codec/, encoder.stderr);
+});
+
+// Why: two writers never share a writer and an epoch (a batch of one under the other's identity
+// is a conflict). The epoch was the clock in milliseconds: writers made within one took the same
+// (an earlier change's sdk_model failure, in the Rust SDK, on a clock that read the same twice). Every epoch
+// the process takes is above the one before.
+test('no two writers made one after another share an epoch', () => {
+  const c = new Icecore({ url: 'http://127.0.0.1:1', key: 'k' });
+  const epochs = Array.from({ length: 1000 }, () => {
+    const w = c.writer('s', { writer: 'w' });
+    const { epoch } = w.log;
+    w.close();
+    return epoch;
+  });
+  const twice = epochs.filter((e, i) => i > 0 && e <= epochs[i - 1]).length;
+  assert.equal(twice, 0, `${twice} epochs not above the one before`);
 });

@@ -475,6 +475,7 @@ async fn every_node_exports(w: &mut Mesh, spans: String, class: String, ms: u64)
     crate::archive::start_all(w).await;
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^tenant "(\w+)" appends (\d+) JSON events to stream "([\w/-]+)" through the gateway's HTTP door$"#
 )]
@@ -496,6 +497,7 @@ async fn appends_over_http(w: &mut Mesh, tenant: String, n: usize, stream: Strin
     }
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^within (\d+) seconds the export table holds stream "([\w/-]+)"'s events as the tenant sent them, each once$"#
 )]
@@ -532,6 +534,7 @@ async fn exporter_killed(w: &mut Mesh, stream: String) {
     w.killed = Some(exporters[0]);
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^the OpenTelemetry Python SDK of service "([\w-]+)" exports (\d+) GenAI spans of conversation "([\w-]+)" as tenant "(\w+)"$"#
 )]
@@ -577,6 +580,7 @@ fn duckdb(sql: &str) -> Vec<serde_json::Value> {
     serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or_default()
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of tenant "(\w+)"'s table finds the exporter's span of no conversation by its trace id, and each of its (\d+) spans once by service "([\w-]+)"$"#
 )]
@@ -618,6 +622,7 @@ async fn duckdb_finds_spans(w: &mut Mesh, secs: u64, tenant: String, n: usize, s
     }
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^within (\d+) seconds DuckDB's delta_scan of tenant "(\w+)"'s table reads the exporter's span by its trace id, with its attributes, event, link and messages, and its log record with its reply$"#
 )]
@@ -680,6 +685,7 @@ async fn duckdb_reads_the_whole_call(w: &mut Mesh, secs: u64, tenant: String) {
     }
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^the OpenTelemetry Python SDK of service "([\w-]+)" exports conversation "([\w-]+)" of (\d+) model calls, each sending the conversation so far, as tenant "(\w+)"$"#
 )]
@@ -716,6 +722,7 @@ async fn sdk_exports_conversation(
     assert_eq!(w.exported.spans.len(), n);
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^within (\d+) seconds DuckDB rebuilds each of conversation "([\w-]+)"'s (\d+) calls from tenant "(\w+)"'s spans and messages tables, and the messages table holds each of its (\d+) messages once$"#
 )]
@@ -805,6 +812,7 @@ async fn duckdb_rebuilds(
     }
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^the OpenTelemetry Python SDK exports the agent runs the design notes queries, as tenant "(\w+)"$"#
 )]
@@ -825,6 +833,7 @@ async fn sdk_exports_agent_runs(w: &mut Mesh, tenant: String) {
     );
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^within (\d+) seconds the design notes's DuckDB, Polars, pyarrow and DataFusion examples, run as printed against tenant "(\w+)"'s tables, give the answers those runs make$"#
 )]

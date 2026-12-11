@@ -133,7 +133,8 @@ curl -sSf -N "$ICECORE_URL/v1/streams/acme/hello/tail" -H "Authorization: Bearer
 
 ## The `icecore` command
 
-`cargo build -p icecore-gateway` builds it (`target/debug/icecore`). It reads `ICECORE_URL` and
+`cargo build -p icecore-gateway` builds it (`target/debug/icecore`: put `target/debug` on your `PATH`,
+or call it by that path). It reads `ICECORE_URL` and
 `ICECORE_KEY` (and `ICECORE_CA`, a PEM file, if the service's certificate is under a CA of
 your own), and prints the service's JSON.
 
@@ -148,6 +149,7 @@ icecore usage
 `icecore export acme/hello` prints the session as rows for an eval tool, JSON Lines to where
 the stream ended when it began (`--format calls`, `--from-ms`, `--to-ms`; a name ending in `/` exports each stream
 under it).
+`icecore usage` is the Enterprise gateway's: against `icecore dev` it answers `404`.
 `icecore rm acme/hello` deletes the stream. `tail` prints the pages and then each new one, and
 connects again by itself from the last page it printed:
 

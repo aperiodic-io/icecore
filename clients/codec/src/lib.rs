@@ -26,7 +26,7 @@
 #![deny(unsafe_code)]
 
 use anyhow::{Context, Result, anyhow, ensure};
-use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter};
+use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter, ResetDirective};
 
 #[cfg(any(test, feature = "abi"))]
 pub mod abi;
@@ -101,6 +101,40 @@ fn window_log(span: usize) -> u32 {
     (usize::BITS - span.max(2).saturating_sub(1).leading_zeros()).clamp(10, WINDOW_LOG_MAX)
 }
 
+std::thread_local! {
+    // (a thread's contexts, reused: one built an event costs its tables, a few hundred KiB, on
+    // every event. Limitation: one pair a thread, held while it lives (a few MiB after a
+    // long-distance frame), as `icecore_wire::proto`'s; a pool if threads come and go)
+    static ZSTD: std::cell::RefCell<(CCtx<'static>, DCtx<'static>)> =
+        std::cell::RefCell::new((CCtx::create(), DCtx::create()));
+}
+
+/// `f` with this thread's contexts, reset (their parameters, and the prefix a frame before may
+/// have left: a context drops it when it starts a frame, not when it ends one), for a prefix
+/// that outlives the call alone.
+fn with_zstd<'p, T>(f: impl FnOnce(&mut CCtx<'p>, &mut DCtx<'p>) -> Result<T>) -> Result<T> {
+    ZSTD.with_borrow_mut(|(c, d)| {
+        c.reset(ResetDirective::SessionAndParameters)
+            .map_err(zstd_err)?;
+        d.reset(ResetDirective::SessionAndParameters)
+            .map_err(zstd_err)?;
+        #[allow(
+            unsafe_code,
+            reason = "a context names the prefix it borrows for one frame alone, and is reset \
+                      above before another frame, so no prefix of 'p is read after 'p: \
+                      the lifetime is the type's, not the context's"
+        )]
+        // SAFETY: as the reason says; `f` cannot keep the references past the call.
+        let (c, d) = unsafe {
+            (
+                std::mem::transmute::<&mut CCtx<'static>, &mut CCtx<'p>>(c),
+                std::mem::transmute::<&mut DCtx<'static>, &mut DCtx<'p>>(d),
+            )
+        };
+        f(c, d)
+    })
+}
+
 fn zstd_err(code: usize) -> anyhow::Error {
     anyhow!("zstd: {}", zstd::zstd_safe::get_error_name(code))
 }
@@ -158,32 +192,32 @@ impl Encoder {
         };
         let mut out = vec![VERSION];
         put_varint(&mut out, seq - base);
-        // Limitation: a context per event (a few hundred KB of tables each); keep one in the
-        // encoder if a profile of small events shows it
-        let mut c = CCtx::create();
         let span = self.prev.len() + ev.len();
-        for p in [
-            CParameter::CompressionLevel(3),
-            CParameter::ChecksumFlag(true),
-            CParameter::WindowLog(window_log(span)),
-        ] {
-            c.set_parameter(p).map_err(zstd_err)?;
-        }
-        // (level 3 indexes only about the last MiB of a prefix: a request that repeats a
-        // longer one would find a third of it; long-distance matching indexes all of it, and
-        // costs a small request more, so it is on only past that)
-        if self.prev.len() > PREFIX_INDEXED {
-            c.set_parameter(CParameter::EnableLongDistanceMatching(true))
+        let prev = &self.prev;
+        let frame = with_zstd(|c, _| {
+            for p in [
+                CParameter::CompressionLevel(3),
+                CParameter::ChecksumFlag(true),
+                CParameter::WindowLog(window_log(span)),
+            ] {
+                c.set_parameter(p).map_err(zstd_err)?;
+            }
+            // (level 3 indexes only about the last MiB of a prefix: a request that repeats a
+            // longer one would find a third of it; long-distance matching indexes all of it,
+            // and costs a small request more, so it is on only past that)
+            if prev.len() > PREFIX_INDEXED {
+                c.set_parameter(CParameter::EnableLongDistanceMatching(true))
+                    .map_err(zstd_err)?;
+            }
+            c.set_pledged_src_size(Some(ev.len() as u64))
                 .map_err(zstd_err)?;
-        }
-        c.set_pledged_src_size(Some(ev.len() as u64))
-            .map_err(zstd_err)?;
-        if !self.prev.is_empty() {
-            c.ref_prefix(&self.prev).map_err(zstd_err)?;
-        }
-        let mut frame = Vec::with_capacity(zstd::zstd_safe::compress_bound(ev.len()));
-        c.compress2(&mut frame, ev).map_err(zstd_err)?;
-        drop(c);
+            if !prev.is_empty() {
+                c.ref_prefix(prev).map_err(zstd_err)?;
+            }
+            let mut frame = Vec::with_capacity(zstd::zstd_safe::compress_bound(ev.len()));
+            c.compress2(&mut frame, ev).map_err(zstd_err)?;
+            Ok(frame)
+        })?;
         out.extend_from_slice(&frame);
         self.since = Some((n + 1, base));
         self.chain += ev.len();
@@ -330,16 +364,17 @@ impl Decoder {
     /// if it is that long and its checksum holds.
     pub fn decode(&mut self, body: &[u8]) -> Result<Vec<u8>> {
         let n = frame(body).map_err(anyhow::Error::msg)?;
-        let mut d = DCtx::create();
-        d.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))
-            .map_err(zstd_err)?;
-        if !self.prev.is_empty() {
-            d.ref_prefix(&self.prev).map_err(zstd_err)?;
-        }
         let mut out = Vec::new();
         out.try_reserve_exact(n)?;
-        d.decompress(&mut out, body).map_err(zstd_err)?;
-        drop(d);
+        let prev = &self.prev;
+        with_zstd(|_, d| {
+            d.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))
+                .map_err(zstd_err)?;
+            if !prev.is_empty() {
+                d.ref_prefix(prev).map_err(zstd_err)?;
+            }
+            d.decompress(&mut out, body).map_err(zstd_err)
+        })?;
         // (libzstd checks the frame's length itself: this keeps it so whatever it does)
         ensure!(out.len() == n, "an event shorter than its frame says");
         self.prev.clone_from(&out);
@@ -468,6 +503,78 @@ mod props {
         Some(out)
     }
 
+    /// `check_takes_what_an_encoder_makes_and_refuses_only_what_a_decoder_refuses`'s case: the
+    /// events of `turns`, each taken at its sequence number, and the last damaged at `at(len)`.
+    fn damaged(
+        turns: &[Turn],
+        cfg: Extents,
+        at: impl Fn(usize) -> usize,
+        flip: u8,
+        how: u8,
+        junk: &[u8],
+        seq_less: u64,
+    ) -> Result<(), TestCaseError> {
+        let events = events(turns);
+        let stored = stored(cfg, &events);
+        for (seq, e) in stored.iter().enumerate() {
+            let len = events.iter().flatten().nth(seq).unwrap().len();
+            prop_assert_eq!(check(e, seq as u64), Ok(len), "event {}", seq);
+        }
+        let Some((last, before)) = stored.split_last() else {
+            return Ok(());
+        };
+        let seq = before.len() as u64;
+        let back = header(last).unwrap().0;
+        let at = at(last.len());
+        let mut bad = last.clone();
+        match how {
+            0 => bad.truncate(at),
+            1 => bad[at] ^= flip,
+            2 => bad.extend(junk),
+            _ => bad = junk.to_vec(),
+        }
+        // (a damaged back-reference can name an event that is no root: no reader of the log
+        // decodes from there, and there is nothing to replay)
+        if let Ok((b, body)) = header(&bad)
+            && b <= seq
+            && let from = &before[(seq - b) as usize..]
+            && from
+                .first()
+                .is_none_or(|r| header(r).is_ok_and(|(back, _)| back == 0))
+        {
+            let mut dec = replay(from);
+            if let Ok(event) = dec.decode(body) {
+                prop_assert_eq!(check(&bad, seq), Ok(event.len()));
+            }
+        }
+        // a root before the log is not one
+        if back > 0 {
+            prop_assert!(check(last, back - 1 - seq_less.min(back - 1)).is_err());
+        }
+        prop_assert!(check(&[], seq).is_err() && check(&[VERSION + 1], seq).is_err());
+        Ok(())
+    }
+
+    /// Why: proptest shrank a failure of the property above to this case, the last
+    /// event's byte flipped (3). Every byte of it is tried.
+    #[test]
+    #[cfg_attr(miri, ignore)] // (libzstd is C)
+    fn a_damaged_event_of_issue_852_is_checked_as_a_decoder_would() {
+        let turns = [
+            Turn::Say(vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+            Turn::Say(vec![0]),
+            Turn::Edit(0),
+        ];
+        let cfg = Extents {
+            reset_events: 3,
+            arena_bytes: 166,
+        };
+        let len = stored(cfg, &events(&turns)).last().unwrap().len();
+        for at in 0..len {
+            damaged(&turns, cfg, |_| at, 3, 1, &[], 0).unwrap();
+        }
+    }
+
     proptest! {
         /// Why: the mode is only of use if every event comes back as it was sent, whatever
         /// the session did (grew, changed near the top, dropped old output, interleaved,
@@ -501,6 +608,42 @@ mod props {
                 seq += 1;
             }
             prop_assert_eq!(seq as usize, sent);
+        }
+
+        /// Why: a thread's encoders and decoders share its zstd contexts (`with_zstd`): one
+        /// log's parameters, window or prefix must not reach another's frame. Two logs taken
+        /// in turns on one thread store what each stores on a thread of its own, and read back.
+        #[test]
+        #[cfg_attr(miri, ignore)] // (libzstd is C)
+        fn logs_taken_in_turns_on_a_thread_store_what_each_does_alone(
+            a in turns(30),
+            b in turns(30),
+            cfg in limits(),
+            picks in prop::collection::vec(any::<bool>(), 60),
+        ) {
+            let logs = [events(&a), events(&b)];
+            let alone = logs.clone().map(|e| std::thread::spawn(move || stored(cfg, &e)).join().unwrap());
+            let mut encs = [Encoder::new(cfg), Encoder::new(cfg)];
+            let mut decs = [Decoder::default(), Decoder::default()];
+            let mut at = [0, 0];
+            let mut seqs = [0u64, 0];
+            for i in picks.into_iter().map(usize::from).chain([0, 1].into_iter().cycle().take(120)) {
+                let Some(e) = logs[i].get(at[i]) else { continue };
+                at[i] += 1;
+                let Some(e) = e else {
+                    encs[i].park();
+                    continue;
+                };
+                let s = encs[i].encode(seqs[i], e).unwrap();
+                prop_assert_eq!(&s, &alone[i][seqs[i] as usize], "log {} event {}", i, seqs[i]);
+                let (back, body) = header(&s).unwrap();
+                if back == 0 {
+                    decs[i] = Decoder::default();
+                }
+                prop_assert_eq!(&decs[i].decode(body).unwrap(), e);
+                seqs[i] += 1;
+            }
+            prop_assert_eq!(at, [logs[0].len(), logs[1].len()]);
         }
 
         /// Why: the reader's bytes are a writer's, over a network. Whatever they are, an event
@@ -559,36 +702,7 @@ mod props {
             turns in turns(8), cfg in limits(), at: prop::sample::Index, flip in 1u8..=255,
             how in 0u8..4, junk in prop::collection::vec(any::<u8>(), 0..40), seq_less in 0u64..3,
         ) {
-            let events = events(&turns);
-            let stored = stored(cfg, &events);
-            for (seq, e) in stored.iter().enumerate() {
-                let len = events.iter().flatten().nth(seq).unwrap().len();
-                prop_assert_eq!(check(e, seq as u64), Ok(len), "event {}", seq);
-            }
-            let Some((last, before)) = stored.split_last() else { return Ok(()) };
-            let seq = before.len() as u64;
-            let back = header(last).unwrap().0;
-            let at = at.index(last.len());
-            let mut bad = last.clone();
-            match how {
-                0 => bad.truncate(at),
-                1 => bad[at] ^= flip,
-                2 => bad.extend(&junk),
-                _ => bad = junk.clone(),
-            }
-            if let Ok((b, body)) = header(&bad)
-                && b <= seq
-            {
-                let mut dec = replay(&before[(seq - b) as usize..]);
-                if let Ok(event) = dec.decode(body) {
-                    prop_assert_eq!(check(&bad, seq), Ok(event.len()));
-                }
-            }
-            // a root before the log is not one
-            if back > 0 {
-                prop_assert!(check(last, back - 1 - seq_less.min(back - 1)).is_err());
-            }
-            prop_assert!(check(&[], seq).is_err() && check(&[VERSION + 1], seq).is_err());
+            damaged(&turns, cfg, |len| at.index(len), flip, how, &junk, seq_less)?;
         }
 
         /// Why: `check` is the door's word that an event can be read, and must be libzstd's
@@ -759,6 +873,28 @@ mod props {
         let root = chunk.repeat(5);
         let stored = Encoder::new(Extents::default()).encode(0, &root).unwrap();
         assert!(stored.len() < 300 << 10, "{} bytes", stored.len());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // (libzstd is C)
+    fn a_root_after_a_long_prefix_on_its_thread_is_stored_as_on_its_own() {
+        // Why: long-distance matching is on only past `PREFIX_INDEXED`; the thread's context
+        // must not keep it for the next log's root (`with_zstd` resets it).
+        let root = [noise(3 << 19, 7), noise(1 << 19, 8).repeat(3)].concat();
+        let alone = {
+            let root = root.clone();
+            std::thread::spawn(move || Encoder::new(Extents::default()).encode(0, &root).unwrap())
+                .join()
+                .unwrap()
+        };
+        let long = noise(PREFIX_INDEXED + 1, 6);
+        let mut enc = Encoder::new(Extents::default());
+        enc.encode(0, &long).unwrap();
+        enc.encode(1, &[&long[..], b"!"].concat()).unwrap();
+        assert_eq!(
+            Encoder::new(Extents::default()).encode(0, &root).unwrap(),
+            alone
+        );
     }
 
     #[test]

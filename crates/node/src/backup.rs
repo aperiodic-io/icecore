@@ -7,8 +7,10 @@
 //! The restore keeps icecore-models `restore` (`Restore`), a rule each: `verify` (every chunk
 //! read before the node is written), `mark` (`RESTORING` durable before the first batch),
 //! `unmark_last` (it goes only once all is taken and checkpointed), `refuse` (`unfinished`:
-//! `LocalNode::start` does not serve a marked node) and `resume` (a restore runs again into a
-//! marked node: what it took is taken again as a duplicate).
+//! `LocalNode::start` does not serve a marked node), `resume` (a restore runs again into a
+//! marked node: what it took is taken again as a duplicate), `named` (the marker names its
+//! file, and a restore of another is refused) and `digest` (the name is the whole file's
+//! digest, `Verified::digest`: two files of one length are two names).
 
 use crate::archive::{
     Entry, MAX_CHUNK, PACK_HEAD, decode_chunk, encode_chunk, pack_head, pack_index,
@@ -23,6 +25,10 @@ use std::path::{Path, PathBuf};
 
 /// What a restore leaves in the data directory until all it took is durable.
 pub const RESTORING: &str = "restoring";
+/// What the marker begins with: its version, 2, and the digest it holds after it (`marker`).
+/// Version 1 held the file's size and a CRC-32C of its sealed index, the same for every index:
+/// two backups of one length were one name (audit 2026-12-10). It is refused, not read.
+const MARKER: &str = "icecore-restore 2 blake3 ";
 /// A chunk's batches, about (a chunk holds one batch at least).
 const CHUNK_BYTES: usize = 1 << 20;
 
@@ -163,9 +169,30 @@ async fn write(node: &LocalNode, to: &Path, body_path: &Path, part: &Path) -> Re
     Ok(done)
 }
 
-/// The index of the backup file at `path`, every chunk of it read and checked: refused if any
-/// byte is damaged, or the file is cut short (model rule `verify`).
-pub fn verify(path: &Path) -> Result<Vec<(LogId, Entry)>> {
+/// A backup file read whole and checked (`verify`), for a restore to take from. What `verify`
+/// read is what the restore takes and names its marker by: a caller cannot change it between
+/// them (audit 2026-12-10, follow-up).
+///
+/// ```compile_fail,E0616
+/// let mut v = icecore_node::backup::verify(std::path::Path::new("f")).unwrap();
+/// v.index.clear();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut v = icecore_node::backup::verify(std::path::Path::new("f")).unwrap();
+/// v.digest = blake3::hash(b"another file");
+/// ```
+#[derive(Debug)]
+pub struct Verified {
+    file: File,
+    index: Vec<(LogId, Entry)>,
+    /// BLAKE3 of the whole file, as `verify` read it: a restore's marker names the file by it.
+    digest: blake3::Hash,
+}
+
+/// The backup file at `path`, every chunk of it read and checked: refused if any byte is
+/// damaged, or the file is cut short (model rule `verify`), with its digest (rule `digest`).
+pub fn verify(path: &Path) -> Result<Verified> {
     let whole = || {
         format!(
             "{}: not a whole backup: damaged or cut short",
@@ -173,17 +200,29 @@ pub fn verify(path: &Path) -> Result<Vec<(LogId, Entry)>> {
         )
     };
     let mut f = File::open(path).with_context(|| format!("{}", path.display()))?;
-    let (index, _) = read_index(&mut f).with_context(whole)?;
+    let mut digest = blake3::Hasher::new();
+    std::io::copy(&mut f, &mut digest).with_context(|| format!("{}", path.display()))?;
+    f.seek(SeekFrom::Start(0))?;
+    let index = read_index(&mut f).with_context(whole)?;
     for (log, e) in &index {
         read_chunk(&mut f, log, e).with_context(whole)?;
     }
-    Ok(index)
+    let digest = digest.finalize();
+    Ok(Verified {
+        file: f,
+        index,
+        digest,
+    })
 }
 
-/// The file's index, and its name for a restore's marker: its size and its index's checksum.
-/// (Two files of one name hold the same logs' same chunks: a restore of one after the other
-/// takes each batch again as a duplicate, or refuses other bytes under its identity.)
-fn read_index(f: &mut File) -> Result<(Vec<(LogId, Entry)>, String)> {
+/// What a restore's marker holds for the file of `digest`. (Two files of one name are one
+/// file: a restore of one after the other takes each batch again as a duplicate.)
+fn marker(digest: &blake3::Hash) -> String {
+    format!("{MARKER}{}", digest.to_hex())
+}
+
+/// The file's index.
+fn read_index(f: &mut File) -> Result<Vec<(LogId, Entry)>> {
     let size = f.metadata()?.len();
     let mut head = [0; PACK_HEAD];
     f.read_exact(&mut head)?;
@@ -192,8 +231,7 @@ fn read_index(f: &mut File) -> Result<(Vec<(LogId, Entry)>, String)> {
     let mut b = vec![0; len];
     f.seek(SeekFrom::Start(0))?;
     f.read_exact(&mut b)?;
-    let name = format!("{size} {:08x}", crc32c::crc32c(&b));
-    Ok((pack_index(&b, size)?, name))
+    pack_index(&b, size)
 }
 
 /// The batches of the chunk `e` of `log` in the file.
@@ -211,27 +249,39 @@ fn read_chunk(f: &mut File, log: &LogId, e: &Entry) -> Result<Vec<Batch>> {
     decode_chunk(&b, log, from, to)?.parsed()
 }
 
-/// The backup file `from` (checked whole first: `verify`) restored into `node`, empty or
-/// marked by a restore of the same file that did not finish: each chunk's batches taken under
+/// The backup file `from` (checked whole by `verify`) restored into `node`, empty or marked by
+/// a restore of the same file that did not finish: each chunk's batches taken under
 /// their identity (`LocalNode::take`), each log told where it begins (`LocalNode::begin_at`).
 /// The node is opened by `LocalNode::open_restoring`. `said` hears of each chunk taken (its
 /// number from 1, and of how many); an error from it stops the restore there, as the process
 /// killed (the tests').
 pub async fn restore(
     node: &LocalNode,
-    from: &Path,
+    from: Verified,
     mut said: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Done> {
     let dir = &node.cfg.data_dir;
+    let Verified {
+        file: mut f,
+        index,
+        digest,
+    } = from;
+    let name = marker(&digest);
     let marker = dir.join(RESTORING);
-    let mut f = File::open(from)?;
-    let (index, name) = read_index(&mut f)?;
     // Run: into an empty node, or one marked by a restore of this file (rules `resume`, `named`)
     let had = match std::fs::read_to_string(&marker) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         read => Some(read?),
     };
     if let Some(had) = had {
+        // (a marker of another version: version 1 cannot tell backups of one length apart)
+        ensure!(
+            had.starts_with(MARKER),
+            "{}: the restore that did not finish here was begun by another version of \
+             icecore-node, whose marker ({had:?}) does not say which backup file it was of: empty \
+             the directory, then run the restore again",
+            dir.display()
+        );
         ensure!(
             had == name,
             "{}: the restore that did not finish here was of another backup file (it names \
@@ -402,11 +452,10 @@ mod props {
             rt().block_on(async {
                 let d = tempfile::tempdir().unwrap();
                 let (want, cursor, file, accepted) = backed_up(d.path(), &logs).await;
-                verify(&file).unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 let b = d.path().join("b");
                 let node = open(&b).await;
-                let done = restore(&node, &file, |_, _| Ok(())).await.unwrap();
+                let done = restore(&node, verify(&file).unwrap(), |_, _| Ok(())).await.unwrap();
                 assert_eq!(done.dropped, 0);
                 assert_eq!(held(&node), want);
                 assert_eq!(times(&node), accepted, "each batch's accept time");
@@ -455,11 +504,11 @@ mod props {
             rt().block_on(async {
                 let d = tempfile::tempdir().unwrap();
                 let (want, _, file, _) = backed_up(d.path(), &logs).await;
-                let index = verify(&file).unwrap();
+                let index = verify(&file).unwrap().index;
                 let k = kill.index(index.len()) + 1;
                 let b = d.path().join("b");
                 let node = open(&b).await;
-                let killed = restore(&node, &file, |i, _| {
+                let killed = restore(&node, verify(&file).unwrap(), |i, _| {
                     ensure!(i < k, "killed");
                     Ok(())
                 });
@@ -477,13 +526,13 @@ mod props {
                 assert!(o.append(1, batch("another", 0, b"x")).await.is_success());
                 let other_file = d.path().join("other.backup");
                 backup(&o, &other_file).await.unwrap();
-                let e = restore(&node, &other_file, |_, _| Ok(()));
+                let e = restore(&node, verify(&other_file).unwrap(), |_, _| Ok(()));
                 let e = e.await.unwrap_err().to_string();
                 assert!(e.contains("another backup file"), "{e}");
-                restore(&node, &file, |_, _| Ok(())).await.unwrap();
+                restore(&node, verify(&file).unwrap(), |_, _| Ok(())).await.unwrap();
                 assert_eq!(held(&node), want);
                 // and once finished, the node is not empty, and is refused another
-                let e = restore(&node, &file, |_, _| Ok(())).await.unwrap_err();
+                let e = restore(&node, verify(&file).unwrap(), |_, _| Ok(())).await.unwrap_err();
                 assert!(e.to_string().contains("holds data"), "{e:#}");
                 drop(node);
                 let node = LocalNode::start(cfg(&b)).await.unwrap();
@@ -544,7 +593,7 @@ mod props {
         assert!(node.delete_stream("gone").await.unwrap() > 0);
         let file = d.path().join("f");
         backup(&node, &file).await.unwrap();
-        let streams: Vec<String> = (verify(&file).unwrap().into_iter())
+        let streams: Vec<String> = (verify(&file).unwrap().index.into_iter())
             .map(|(l, _)| l.stream)
             .filter(|s| !s.starts_with("__"))
             .collect();
@@ -564,7 +613,9 @@ mod props {
         let file = d.path().join("f");
         backup(&node, &file).await.unwrap();
         let b = open(&d.path().join("b")).await;
-        restore(&b, &file, |_, _| Ok(())).await.unwrap();
+        restore(&b, verify(&file).unwrap(), |_, _| Ok(()))
+            .await
+            .unwrap();
         drop(b);
         let b = LocalNode::start(cfg(&d.path().join("b"))).await.unwrap();
         assert!(!b.append(1, batch("gone", 1, b"y")).await.is_success());
@@ -617,8 +668,7 @@ mod props {
         let file = d.path().join("f");
         backup(&node, &file).await.unwrap();
         // (marked by a restore of this file that did not finish)
-        let mut ff = File::open(&file).unwrap();
-        let name = read_index(&mut ff).unwrap().1;
+        let name = marker(&verify(&file).unwrap().digest);
         let mark = |n: &LocalNode| {
             let dir = &n.cfg.data_dir;
             let m = (dir.join(RESTORING), name.clone().into_bytes());
@@ -628,13 +678,91 @@ mod props {
         assert!(b.append(1, batch("s", 0, b"one")).await.is_success());
         assert!(b.delete_stream("s").await.unwrap() > 0);
         mark(&b);
-        let done = restore(&b, &file, |_, _| Ok(())).await;
+        let done = restore(&b, verify(&file).unwrap(), |_, _| Ok(())).await;
         assert_eq!(done.unwrap().dropped, 1);
         let c = open(&d.path().join("c")).await;
         assert!(c.append(1, batch("s", 0, b"other")).await.is_success());
         mark(&c);
-        let e = restore(&c, &file, |_, _| Ok(())).await;
+        let e = restore(&c, verify(&file).unwrap(), |_, _| Ok(())).await;
         assert!(e.unwrap_err().to_string().contains("other bytes"));
+    }
+
+    /// Two backup files of the same length: one of streams `aa` and `bb` (payload `x`), the
+    /// other of `streams` (payload `body`), each one batch a stream.
+    async fn two_of_a_length(d: &Path, streams: [&str; 2], body: &[u8]) -> [PathBuf; 2] {
+        let mut files = vec![];
+        for (n, streams, body) in [("one", ["aa", "bb"], &b"hello"[..]), ("two", streams, body)] {
+            let node = open(&d.join(n)).await;
+            for s in streams {
+                assert!(node.append(1, batch(s, 0, body)).await.is_success());
+            }
+            let file = d.join(format!("{n}.backup"));
+            backup(&node, &file).await.unwrap();
+            files.push(file);
+        }
+        let len = |f: &PathBuf| f.metadata().unwrap().len();
+        assert_eq!(
+            len(&files[0]),
+            len(&files[1]),
+            "the premise: files of one length"
+        );
+        files.try_into().unwrap()
+    }
+
+    /// Why: a restore killed and run again with another backup file of the same length (the
+    /// marker named a file by its length and a checksum that is the same for every index,
+    /// audit 2026-12-10) took the other's streams beside what it took of the first, and the
+    /// node served both. Run again with any other file, of other streams or of the same
+    /// streams' other bytes, it is refused (model rule `named`, `digest`) before it takes
+    /// anything; the first file then finishes, and the node holds its streams alone.
+    #[tokio::test]
+    async fn a_restore_run_again_with_another_backup_of_the_same_length_is_refused() {
+        for (streams, body) in [(["cc", "dd"], &b"hello"[..]), (["aa", "bb"], &b"jello"[..])] {
+            let d = tempfile::tempdir().unwrap();
+            let [a, b] = two_of_a_length(d.path(), streams, body).await;
+            let node = open(&d.path().join("restore")).await;
+            let killed = restore(&node, verify(&a).unwrap(), |i, _| {
+                ensure!(i < 1, "killed");
+                Ok(())
+            });
+            assert!(killed.await.is_err());
+            let e = restore(&node, verify(&b).unwrap(), |_, _| Ok(()))
+                .await
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("another backup file"),
+                "{streams:?}: {e:#}"
+            );
+            restore(&node, verify(&a).unwrap(), |_, _| Ok(()))
+                .await
+                .unwrap();
+            let streams: Vec<_> = held(&node).into_keys().map(|l| l.stream).collect();
+            assert_eq!(streams, ["aa", "bb"]);
+            let want = held(&*open(&d.path().join("one")).await);
+            assert_eq!(held(&node), want);
+        }
+    }
+
+    /// Why: a marker of version 1 (a file's size and its index's checksum) cannot say which
+    /// backup the restore it marks was of, and a node marked by one must not take any file.
+    /// It is refused, saying what to do, and the node is left as it was.
+    #[tokio::test]
+    async fn a_restore_into_a_node_marked_by_the_older_marker_is_refused_saying_what_to_do() {
+        let d = tempfile::tempdir().unwrap();
+        let node = open(&d.path().join("a")).await;
+        assert!(node.append(1, batch("s", 0, b"x")).await.is_success());
+        let file = d.path().join("f");
+        backup(&node, &file).await.unwrap();
+        let b = open(&d.path().join("b")).await;
+        let m = (b.cfg.data_dir.join(RESTORING), b"96 4867a8c7".to_vec());
+        crate::node::write_durably(&b.cfg.data_dir, vec![m]).unwrap();
+        let e = restore(&b, verify(&file).unwrap(), |_, _| Ok(())).await;
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.contains("another version") && e.contains("empty the directory"),
+            "{e}"
+        );
+        assert!(held(&b).is_empty());
     }
 
     #[tokio::test]

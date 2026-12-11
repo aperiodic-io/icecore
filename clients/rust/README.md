@@ -218,7 +218,7 @@ Linux host.
 ## Go quickstart
 
 The Go module is published from [aperiodic-io/icecore](https://github.com/aperiodic-io/icecore)
-(its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`):
+(its `clients/go` folder; a release is a tag `clients/go/vX.Y.Z`; Go 1.25 or later):
 
 ```sh
 go get github.com/aperiodic-io/icecore/clients/go

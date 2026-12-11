@@ -234,6 +234,9 @@ impl Node {
                 Ok(c)
             }
             Err(e) => {
+                // (said where it happens: a caller that does not say its error left a peer
+                // marked down with no word of why)
+                tracing::debug!("peer {} unreachable, marked down: {e:#}", p.cfg.id);
                 *p.down_until.lock() = Some(crate::clock::tokio_now() + Duration::from_millis(250));
                 Err(e)
             }

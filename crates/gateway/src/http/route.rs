@@ -21,10 +21,6 @@ pub enum Route {
     Handoff(String),
     /// `POST /v1/streams/<s>/share?ttl_s=`: a read-only link to the stream (`share`).
     Share(String),
-    /// `POST /v1/traces`: OTLP/HTTP spans (`crate::otlp`).
-    Traces,
-    /// `POST /v1/logs`: OTLP/HTTP log records (`crate::otlp`).
-    Logs,
     /// `GET /v1/streams/<s>/digest`: the stream's history as a digest (`chain`).
     Digest(String),
     /// `POST /v1/agui/threads/<t>/events` (`/input`: true): an AG-UI thread's (`agui`).
@@ -91,12 +87,6 @@ pub fn route(method: &Method, path: &str) -> Option<Route> {
     }
     if path == "/v1/usage" {
         return (method == Method::GET).then_some(Route::Usage);
-    }
-    if path == "/v1/traces" {
-        return (method == Method::POST).then_some(Route::Traces);
-    }
-    if path == "/v1/logs" {
-        return (method == Method::POST).then_some(Route::Logs);
     }
     if let Some((thread, input)) = crate::agui::route(path) {
         return match *method {

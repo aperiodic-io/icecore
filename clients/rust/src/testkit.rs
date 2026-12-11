@@ -21,7 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the icecore commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-ba97e82b98c20f42683f7ea3d25a8a7c6cbaae05";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-3473868e1d073020335a1fa0227ef560c09c859f";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;

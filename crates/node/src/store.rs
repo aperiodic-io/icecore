@@ -642,19 +642,9 @@ const ABSORB_SLICE: usize = if cfg!(test) { 3 } else { 4096 };
 
 /// The log's records in the sealed segment at `base` (two index reads; no lock of the store's).
 fn read_run(r: &Reader, id: &LogId, base: Lsn) -> Res<Vec<icecore_storage::Entry>> {
-    read_run_from(r, id, base, 0)
-}
-
-/// Like `read_run`, starting at `from_seq` via binary search inside each key's sorted index run.
-fn read_run_from(
-    r: &Reader,
-    id: &LogId,
-    base: Lsn,
-    from_seq: u64,
-) -> Res<Vec<icecore_storage::Entry>> {
     // a replacement is logged under the log's replacing key (its own run)
-    let mut v = r.by_key_from(base, &encode_log_key(id), from_seq)?;
-    v.extend(r.by_key_from(base, &encode_replacing_key(id), from_seq)?);
+    let mut v = r.by_key(base, &encode_log_key(id))?;
+    v.extend(r.by_key(base, &encode_replacing_key(id))?);
     Ok(v)
 }
 

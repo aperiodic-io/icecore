@@ -1302,7 +1302,7 @@ async fn what_a_node_answers_it_holds_survives_a_crash_during_a_catch_up() {
     let d = tempfile::tempdir().unwrap();
     let hold = Arc::new(std::sync::Mutex::new(()));
     let mut c = community(d.path());
-    c.storage_failpoints.hold_checkpoint = Some(hold.clone());
+    c.hold_checkpoint = Some(hold.clone());
     let node = LocalNode::start(c).await.unwrap();
     let owner = LogId {
         stream: "session".into(),

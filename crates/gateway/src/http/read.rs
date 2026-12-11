@@ -180,6 +180,25 @@ impl Http {
         }
     }
 
+    /// All of `stream` there is, read as `read_as` reads it, `max` bytes a read: what a
+    /// task's fold reads (an A2A task's, an MCP task's). Its events, and the position after.
+    pub(crate) async fn read_whole_as(
+        &self,
+        tenant: &Tenant,
+        stream: &str,
+        max: u32,
+    ) -> Result<(Vec<Event>, String), Refusal> {
+        let (mut out, mut cursor) = (vec![], String::new());
+        loop {
+            let (events, next) = self.read_as(tenant, stream, &cursor, max).await?;
+            if events.is_empty() {
+                return Ok((out, cursor));
+            }
+            out.extend(events);
+            cursor = next;
+        }
+    }
+
     /// Waits for a batch of `stream` past `from`, for `wait` at most (`Waited`). It reads
     /// nothing, so it takes no tenant: its caller has read up to `from` (`read_as`) within the
     /// tenant's scope. `from` is where a reader's reads stand (`Consumer::read_position`):
@@ -197,5 +216,29 @@ impl Http {
             Ok(None) => Waited::NoNode,
             Err(_) => Waited::Nothing,
         }
+    }
+
+    /// A live reader's wait (a tail's, an A2A task stream's, MCP's `wait`) for `stream`'s next
+    /// batch past `from`, `wait` at most: a comment for its client if none came; None: read
+    /// again. `woke`: the last wait ended with a batch, and the read after it found no event
+    /// whole (a chunk of one on its way: a wait from there would end at once, for as long as
+    /// the event is not whole), so this one waits after a pause; one with no node, after a
+    /// longer one (within `wait`).
+    pub(crate) async fn wait_live(
+        &self,
+        stream: &str,
+        from: &Cursor,
+        wait: Duration,
+        woke: &mut bool,
+    ) -> Option<String> {
+        if std::mem::take(woke) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        match self.wait_past(stream, from, wait).await {
+            Waited::More => *woke = true,
+            Waited::NoNode => tokio::time::sleep(wait.min(Duration::from_secs(1))).await,
+            Waited::Nothing => return Some(": nothing new\n\n".into()),
+        }
+        None
     }
 }

@@ -277,6 +277,14 @@ pub struct NodeConfig {
     /// Fault injection for tests.
     #[serde(skip)]
     pub storage_failpoints: icecore_storage::Failpoints,
+    /// For tests: the node's checkpoint (the commit of its summary database) waits for this lock
+    /// first, so a test that holds it holds that commit as a slow disk would.
+    #[serde(skip)]
+    pub hold_checkpoint: Option<Arc<std::sync::Mutex<()>>>,
+    /// For tests: every commit of the control plane's log (`icecore-cluster`'s consensus) waits
+    /// for this lock first, so a test that holds it holds the control plane as a slow disk would.
+    #[serde(skip)]
+    pub hold_control_commit: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -486,6 +494,8 @@ impl NodeConfig {
             export: None,
             entitlement: None,
             storage_failpoints: Default::default(),
+            hold_checkpoint: None,
+            hold_control_commit: None,
         }
     }
 
@@ -588,6 +598,14 @@ impl NodeConfig {
         }
     }
 
+    /// The WAL's commit delay (`commit_delay_us`, `commit_siblings`).
+    pub fn commit_delay(&self) -> crate::wal::Delay {
+        crate::wal::Delay {
+            wait: Duration::from_micros(self.commit_delay_us),
+            siblings: self.commit_siblings,
+        }
+    }
+
     pub fn storage(&self) -> icecore_storage::Config {
         let mut c = icecore_storage::Config::new(self.data_dir.join("log"));
         c.segment_size = self.segment_size;
@@ -595,7 +613,6 @@ impl NodeConfig {
         c.flush_delay_ms = self.flush_delay_ms;
         c.flush_bytes = self.flush_bytes;
         c.fallocate_spares = self.fallocate_spares.unwrap_or(self.flush_delay_ms > 0);
-        (c.commit_delay_us, c.commit_siblings) = (self.commit_delay_us, self.commit_siblings);
         c.failpoints = self.storage_failpoints.clone();
         c
     }

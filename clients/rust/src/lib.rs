@@ -953,7 +953,7 @@ impl Client {
     /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
     /// number as a consumer yields it. `None`: retention took the event, or the start of the
     /// arena it is stored against. An event over about 16 MiB, or one whose arena is over
-    /// `extents::REBUILD_BYTES`, is refused: read it with a consumer.
+    /// `extents::REBUILD_BYTES` stored or rebuilt, is refused: read it with a consumer.
     pub async fn event(
         &self,
         stream: &str,
@@ -1664,9 +1664,9 @@ impl Producer {
 
     /// Puts the first `n` buffered events, `raw` bytes as `push` counts them, carrying dedup
     /// ids `ids`, in the batch held while `COALESCE_AT` appends are unanswered, and whether it
-    /// did: they join it while their sequences follow its own and it stays within the batch
-    /// limits; otherwise they start a new one, and the one held before, full or of an older
-    /// epoch, goes now. Joined or not, a batch sent is never changed, so a retry is its very
+    /// did: they join it while their sequences follow its own, their codec is its own and it
+    /// stays within the batch limits; otherwise they start a new one, and the one held before,
+    /// full, of an older epoch or of another codec, goes now. Joined or not, a batch sent is never changed, so a retry is its very
     /// bytes. Each flush keeps its own place in flight, told oldest first: the first of a
     /// batch held waits for its outcome, and each that joined it (a rider) is told only past
     /// that one: acked with it, or past its refusal as the younger of its epoch are
@@ -1676,6 +1676,16 @@ impl Producer {
         let mut g = self.gate.lock().expect("the gate");
         if g.busy < COALESCE_AT {
             return false; // (none is held below COALESCE_AT: the answer that drops below sends it)
+        }
+        // (one the encoder may refuse goes as a batch alone, after the one held: its error its
+        // own, and the batch held within the limits, its launch never refused)
+        let events = &self.events[..n];
+        if n > MAX_BATCH_EVENTS
+            || raw > MAX_BATCH_BYTES
+            || events.iter().any(|e| e.1.len() > proto::MAX_KEY)
+        {
+            g.launch();
+            return false;
         }
         let mut f = Flight {
             ids: ids.to_vec(),
@@ -1688,6 +1698,7 @@ impl Producer {
         };
         let joins = g.held.as_mut().filter(|h| {
             h.log == self.log
+                && h.codec == self.compress
                 && h.first + h.events.len() as u64 == self.next_seq
                 && h.events.len() + n <= MAX_BATCH_EVENTS
                 && h.bytes + raw <= MAX_BATCH_BYTES
@@ -5186,7 +5197,7 @@ mod model_window {
                         .unwrap()
                         .len();
                     let raw = 14 + size;
-                    let holds = busy >= 8 && batches < 128 && bytes + raw <= 8 << 20;
+                    let holds = busy >= COALESCE_AT && batches < 128 && bytes + raw <= 8 << 20;
                     let joins = holds && held && held_events < 4096 && held_bytes + raw <= 1 << 20;
                     let goes = holds || n == 0 || (batches < 128 && bytes + len <= 8 << 20);
                     // (one that goes has all the time it takes; one that waits waits for good)
@@ -5323,6 +5334,94 @@ mod model_coalesce {
             p.sync().await.unwrap();
         }
         assert_eq!(counts(&sent), vec![1, 49, 1, 49]);
+    }
+
+    /// Each event sent, by its sequence: payload and the magic of its batch.
+    fn by_seq(sent: &Mutex<Vec<Bytes>>) -> BTreeMap<u64, (Vec<u8>, Vec<u8>)> {
+        let mut got = BTreeMap::new();
+        for b in sent.lock().unwrap().iter() {
+            let batch = Batch::parse(b.clone()).unwrap();
+            for (i, e) in batch.events().enumerate() {
+                let seq = batch.id.first_seq + i as u64;
+                got.insert(seq, (e.payload.to_vec(), b[..4].to_vec()));
+            }
+        }
+        got
+    }
+
+    /// Why: an invalid write (a compaction key past 1,024 bytes) joined the batch held, whose
+    /// encoder then refused the whole of it at its launch: a valid flush before it, already
+    /// told Ok, was never sent and its outcome reported unknown, and the invalid flush was told
+    /// Ok (codebase audit 2026-12-10, High). The invalid flush gets its own error, sent at once
+    /// or held, and the valid one before it reaches the node.
+    #[tokio::test]
+    async fn an_invalid_flush_gets_its_own_error_and_the_valid_one_before_it_is_sent() {
+        // (each past one of the encoder's limits: a key, a batch's bytes, its events)
+        let invalid: [&dyn Fn(&mut Producer); 3] = [
+            &|p| p.put(0, &[7; proto::MAX_KEY + 1], b"invalid"),
+            &|p| p.send(0, b"", &vec![7; proto::MAX_BATCH_BYTES]),
+            &|p| (0..=proto::MAX_EVENTS_PER_BATCH).for_each(|_| p.send(0, b"", b"")),
+        ];
+        for (held, invalid) in [false, true]
+            .into_iter()
+            .flat_map(|h| invalid.map(|i| (h, i)))
+        {
+            let (mut p, sent) = timed(move |i| match held && i == 0 {
+                true => Duration::from_millis(200), // (the append outstanding)
+                false => Duration::ZERO,
+            });
+            p.set_compression(false); // (a batch's bytes are its payloads')
+            if held {
+                p.send(0, b"", b"open");
+                p.flush().await.unwrap();
+            }
+            p.send(0, b"", b"valid");
+            p.flush().await.unwrap();
+            if !held {
+                p.take_oldest().await.unwrap();
+                while p.gate.lock().unwrap().busy > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            invalid(&mut p);
+            assert!(
+                p.flush().await.is_err(),
+                "held {held}: an invalid flush taken"
+            );
+            while !p.in_flight.is_empty() {
+                p.take_oldest().await.unwrap();
+            }
+            let got: Vec<_> = by_seq(&sent).into_values().map(|e| e.0).collect();
+            let want: &[&[u8]] = match held {
+                true => &[b"open", b"valid"],
+                false => &[b"valid"],
+            };
+            assert_eq!(got, want, "held {held}");
+        }
+    }
+
+    /// Why: the batch held took every flush that followed it, whatever the codec, so one
+    /// flushed after `set_batch_codec` went in the codec before it (codebase audit 2026-12-10,
+    /// Low). A flush whose codec differs starts a batch of its own.
+    #[tokio::test]
+    async fn a_flush_after_the_codec_changes_goes_in_its_codec() {
+        let (mut p, sent) = timed(|i| match i {
+            0 => Duration::from_millis(200), // (the append outstanding)
+            _ => Duration::ZERO,
+        });
+        p.set_compression(false);
+        for z in [false, false, true] {
+            match z {
+                true => p.set_batch_codec(BatchCodec::Zstd),
+                false => p.set_compression(false),
+            }
+            p.send(0, b"", b"tick");
+            p.flush().await.unwrap();
+        }
+        p.sync().await.unwrap();
+        let magics: Vec<_> = by_seq(&sent).into_values().map(|e| e.1).collect();
+        let (plain, zstd) = (proto::BATCH_MAGIC, proto::BATCH_MAGIC_ZSTD);
+        assert_eq!(magics, [&plain[..], plain, zstd]);
     }
 
     /// The events of each batch sent, in the order sent.

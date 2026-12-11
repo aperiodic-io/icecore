@@ -448,15 +448,8 @@ impl Http {
 
     /// Task `stream`'s records, as a reader of the tenant's reads them.
     async fn task_records(&self, tenant: &Tenant, stream: &str) -> Result<Vec<Vec<u8>>, Refusal> {
-        let (mut out, mut cursor) = (vec![], String::new());
-        loop {
-            let (events, next) = self.read_as(tenant, stream, &cursor, RECORDS_BYTES).await?;
-            if events.is_empty() {
-                return Ok(out);
-            }
-            out.extend(events.into_iter().map(|e| e.payload.to_vec()));
-            cursor = next;
-        }
+        let (events, _) = self.read_whole_as(tenant, stream, RECORDS_BYTES).await?;
+        Ok(events.into_iter().map(|e| e.payload.to_vec()).collect())
     }
 }
 

@@ -16,8 +16,10 @@ use std::collections::HashMap;
 /// is there, so several going back at once exceed this).
 pub const READER_BYTES: usize = 256 << 20;
 
-/// A node rebuilds at most this many stored bytes for one event (`rebuild`): an arena larger
-/// than this is read with the SDK, which keeps it.
+/// A node rebuilds at most this many stored bytes for one event (`rebuild`), and decodes at
+/// most this many: an arena larger than this is read with the SDK, which keeps it. (A writer
+/// with the default `Extents` stays under it: its chain ends past 32 MiB, and a node serves no
+/// event over about 16 MiB.)
 pub const REBUILD_BYTES: usize = 64 << 20;
 
 /// Where the arena of the event that starts at `seq` starts, from the event as it is stored
@@ -38,13 +40,16 @@ pub fn arena_start(first_chunk: &Event) -> Result<Option<u64>> {
 /// `base` on (where its arena starts: `arena_start`), in the order given. `None`: the events
 /// are not all there (one is missing between `base` and the event's last chunk, or the first
 /// is not a reset): the ExtentsRead model in crates/models/src/extents.rs, `Whole`. An error: the events are there and
-/// are not an extents log's, or are over `REBUILD_BYTES`.
+/// are not an extents log's, or are over `REBUILD_BYTES`, stored or decoded (each event's
+/// frame says its length, which is checked before it is decoded: a few bytes of a frame say
+/// 128 KiB of zeros).
 pub fn rebuild(
     events: impl IntoIterator<Item = Event>,
     base: u64,
     seq: u64,
 ) -> Result<Option<Vec<u8>>> {
     let (mut asm, mut dec, mut next, mut read) = (Assembly::default(), None, base, 0usize);
+    let mut decoded = 0usize;
     for e in events {
         if e.seq != next {
             return Ok(None);
@@ -61,6 +66,11 @@ pub fn rebuild(
         let Some(dec) = dec.as_mut().filter(|_| e.seq - base == back) else {
             return Ok(None);
         };
+        decoded += frame(body).map_err(anyhow::Error::msg)?;
+        ensure!(
+            decoded <= REBUILD_BYTES,
+            "an arena that rebuilds to over {REBUILD_BYTES} bytes"
+        );
         let event = dec.decode(body)?;
         if e.seq >= seq {
             // (past it: `seq` is inside an event, not the start of one)
@@ -527,6 +537,29 @@ mod model {
         let huge = event(0, vec![0; REBUILD_BYTES + 1]);
         let e = rebuild([huge], 0, 0).unwrap_err().to_string();
         assert!(e.contains("an arena over"), "{e}");
+        // an arena of a few KiB as stored that rebuilds to more than that bound (a block of
+        // zeros is 4 bytes of a frame): refused before the event past it is decoded, whatever
+        // a writer stored. One that rebuilds to the bound exactly is rebuilt
+        let mut enc = Encoder::new(Extents {
+            reset_events: 100,
+            arena_bytes: usize::MAX,
+        });
+        let zeros = vec![0; REBUILD_BYTES / 4];
+        let bomb: Vec<Event> = (0..5)
+            .map(|seq| {
+                let stored = enc.encode(seq, &zeros).unwrap();
+                let chunks: Vec<_> = crate::chunks::chunks(&stored, 1 << 20).collect();
+                let [chunk] = &chunks[..] else {
+                    panic!("one chunk")
+                };
+                event(seq, chunk.to_vec())
+            })
+            .collect();
+        assert!(bomb.iter().map(|e| e.payload.len()).sum::<usize>() < 64 << 10);
+        let fourth = rebuild(bomb[..4].to_vec(), 0, 3).unwrap();
+        assert!(fourth == Some(zeros), "the fourth event, rebuilt");
+        let e = rebuild(bomb, 0, 4).unwrap_err().to_string();
+        assert!(e.contains("rebuilds to over"), "{e}");
         assert!(
             rebuild([event(0, vec![0, 9, 9])], 0, 0).is_err(),
             "another version"

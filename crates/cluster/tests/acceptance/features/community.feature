@@ -95,6 +95,32 @@ Feature: The Community edition is one node that keeps one copy
     Then every acknowledged batch is readable from node 0
     And node 0 holds exactly the writer's acknowledged batches
 
+  # (audit 2026-12-10: the marker named a file by its length, and a checksum the same for every
+  # index, and this restore took both files' streams)
+  Scenario: A restore killed in the middle and run again with another backup file of the same length is refused, and finishes with its own file's streams alone
+    Given a 1-node cluster with 1 MiB segments
+    When a writer appends 1 batches of 100 bytes to stream "a1" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "a2" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "a3" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "a4" with 1 copy
+    And node 0 is stopped
+    And the operator backs up node 0 to "a.backup"
+    And node 0's data directory is wiped
+    And node 0 is started
+    And a writer appends 1 batches of 100 bytes to stream "b1" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "b2" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "b3" with 1 copy
+    And a writer appends 1 batches of 100 bytes to stream "b4" with 1 copy
+    And node 0 is stopped
+    And the operator backs up node 0 to "b.backup"
+    Then the backup files "a.backup" and "b.backup" are of one length
+    When node 0's data directory is wiped
+    And the operator's restore of node 0 from "a.backup" is killed after its first chunk
+    Then the operator restoring node 0 from "b.backup" is refused, saying "another backup file"
+    When the operator restores node 0 from "a.backup"
+    And node 0 is started
+    Then node 0 holds exactly the streams "a1, a2, a3, a4"
+
   Scenario Outline: A backup file <how> is refused, and the node is left empty
     Given a 1-node cluster with 1 MiB segments
     When a writer appends 300 batches of 4000 bytes with 1 copy

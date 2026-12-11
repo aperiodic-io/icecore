@@ -176,6 +176,18 @@ Feature: Tenants and their keys are the cluster's own state
     Then key "k1" is refused a commit of stream "acme/s" under group "g3" through node 0, told "holds 2 of 2 reader groups"
     When key "k1" commits a position of stream "acme/s" under group "g1" through node 0
 
+  Scenario: A tenant at its quota of stored bytes commits no position through the service's gateway
+    A commit is a record on every node of its stream: the gateway admits it as it admits an
+    append, through its SDK door as through HTTP.
+    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    And the service's gateway with no tenant's token of its own
+    When the operator creates tenant "acme" and issues it key "k1"
+    Then key "k1" appends 2 batches to stream "acme/s" and reads them from every node
+    When key "k1" commits a position of stream "acme/s" under group "g1" through the service's gateway
+    And the operator lets tenant "acme" store 100 bytes
+    Then the service's gateway answers 507 to an event posted to stream "acme/s" with key "k1" within 30 seconds
+    And key "k1" is refused a commit of stream "acme/s" under group "g1" through the service's gateway, told "bytes: delete streams"
+
   Scenario: A node whose control-plane directory is lost under writes rejoins as a learner, and no tenant or key is lost
     Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
     When the operator creates tenant "acme" and issues it key "k1"
@@ -198,3 +210,26 @@ Feature: Tenants and their keys are the cluster's own state
     When node 0 is stopped
     And node 0's config has the control plane's elections at 200 to 400 ms
     Then node 0 refuses to start, saying "control_election_ms"
+
+  # A node's part of the control plane is its log on its disk (control/state.redb). redb
+  # latches a failed fsync and the library retries nothing: the node's part stops for good,
+  # and the others go on without it. The node says so and is not ready; its copy of the
+  # tenants and keys goes past its lease, so it takes no key, as a node cut off takes none,
+  # and it still holds and serves the cluster's own appends. A restart takes its part again.
+  Scenario: A node whose control plane's fsync fails stops its part, says so, and takes no key
+    Given a filesystem that can fail an fsync
+    And a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
+    When the operator creates tenant "acme" and issues it key "k1"
+    And node 2's fsync of state.redb fails
+    And the operator creates tenant "beta" and issues it key "k2"
+    Then within 30 seconds the metrics of node 2 say its control plane stopped
+    And node 2's /health answers 503 "control plane stopped" and its /live 200
+    And key "k1" is refused by node 2 within 30 seconds
+    When a writer appends 20 batches of 4000 bytes with 3 copies
+    Then every acknowledged batch is held by all 3 nodes
+    When node 2's fsync works again
+    And node 2 is killed
+    And node 2 is started
+    Then within 30 seconds the metrics of node 2 say its control plane runs
+    And node 2's /health answers 200 "ok" and its /live 200
+    And key "k2" appends 5 batches to stream "beta/session-1" and reads them from every node

@@ -20,6 +20,15 @@ fn config(dir: &std::path::Path) -> NodeConfig {
     c
 }
 
+/// Changes stream `stream`'s snapshot as the node's streams database holds it (streams.redb
+/// 12), as a disk's damage would.
+fn damage(dir: &std::path::Path, stream: &str, f: impl FnOnce(&mut Vec<u8>)) {
+    let db = icecore_node::summary::Db::open(&dir.join("streams.redb"), 1 << 20).unwrap();
+    let mut b = db.snapshot(stream).unwrap().expect("its snapshot");
+    f(&mut b);
+    db.set_snapshots(&[(stream.to_string(), b)]).unwrap();
+}
+
 async fn put(node: &Arc<Node>, stream: &str, seq: u64, kvs: &[(&str, &str)]) {
     let log = LogId {
         stream: stream.into(),
@@ -109,16 +118,10 @@ async fn a_damaged_snapshot_is_refused_loudly() {
         put(&node, "state", 0, &[("k1", "v1")]).await;
         node.local.apply_retention().await.unwrap();
     }
-    let snap = std::fs::read_dir(d.path().join("compact"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let mut b = std::fs::read(&snap).unwrap();
-    let n = b.len();
-    b[n / 2] ^= 1;
-    std::fs::write(&snap, &b).unwrap();
+    damage(d.path(), "state", |b| {
+        let n = b.len();
+        b[n / 2] ^= 1;
+    });
     let e = Node::open(config(d.path()))
         .await
         .err()
@@ -135,20 +138,14 @@ async fn a_snapshot_of_an_unknown_version_is_refused_even_with_a_valid_checksum(
         put(&node, "state", 0, &[("k1", "v1")]).await;
         node.local.apply_retention().await.unwrap();
     }
-    let snap = std::fs::read_dir(d.path().join("compact"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
     // a future format: other magic, consistent checksum. Reading it as this one would
     // serve made-up keys, so it must be refused, not trusted for its CRC
-    let mut b = std::fs::read(&snap).unwrap();
-    let n = b.len() - 4;
-    b[3] = b'9';
-    let c = crc32c::crc32c(&b[..n]);
-    b[n..].copy_from_slice(&c.to_le_bytes());
-    std::fs::write(&snap, &b).unwrap();
+    damage(d.path(), "state", |b| {
+        let n = b.len() - 4;
+        b[3] = b'9';
+        let c = crc32c::crc32c(&b[..n]);
+        b[n..].copy_from_slice(&c.to_le_bytes());
+    });
     let e = Node::open(config(d.path()))
         .await
         .err()
@@ -166,14 +163,13 @@ async fn a_snapshot_that_cannot_be_read_stops_the_node() {
         put(&node, "state", 0, &[("k1", "v1")]).await;
         node.local.apply_retention().await.unwrap();
     }
-    let snap = std::fs::read_dir(d.path().join("compact"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    std::fs::remove_file(&snap).unwrap();
-    std::fs::create_dir(&snap).unwrap(); // reading it fails, but not with NotFound
+    // (the file a node before streams.redb 12 kept it in, carried in at the start: one that
+    // does not read is refused, and the node does not start without it)
+    let snap = d
+        .path()
+        .join("compact")
+        .join(format!("{}.snap", "7374617465")); // "state"
+    std::fs::create_dir_all(&snap).unwrap(); // reading it fails, but not with NotFound
     assert!(
         Node::open(config(d.path())).await.is_err(),
         "must not start without its snapshot"

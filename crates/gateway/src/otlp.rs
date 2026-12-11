@@ -1346,6 +1346,44 @@ use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
 use std::sync::Arc;
 
+/// OTLP/HTTP (`POST /v1/traces`, `/v1/logs`) as a product of the door: the spans it stored
+/// lately, and is storing, a tenant.
+pub struct Otlp {
+    pub(crate) spans: parking_lot::Mutex<Spans>,
+}
+
+impl Default for Otlp {
+    fn default() -> Self {
+        let spans = parking_lot::Mutex::new(Spans::new(SEEN));
+        Otlp { spans }
+    }
+}
+
+impl crate::http::Adapter for Otlp {
+    fn take(
+        &self,
+        door: &Arc<Http>,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> Result<crate::http::Answer, hyper::Request<hyper::body::Incoming>> {
+        let path = req.uri().path();
+        let spans = path == "/v1/traces";
+        if req.method() != hyper::Method::POST || !(spans || path == "/v1/logs") {
+            return Err(req);
+        }
+        let door = door.clone();
+        Ok(Box::pin(async move {
+            if crate::http::names_a_share(&req) {
+                return refuse(StatusCode::FORBIDDEN, crate::http::SHARE_ONLY_READS);
+            }
+            let tenant = door.tenant(&req).await?;
+            match spans {
+                true => post::<Span>(&door, tenant, req).await,
+                false => post::<Log>(&door, tenant, req).await,
+            }
+        }))
+    }
+}
+
 /// `POST /v1/traces` (`R`: `Span`) or `/v1/logs` (`Log`) from `tenant`. A refusal is a
 /// `google.rpc.Status` for a protobuf request (its code, 1, and message, 2), the door's
 /// `{error, code}` for a JSON one.
@@ -1535,7 +1573,8 @@ async fn store<R: Record>(
         }
         let body = serde_json::to_vec(&s.json()).expect("JSON");
         let key = s.digest(&stream, &body);
-        let begun = door.spans.lock().of(prefix).begin(key);
+        let spans = &door.part::<Otlp>().spans;
+        let begun = spans.lock().of(prefix).begin(key);
         let mut storing = match begun {
             Begin::Stored => continue,
             Begin::Storing => {
@@ -1543,7 +1582,7 @@ async fn store<R: Record>(
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
             }
             Begin::New => Storing {
-                spans: &door.spans,
+                spans,
                 tenant: prefix,
                 key,
                 ok: false,
@@ -3639,10 +3678,13 @@ mod model {
         // a retry while its first try is storing: told to come back, and the span is stored
         // by that first try alone
         let key = e.digest("acme/c-1", &[]);
-        assert_eq!(door.spans.lock().of("acme/").begin(key), Begin::New);
+        assert_eq!(
+            door.part::<Otlp>().spans.lock().of("acme/").begin(key),
+            Begin::New
+        );
         let (status, _) = post(at, "acme", PB, &protobuf(std::slice::from_ref(&e))).await;
         assert_eq!(status, 503);
-        door.spans.lock().of("acme/").end(key, false);
+        door.part::<Otlp>().spans.lock().of("acme/").end(key, false);
         let sent = protobuf(std::slice::from_ref(&e));
         assert_eq!(post(at, "acme", PB, &sent).await, (200, vec![]));
         assert_eq!(events(at, "acme/c-1").await.len(), 4);

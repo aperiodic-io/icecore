@@ -304,7 +304,7 @@ impl LocalNode {
         rec.phase("log segments", "segments", 0);
         let mut storage = cfg.storage();
         storage.progress = rec.steps.clone();
-        let wal = open_wal(storage, WAL_PATIENCE).await?;
+        let wal = open_wal(storage, cfg.commit_delay(), WAL_PATIENCE).await?;
         rec.phase("streams database", "databases", 1);
         let mut dedup = cfg
             .dedup_window_ms
@@ -314,22 +314,6 @@ impl LocalNode {
         let since = cfg
             .dedup_window_ms
             .map(|w| (now_s() * 1000).saturating_sub(w));
-        // compacted streams: their snapshots, then whatever the log holds that is newer
-        let mut compact: HashMap<String, Compact> = HashMap::new();
-        let compacted = cfg
-            .streams
-            .iter()
-            .filter(|(_, s)| s.compacted)
-            .map(|(n, _)| n.as_str());
-        for name in compacted.chain([POSITIONS]) {
-            let p = snapshot_path(&cfg.data_dir, name);
-            let m = match std::fs::read(&p) {
-                Ok(b) => decode_snapshot(&b).with_context(|| format!("{}", p.display()))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Compacted::new(),
-                Err(e) => return Err(e.into()),
-            };
-            compact.insert(name.to_string(), Compact::new(m));
-        }
         // the store: back to its checkpoint, then the log past it (dormant streams stay on disk)
         let db = crate::summary::Db::open(
             &cfg.data_dir.join("streams.redb"),
@@ -345,6 +329,31 @@ impl LocalNode {
             cfg.data_dir.join("streams.redb").display()
         );
         let rebuilt = db.checkpoint().map_err(anyhow::Error::msg)?.is_none();
+        // compacted streams: their snapshots, then whatever the log holds that is newer
+        let compacted = cfg
+            .streams
+            .iter()
+            .filter(|(_, s)| s.compacted)
+            .map(|(n, _)| n.as_str());
+        let mut compact: HashMap<String, Compact> =
+            load_snapshots(&db, &cfg.data_dir, compacted.chain([POSITIONS]))?
+                .into_iter()
+                .map(|(n, m)| (n, Compact::new(m)))
+                .collect();
+        // (a streams database rebuilt from a log retention cut, a compacted stream's snapshot
+        // not in it: the values of the keys retention dropped were in the one removed or lost,
+        // streams.redb 12 on)
+        if rebuilt && wal.reader.first_lsn() > 0 {
+            for (name, _) in cfg.streams.iter().filter(|(_, s)| s.compacted) {
+                ensure!(
+                    db.snapshot(name)?.is_some(),
+                    "{}: rebuilt from a log retention cut, without compacted stream {name:?}'s \
+                     snapshot, which held the newest values of the keys it dropped; restore it, \
+                     or replace the node empty (the design notes)",
+                    cfg.data_dir.join("streams.redb").display(),
+                );
+            }
+        }
         let store = Arc::new(Store::open_with(wal.reader.clone(), db, &rec)?);
         // the streams' retention floors of a node before the streams database: no release
         // kept since writes the file, and a rebuild without it would bring back what they forgot

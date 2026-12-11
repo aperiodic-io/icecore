@@ -116,10 +116,7 @@ impl LocalNode {
             true => Ok(()),
             false => self.wal.sync().await.map(|_| ()),
         };
-        let (store, hold) = (
-            self.store.clone(),
-            self.cfg.storage_failpoints.hold_checkpoint.clone(),
-        );
+        let (store, hold) = (self.store.clone(), self.cfg.hold_checkpoint.clone());
         blocking(move || {
             let _held = hold.as_ref().map(|h| h.lock());
             store.end_checkpoint(p, synced)

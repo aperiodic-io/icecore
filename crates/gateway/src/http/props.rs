@@ -273,8 +273,6 @@ proptest! {
             }
             Some(Route::List) => prop_assert_eq!(path, "/v1/streams"),
             Some(Route::Usage) => prop_assert_eq!(path, "/v1/usage"),
-            Some(Route::Traces) => prop_assert!(path == "/v1/traces" && m == 1),
-            Some(Route::Logs) => prop_assert!(path == "/v1/logs" && m == 1),
             Some(Route::AguiPost(t, input) | Route::AguiTail(t, input)) => {
                 prop_assert!(crate::agui::thread_ok(&t) && m < 2);
                 prop_assert_eq!(crate::agui::route(&path), Some((t, input)));

@@ -4134,6 +4134,10 @@ mod model_export {
         c.segment_size = 16 << 10;
         let x = serde_json::json!({
             "url": format!("file://{}", table.display()),
+            // (what the model checks is what a pass writes, not its deadline: under `cargo
+            // test` the binary's tests share `obj::BACKGROUND`, whose wait counts toward it, and
+            // a loaded runner held a pass past 10 s, an earlier change/#854; only a hang lasts two minutes)
+            "timeout_ms": 120_000,
             "max_delay_ms": 0,
             "dedup_window_ms": 3_600_000,
             "compact_grace_ms": 0,
@@ -6164,7 +6168,8 @@ mod model_export {
             extents: true,
             ..Default::default()
         };
-        let more = serde_json::json!({ "kind": "otel_traces", "compact_files": 2, "checkpoint_interval": 2, "compact_grace_ms": 0 });
+        // (`timeout_ms`: as the export model's `config`)
+        let more = serde_json::json!({ "kind": "otel_traces", "compact_files": 2, "checkpoint_interval": 2, "compact_grace_ms": 0, "timeout_ms": 120_000 });
         open_with(data, table, None, &[("acme/*", class)], more).await
     }
 

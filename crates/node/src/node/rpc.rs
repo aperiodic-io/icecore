@@ -702,7 +702,8 @@ impl LocalNode {
             ensure!(
                 n > 0 || !self.ext().is_some_and(|x| x.unsettled(stream)),
                 "this node says nothing more of stream {stream:?}: it is new to it since it last \
-                 settled, or has heard no peer since it started"
+                 settled, has heard no peer since it started, or goes by its config's list of \
+                 nodes and has not heard a majority of that list go by it"
             );
             self.count(stream, |c| c.read_bytes += read as u64);
             return Ok(Frame::new(kind, id, body));

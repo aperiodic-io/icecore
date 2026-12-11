@@ -42,7 +42,7 @@ fn each_tenant_of_the_door_takes_its_own_limiter_whatever_the_order_of_the_share
     let client = Client::connect(&["tcp://127.0.0.1:1"], "nodes").unwrap();
     let counted = Counted::new();
     let share = Shared::new(client, "nodes", &reversed, counted.clone()).unwrap();
-    let door = Http::open_with(&cfg, share).unwrap();
+    let door = Http::open_with(&cfg, share, crate::PRODUCTS).unwrap();
     for t in &door.tenants {
         let key = counted.rate_of(&t.held).expect("a rate");
         assert_eq!(key, icecore_node::node::rate_key(&t.cfg.token));
@@ -87,7 +87,7 @@ pub(crate) fn open_counted(cfg: &Config) -> Result<(Arc<Http>, Arc<Counted>)> {
     let counted = Counted::new();
     let admit = counted.clone();
     let shared = Shared::open(cfg, move |_| admit as Arc<dyn admit::Admit>)?;
-    Ok((Http::open_with(cfg, shared)?, counted))
+    Ok((Http::open_with(cfg, shared, crate::PRODUCTS)?, counted))
 }
 
 /// `open_counted`'s door.
@@ -98,7 +98,7 @@ pub(crate) fn open(cfg: &Config) -> Result<Arc<Http>> {
 /// A door no node can say anything of a key to (`Counted::unsaid`): as with no node up.
 fn open_unsaid(cfg: &Config) -> Arc<Http> {
     let admit = |_: &Client| Counted::unsaid() as Arc<dyn admit::Admit>;
-    Http::open_with(cfg, Shared::open(cfg, admit).unwrap()).unwrap()
+    Http::open_with(cfg, Shared::open(cfg, admit).unwrap(), crate::PRODUCTS).unwrap()
 }
 
 /// As `door_to`, with the door's tenancy, which counts what each tenant used.
@@ -1012,7 +1012,15 @@ async fn a_writer_lets_go_when_idle_and_the_writers_are_held_to_their_limits() {
         g.held.fetch_add(bytes, Ordering::Relaxed);
         g.bytes += bytes;
     };
-    let bytes = |name: &str| door.writers.lock()[name].try_lock().unwrap().bytes;
+    let bytes = |name: &str| {
+        door.writers
+            .lock()
+            .peek(name)
+            .unwrap()
+            .try_lock()
+            .unwrap()
+            .bytes
+    };
     holds("acme/a", 4);
     tokio::time::sleep(idle - Duration::from_millis(1)).await;
     assert_eq!(bytes("acme/a"), 4, "in use");
@@ -1022,7 +1030,7 @@ async fn a_writer_lets_go_when_idle_and_the_writers_are_held_to_their_limits() {
     holds("acme/b", 0);
     assert_eq!(door.writers.lock().len(), 2);
     holds("acme/c", 0);
-    assert!(!door.writers.lock().contains_key("acme/a"));
+    assert!(!door.writers.lock().contains("acme/a"));
     // every writer busy: no third, and none put out (one more a stream)
     let (b, c) = (
         door.writer("acme/b").unwrap(),
@@ -3438,4 +3446,80 @@ async fn a_digest_reads_a_bounded_prefix_and_holds_a_tail_s_place() {
     let (_held, _) = tail(at, ": nothing new\n\n", 1).await;
     let (status, why) = ask(at, "GET", "/v1/streams/acme/d/digest", "acme", b"").await;
     assert_eq!(status, 503, "{why}");
+}
+
+/// Why: a tenant is billed a request for each one it makes, whichever product it reaches
+/// (the streams, Durable Streams, MCP, A2A, the LLM proxy), and one alone: metered where
+/// the request's tenant is found. A request no tenant makes is metered to none.
+#[tokio::test]
+async fn each_request_is_metered_once_to_its_tenant_whatever_it_reaches() {
+    let (_door, at, counted) = door_counted("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+    let requests = || counted.used("acme/", Use::Requests);
+    let mcp = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let asks: [(&str, &str, &str, &[u8]); 5] = [
+        ("GET", "/v1/streams/acme%2Fs/events", "", b""),
+        ("GET", "/v1/stream/acme/d", "", b""),
+        ("POST", "/mcp", "content-type: application/json\r\n", mcp),
+        ("POST", "/a2a/acme/agent", "", b"{}"),
+        (
+            "POST",
+            "/v1/proxy/none/v1/messages",
+            "icecore-key: acme\r\n",
+            b"{}",
+        ),
+    ];
+    for (method, path, more, body) in asks {
+        let before = requests();
+        ask_with(at, method, path, "acme", more, body).await;
+        assert_eq!(requests(), before + 1, "{method} {path}");
+    }
+    let before = requests();
+    ask_with(at, "GET", "/v1/stream/acme/d", "nobody", "", b"").await;
+    assert_eq!(requests(), before, "no tenant's");
+}
+
+/// Why: the door asks its products in one order (`crate::PRODUCTS`, `Http::serve`), and each
+/// keeps the checks it makes before a token's: `/health`, `/ui` and a preflight need none;
+/// MCP refuses a foreign `Origin` (a page's, DNS rebinding) and a method other than POST
+/// before it looks at one; the proxy's token is `Icecore-Key`; a path no product takes is the
+/// door's own, and one the door has no route for is 404 whoever asks.
+#[tokio::test]
+async fn the_door_asks_its_products_in_order_each_with_its_own_checks_first() {
+    let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+    let mcp = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let asks = [
+        ("GET", "/health", "", "", 200, ""),
+        ("GET", "/ui", "", "", 200, ""),
+        (
+            "POST",
+            "/mcp",
+            "origin: https://evil.example\r\n",
+            mcp,
+            403,
+            "origin",
+        ),
+        ("GET", "/mcp", "", "", 405, "POST only"),
+        ("POST", "/mcp", "", mcp, 401, "token"),
+        ("GET", "/v1/stream/acme/d", "", "", 401, "token"),
+        (
+            "POST",
+            "/v1/proxy/none/v1/messages",
+            "",
+            "{}",
+            401,
+            "Icecore-Key",
+        ),
+        ("POST", "/a2a/acme/agent", "", "{}", 401, "token"),
+        ("POST", "/v1/traces", "", "", 401, "token"),
+        ("GET", "/v1/traces", "", "", 404, "no such request"),
+    ];
+    for (method, path, more, body, status, why) in asks {
+        let (got, r) = ask_with(at, method, path, "nobody", more, body.as_bytes()).await;
+        assert_eq!(got, status, "{method} {path}: {r}");
+        let said = r["error"].as_str().unwrap_or_default();
+        assert!(said.contains(why), "{method} {path}: {r}");
+    }
+    // a path of the door's own, past every product: its token asked for
+    let (got, _) = ask_with(at, "GET", "/v1/streams/acme%2Fs/events", "nobody", "", b"").await;
+    assert_eq!(got, 401);
 }

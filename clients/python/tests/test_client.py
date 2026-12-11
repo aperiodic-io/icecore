@@ -619,3 +619,15 @@ class Journals(unittest.TestCase):
                 if e["step"] in given:
                     self.assertEqual(given[e["step"]], e["result"])
 
+
+
+class Epochs(unittest.TestCase):
+    def test_no_two_writers_share_an_epoch_on_a_clock_that_reads_the_same_twice(self):
+        # Why: two writers never share a writer and an epoch (a batch of one under the other's
+        # identity is a conflict). Writers made one after another on a clock that read the
+        # same twice took the same epoch (an earlier change's sdk_model failure, in the Rust SDK). Every
+        # epoch the process takes is above the one before, whatever the clock reads.
+        client = Icecore("http://127.0.0.1:1", "tok")
+        with unittest.mock.patch("time.time_ns", return_value=1_800_000_000_000_000_000):
+            epochs = [client.writer("s", "w").epoch for _ in range(1000)]
+        self.assertTrue(all(b > a for a, b in zip(epochs, epochs[1:])), epochs[:5])

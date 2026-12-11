@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d9deb2e450a34a8295b7ebd20bb591bf5fe25302a3f0cbf84753a853841e86b # shrinks to snaps = {"a": {}}, crash = None

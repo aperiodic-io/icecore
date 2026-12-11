@@ -19,8 +19,8 @@ use futures::stream::FuturesUnordered;
 pub use icecore_node::node::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -226,6 +226,24 @@ fn rank(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
     nodes.sort_by_key(|n| n.id);
     let bytes = serde_json::to_vec(&(nodes, rules)).unwrap_or_default();
     (version, xxhash_rust::xxh3::xxh3_64(&bytes))
+}
+
+/// Which list a node goes by, as `config_agrees` compares two: its version, and its nodes' ids
+/// and failure domains and its rules. Not their addresses: a node's config list names itself
+/// with none, and two nodes of one config list must compare the same.
+fn list_key(version: u64, nodes: &[Member], rules: &Rules) -> (u64, u64) {
+    let mut ids: Vec<(u32, &str)> = nodes.iter().map(|n| (n.id, &*n.domain)).collect();
+    ids.sort();
+    let bytes = serde_json::to_vec(&(ids, rules)).unwrap_or_default();
+    (version, xxhash_rust::xxh3::xxh3_64(&bytes))
+}
+
+/// Whether the lists a node heard (`heard`, by `list_key`) agree with its own (`mine`) on its
+/// config's list of `nodes` (`Node::config_agrees`): none is another, and a majority of the
+/// nodes, the node itself among them, go by it.
+fn list_agrees(mine: (u64, u64), heard: &[(u64, u64)], nodes: usize) -> bool {
+    let same = 1 + heard.iter().filter(|&&l| l == mine).count();
+    heard.iter().all(|&l| l == mine) && 2 * same > nodes
 }
 
 /// A node `id` that goes from the list `old` to `new` (nodes, rules) is given no stream it
@@ -513,6 +531,9 @@ pub struct Node {
     pub archive: Option<crate::archive::Archive>,
     /// Requests for a stream this node does not hold, passed to one of the stream's nodes.
     forwarded: AtomicU64,
+    /// The connection to each node that carries one client connection's relayed feeds
+    /// (`relay_link`), by the client's connection (its meter) and the node.
+    relays: parking_lot::Mutex<HashMap<(usize, u32), RelaySlot>>,
     /// Audit records this node appended to their streams as the control plane's leader.
     audited: AtomicU64,
     /// Terms of the control plane's log this node's audit drain saw it lead: counted before
@@ -547,6 +568,16 @@ pub struct Node {
     since: parking_lot::Mutex<Vec<Listed>>,
     /// It asked its peers' lists since it started (`Node::look`).
     looked: std::sync::atomic::AtomicBool,
+    /// The list each peer said it goes by at this node's last ask (`Node::repair_peer`), by
+    /// `list_key`; a peer that did not answer is not here (`Node::config_agrees`).
+    peer_lists: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
+    /// It said in its log that it hears no node of its config's list (`Node::repair_pass`).
+    said_alone: std::sync::atomic::AtomicBool,
+    /// It heard its config's list agree since it started (`Node::config_agrees`; the model's
+    /// `agreed`): it is no joiner, and answers by that list with its nodes down.
+    agreed: std::sync::atomic::AtomicBool,
+    /// When a read last asked the peers' lists again (`Node::look`): once a down mark's time.
+    reasked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// The peer the node's settle last waited for (`icecore_settle_waits_for`).
     settle_waits: parking_lot::Mutex<Option<u32>>,
     /// The nodes its last repair pass and its last hand-off waited for (a bit per id: peers
@@ -743,6 +774,7 @@ impl Node {
                 .transpose()?,
             archive,
             forwarded: AtomicU64::new(0),
+            relays: Default::default(),
             audited: AtomicU64::new(0),
             terms_led: AtomicU64::new(0),
             audit_dropped: AtomicU64::new(0),
@@ -757,6 +789,10 @@ impl Node {
             handed_off: std::sync::atomic::AtomicBool::new(handed_off),
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             looked: std::sync::atomic::AtomicBool::new(fresh),
+            peer_lists: Default::default(),
+            said_alone: Default::default(),
+            agreed: Default::default(),
+            reasked: Default::default(),
             settle_waits: parking_lot::Mutex::new(None),
             repair_waits: std::sync::atomic::AtomicU32::new(0),
             hand_off_waits: std::sync::atomic::AtomicU32::new(0),
@@ -1106,12 +1142,7 @@ impl Node {
             voters: voters.chain([self.local.cfg.id as u64]).collect(),
             heartbeat_ms: self.local.cfg.control_heartbeat_ms,
             election_ms: self.local.cfg.control_election_ms,
-            hold_commit: self
-                .local
-                .cfg
-                .storage_failpoints
-                .hold_control_commit
-                .clone(),
+            hold_commit: self.local.cfg.hold_control_commit.clone(),
         };
         let wire = Arc::new(PeerWire(Arc::downgrade(self)));
         self.plane.fence_with(self.local.fence());
@@ -1268,10 +1299,45 @@ impl Node {
     }
 }
 
+/// A client connection's link to a node (`Node::relay_link`), dialed under its lock.
+type RelaySlot = Arc<tokio::sync::Mutex<Weak<RpcClient>>>;
+
 impl Node {
+    /// The link to `p` that carries the relayed feeds of the client connection `tx` is
+    /// (`relay_feed`): one a client connection and node, dialed by its first feed and closed
+    /// with its last. With a link a feed, each feed had a connection's `CONN_OUT_BYTES` at the
+    /// stream's node: 256 feeds of one client connection that read nothing took that node past
+    /// 384 MiB (features/memory.feature). A client's feed ends only with its connection or an
+    /// error (which ends it at its node too), so sharing a link ends no feed early.
+    /// Limitation: a feed this node ends (its key refused) goes on at its node, its frames
+    /// dropped here, until the client's connection closes; a frame that ends one feed if keys
+    /// are refused often on connections that stay
+    async fn relay_link(&self, p: &Peer, tx: &Out) -> Result<Arc<RpcClient>> {
+        // (a connection's meter is its own: `Out::meter`. One held by the link it keys is not
+        // freed, so its address is not another connection's while the link lives. An `Out`
+        // with none is a test's: they share one)
+        let key = (tx.meter().map_or(0, |m| m.id()), p.cfg.id);
+        // (the first feeds come at once: they wait for one dial, not each dial one)
+        let slot = self.relays.lock().entry(key).or_default().clone();
+        let mut link = slot.lock().await;
+        if let Some(c) = link.upgrade().filter(|c| !c.is_closed()) {
+            return Ok(c);
+        }
+        let c = Arc::new(self.dial(p).await?);
+        *link = Arc::downgrade(&c);
+        drop(link);
+        // (the links no feed holds, and no feed is dialing, go)
+        let gone = |s: &RelaySlot| {
+            Arc::strong_count(s) == 1 && s.try_lock().is_ok_and(|l| l.strong_count() == 0)
+        };
+        self.relays.lock().retain(|_, s| !gone(s));
+        Ok(c)
+    }
+
     /// A live feed of a stream this node does not hold: the feed of one of the stream's nodes,
-    /// the first that takes it, frame for frame, over a connection of its own (a feed ends
-    /// with its connection). When that node ends it the client is told, and asks again: it
+    /// the first that takes it, frame for frame, over the link that carries the client
+    /// connection's feeds to that node (`relay_link`: a feed ends with its connection, and
+    /// the link with the last). When that node ends it the client is told, and asks again: it
     /// knows what it has, which this node does not. The stream's node sees a peer: a key's
     /// feed is asked for again here (`feed_goes_on`), before each frame is passed on.
     async fn relay_feed(
@@ -1285,18 +1351,22 @@ impl Node {
         self.forwarded.fetch_add(1, Ordering::Relaxed);
         let mut end = format!("none of stream {stream:?}'s nodes took the feed");
         for p in self.holders(stream) {
-            let Ok(c) = self.dial(&p).await else { continue };
-            // (a few frames ahead of the client: what it does not read waits on the stream's node)
-            let sub = c.subscribe(Kind::Subscribe, req.body.clone(), 4);
-            let Ok(mut rx) = sub.await else { continue };
+            let Ok(c) = self.relay_link(&p, &tx).await else {
+                continue;
+            };
+            // (a few frames ahead of the client, each within the room it holds on the client's
+            // connection (`feed_admitted`): what it does not read waits on the stream's node)
+            let sub = c.feed_admitted(Kind::Subscribe, req.body.clone(), 4, tx.meter().cloned());
+            let Ok((_, mut rx)) = sub.await else { continue };
             loop {
-                // (the client gone: this returns, and dropping `c` ends the feed on its node)
+                // (the client gone: this returns, and the link's last feed dropping `c` ends
+                // the feeds on its node)
                 let f = tokio::select! {
                     f = rx.recv() => Some(f),
                     _ = tx.closed() => return,
                     () = key_asked_again(ident) => None,
                 };
-                // (refused: this returns, and dropping `c` ends the feed on its node)
+                // (refused: this returns; the feed goes on at its node until the link ends)
                 if !self
                     .local
                     .feed_goes_on(ident, stream, req.req_id, &tx, &mut None)
@@ -1305,14 +1375,14 @@ impl Node {
                     return;
                 }
                 let Some(f) = f else { continue };
-                let Some(f) = f else { break };
+                let Some((f, mut room)) = f else { break };
                 if let Some(t) = traffic {
                     t.sent_bytes
                         .fetch_add(f.body.len() as u64, Ordering::Relaxed);
                 }
                 // (the client gone: `closed` above ends this at the next turn)
                 let f = Frame::new(f.kind, req.req_id, f.body);
-                let _ = tx.send(f, &mut None).await;
+                let _ = tx.send(f, &mut room).await;
             }
             end = format!("node {} ended the feed of stream {stream:?}", p.cfg.id);
             break;
@@ -1352,7 +1422,8 @@ impl Node {
         // turns over many streams keeps one per stream it saw; drop one on its pipe's answer
         // to a remove if that grows
         let mut routes: HashMap<String, u32> = HashMap::new();
-        let (from_tx, mut from) = tokio::sync::mpsc::channel::<(u32, Option<Frame>)>(16);
+        let (from_tx, mut from) =
+            tokio::sync::mpsc::channel::<(u32, Option<icecore_wire::rpc::Admitted>)>(16);
         loop {
             let got = tokio::select! {
                 c = changes.recv() => {
@@ -1396,9 +1467,11 @@ impl Node {
                             let _ = pipe.again(Frame::new(Kind::SubscribeMany, *id, body)).await;
                             continue;
                         }
-                        // (a few frames ahead of the reader: what it does not read waits on the
-                        // member's node)
-                        let rx = pipe.feed(Kind::SubscribeMany, body, 4).await;
+                        // (a few frames ahead of the reader, each within the room it holds on
+                        // the reader's connection: what it does not read waits on the member's
+                        // node)
+                        let rx = pipe.feed_admitted(Kind::SubscribeMany, body, 4, tx.meter().cloned());
+                        let rx = rx.await;
                         let rx = rx.map(|(at, rx)| (*id = at, rx).1);
                         let from_tx = from_tx.clone();
                         tokio::spawn(async move {
@@ -1426,7 +1499,7 @@ impl Node {
             // a key's feed asked for again: as it waits, and before each push is passed on
             let ask = match &got {
                 None => routes.keys().next().cloned(),
-                Some((_, Some(f))) if f.kind == Kind::Push => {
+                Some((_, Some((f, _)))) if f.kind == Kind::Push => {
                     let stream = Batch::stream_of(&f.body).unwrap_or_default();
                     Some(String::from_utf8_lossy(stream).into_owned())
                 }
@@ -1443,14 +1516,14 @@ impl Node {
             let Some((p, f)) = got else { continue };
             // (the client is told, and asks again; dropping the pipes ends the rest. A node's
             // `Error` is passed on, and its pipe ends after it)
-            let Some(f) = f else {
+            let Some((f, mut room)) = f else {
                 return Some(format!("node {p} ended the feed of its streams"));
             };
             if let Some(t) = traffic {
                 t.sent_bytes
                     .fetch_add(f.body.len() as u64, Ordering::Relaxed);
             }
-            if !tx.send(Frame::new(f.kind, req_id, f.body), &mut None).await {
+            if !tx.send(Frame::new(f.kind, req_id, f.body), &mut room).await {
                 return None;
             }
         }
@@ -1940,32 +2013,99 @@ impl Node {
         )
     }
 
+    /// Whether the node, on its config's list (version 0), agrees with that list's nodes it
+    /// heard at its last repair pass (Placement rule `config_agree`: crates/models/src/mesh_b.rs,
+    /// `MC_move_join`): none goes by another list (`config_disagree`), and a majority of them,
+    /// itself among them, by the very same (`config_majority`). A joiner's config list names
+    /// other nodes than the old nodes' own. On an operator's list (a version above 0), true.
+    /// Once it agreed it stays agreed till it restarts (`agreed`): a joiner never hears a
+    /// majority of its list go by it, and a node that did is one of the cluster's.
+    fn config_agrees(&self) -> bool {
+        let m = self.members();
+        if m.version != 0 || self.agreed.load(Ordering::Acquire) {
+            return true;
+        }
+        let mine = list_key(0, &m.nodes, &m.rules);
+        let lists = self.peer_lists.lock();
+        let heard: Vec<(u64, u64)> = m
+            .peers
+            .iter()
+            .filter_map(|p| lists.get(&p.cfg.id).copied())
+            .collect();
+        let agrees = list_agrees(mine, &heard, m.nodes.len());
+        if agrees {
+            self.agreed.store(true, Ordering::Release);
+        }
+        agrees
+    }
+
     /// Asks the peers' lists once the node started, and goes by the newest (`repair_peer`'s
     /// adopt): till a peer answered it answers no read with nothing more and
     /// acknowledges nothing (Placement rule `restart_looks`, `MC_move_end_no_look`: a node
     /// back on a list a newer one dropped it from would answer by it).
-    pub(crate) async fn look(&self) -> bool {
-        if self.looked.load(Ordering::Acquire) {
+    pub(crate) async fn look(&self, read: bool) -> bool {
+        // (and, for a read with nothing more, again while on its config's list it does not
+        // agree with its list's nodes, as last heard: `config_agrees`, which that read waits
+        // on; an append does not, `config_agree` gating no ack)
+        let was = self.looked.load(Ordering::Acquire);
+        if was && (!read || self.config_agrees()) {
             return true;
+        }
+        // (one at a time: a read that comes while another asks waits for its answer, and goes by
+        // it, rather than being refused before it is in)
+        let mut at = match was {
+            true => Some(self.reasked.lock().await),
+            false => None,
+        };
+        if let Some(at) = at.as_mut() {
+            if self.config_agrees() {
+                return true;
+            }
+            // (at most once a down mark's time, 250 ms: a read that comes sooner waits out the
+            // rest and asks then, not refused for the wait: a peer may just have come back)
+            let gap = Duration::from_millis(250);
+            if let Some(t) = **at {
+                let since = crate::clock::now() - t;
+                if since < gap {
+                    tokio::time::sleep(gap - since).await;
+                }
+            }
+            **at = Some(crate::clock::now());
         }
         let m = self.members();
         let asks = m.peers.iter().map(|p| async move {
-            let f = self.peer_control(p, &Control::Placement).await.ok()?;
-            let r: ControlResp = serde_json::from_slice(&f.body).ok()?;
+            // (a read's re-ask dials a peer marked down too: one back within the mark may be
+            // the majority the read needs, and the read is refused without it)
+            if was {
+                *p.down_until.lock() = None;
+            }
+            let f = self.peer_control(p, &Control::Placement).await.ok();
+            let r = f.and_then(|f| serde_json::from_slice::<ControlResp>(&f.body).ok());
             // (one statement: an answer that is not a list is none, as a peer that did not answer)
             #[rustfmt::skip]
-            let ControlResp::Placement { version, nodes, rules, .. } = r else { return None };
+            let Some(ControlResp::Placement { version, nodes, rules, .. }) = r else {
+                self.peer_lists.lock().remove(&p.cfg.id);
+                return None;
+            };
+            self.peer_lists
+                .lock()
+                .insert(p.cfg.id, list_key(version, &nodes, &rules));
             Some((version, nodes, rules))
         });
-        let heard: Vec<_> = futures::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        // (a read's re-ask ends once the list agrees: a peer that hangs holds up no read whose
+        // list a majority already goes by)
+        let mut asks: FuturesUnordered<_> = asks.collect();
+        let mut heard = Vec::new();
+        while let Some(said) = asks.next().await {
+            heard.extend(said);
+            if was && self.config_agrees() {
+                break;
+            }
+        }
         // (one peer heard, or none to hear. Limitation: one peer, not a majority of the stream's
         // nodes: the same at the model's bound, a stream's list of three; none at all fails,
         // `MC_move_end_no_look`; a majority if a bound of five shows one stale peer is short)
-        let looked = !heard.is_empty() || m.peers.is_empty();
+        let looked = was || !heard.is_empty() || m.peers.is_empty();
         for (version, nodes, rules) in heard {
             let _ = self.adopt_list(version, nodes, rules).await;
         }
@@ -2556,7 +2696,7 @@ impl Node {
     /// restart (cursor 0) this is a full scan, otherwise an incremental tail.
     pub async fn repair_pass(&self) -> (u64, Vec<String>) {
         let _g = self.repair_lock.lock().await;
-        self.look().await;
+        self.look(false).await;
         let mut fetched = 0;
         let mut errors = Vec::new();
         let m = self.members();
@@ -2572,6 +2712,24 @@ impl Node {
             }
         }
         self.settle_contested().await;
+        // (what it heard of its config's list, recorded once it agrees: `agreed`)
+        self.config_agrees();
+        // (a node on its config's list that hears none of that list's nodes says so once: it
+        // says nothing more of any read till it does, `config_agrees`)
+        let alone = m.version == 0
+            && m.nodes.len() > 1
+            && !m
+                .peers
+                .iter()
+                .any(|p| self.peer_lists.lock().contains_key(&p.cfg.id));
+        if alone && !self.said_alone.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "this node goes by its config's list of {} nodes and hears none of the others: \
+                 it says nothing more of any read till a majority of them go by the same list \
+                 (a node added to a cluster names the cluster's nodes in its config)",
+                m.nodes.len()
+            );
+        }
         // every peer followed to its end under one list (`hand_off` records it once the
         // store's checkpoint has the positions), and the copies of the owned streams new here
         if errors.is_empty() && self.members().version == m.version {
@@ -2597,13 +2755,28 @@ impl Node {
     async fn repair_peer(&self, p: &Peer) -> Result<u64> {
         // the peer's list of nodes, if it is newer (a node the operator's `place` did not
         // reach learns of the list here; a peer of a version without lists answers an error)
-        if let Ok(f) = self.peer_control(p, &Control::Placement).await
-            && let Ok(ControlResp::Placement {
+        // (and which list it goes by, `config_agrees`: one that did not answer, none)
+        let said = self.peer_control(p, &Control::Placement).await;
+        let said = said.ok().and_then(|f| serde_json::from_slice(&f.body).ok());
+        let key = match &said {
+            Some(ControlResp::Placement {
                 version,
                 nodes,
                 rules,
                 ..
-            }) = serde_json::from_slice(&f.body)
+            }) => Some(list_key(*version, nodes, rules)),
+            _ => None,
+        };
+        match key {
+            Some(k) => self.peer_lists.lock().insert(p.cfg.id, k),
+            None => self.peer_lists.lock().remove(&p.cfg.id),
+        };
+        if let Some(ControlResp::Placement {
+            version,
+            nodes,
+            rules,
+            ..
+        }) = said
         {
             let _ = self.adopt_list(version, nodes, rules).await; // (one it cannot go by: logged there)
         }
@@ -2851,6 +3024,11 @@ impl ext::Ext for Node {
         self.forget_gone();
     }
 
+    fn unready(&self) -> Option<&'static str> {
+        let stopped = self.consensus.get().is_some_and(|c| c.stopped());
+        stopped.then_some("control plane stopped")
+    }
+
     fn class(&self, stream: &str) -> Option<StreamConfig> {
         let class = self
             .local
@@ -2878,11 +3056,11 @@ impl ext::Ext for Node {
     }
 
     fn unsettled(&self, stream: &str) -> bool {
-        !self.looked.load(Ordering::Acquire) || self.gained(stream)
+        !self.looked.load(Ordering::Acquire) || self.gained(stream) || !self.config_agrees()
     }
 
     fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
-        Box::pin(async move { Node::look(&self).await })
+        Box::pin(async move { Node::look(&self, true).await })
     }
 
     fn peer_holds(&self, peer: u32, stream: &str) -> bool {
@@ -3030,6 +3208,7 @@ impl ext::Ext for Node {
             let me = Some(self.local.cfg.id as u64);
             let leads = self.consensus.get().is_some_and(|c| c.leader() == me) as u8;
             let rejoining = self.consensus.get().is_some_and(|c| c.rejoining()) as u8;
+            let stopped = self.consensus.get().is_some_and(|c| c.stopped()) as u8;
             let pending = self.plane.state().pending().len();
             let audited = self.audited.load(Ordering::Relaxed);
             let terms = self.terms_led.load(Ordering::Relaxed);
@@ -3044,6 +3223,7 @@ impl ext::Ext for Node {
                  # TYPE icecore_control_leader_known gauge\nicecore_control_leader_known {leader}\n\
                  # TYPE icecore_control_leader gauge\nicecore_control_leader {leads}\n\
                  # TYPE icecore_control_rejoining gauge\nicecore_control_rejoining {rejoining}\n\
+                 # TYPE icecore_control_stopped gauge\nicecore_control_stopped {stopped}\n\
                  # TYPE icecore_control_terms_led_total counter\n\
                  icecore_control_terms_led_total {terms}\n\
                  # TYPE icecore_audit_pending gauge\nicecore_audit_pending {pending}\n\

@@ -3620,7 +3620,17 @@ mod props_by_key_from {
                     .into_iter()
                     .map(|e| e.lsn)
                     .collect();
-                prop_assert_eq!(got, want, "key={} from_seq={} indexed={}", key, from_seq, indexed);
+                prop_assert_eq!(&got, &want, "key={} from_seq={} indexed={}", key, from_seq, indexed);
+                // a page of it: what a reader that stops early reads
+                for (skip, max) in [(0, 1), (1, 2), (2, 5), (got.len(), 3), (3, usize::MAX)] {
+                    let page: Vec<u64> = (reader.by_key_page(0, key.as_bytes(), from_seq, skip, max))
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.lsn)
+                        .collect();
+                    let want: Vec<u64> = got.iter().copied().skip(skip).take(max).collect();
+                    prop_assert_eq!(page, want, "key={} from_seq={} skip={} max={}", key, from_seq, skip, max);
+                }
             }
             }
         }

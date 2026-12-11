@@ -1939,9 +1939,22 @@ mod model {
         // (and it passes no more: its heartbeat stays gone)
         let _ = node.archive_pass().await;
         assert!(!beat.exists(), "a pass after the drain beat again");
-        // the next node is first at its next look, well before `takeover_ms`
-        d1.beat(1, 30_000, &mut p1).await.unwrap();
-        assert!(d1.first(1, &[0, 1]), "node 1 took over at its next look");
+        // the next node is first at its next look, well before `takeover_ms` (its look holds
+        // 3/4 of the bound less a call's 10 s deadline: at 30 s, a runner that stalls this
+        // test 12.5 s found the look lapsed, holding 0 ns more, on CI)
+        d1.beat(1, 600_000, &mut p1).await.unwrap();
+        // (with the look: who is fresh, whether it waits for a handover, and how long it still
+        // holds less a call's deadline; it failed once on CI with the codes alone)
+        let look = d1.look.lock().clone();
+        let left = look
+            .2
+            .map(|u| u.saturating_duration_since(d1.now() + d1.deadline));
+        assert!(
+            d1.first(1, &[0, 1]),
+            "node 1 took over at its next look: fresh {:?}, waits {}, holds {left:?} more",
+            look.0,
+            look.1
+        );
     }
 
     /// Why: a drain that cannot remove its heartbeat (the store refuses) still drains: the

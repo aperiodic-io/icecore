@@ -174,6 +174,11 @@ impl Meter {
         self.limit as usize
     }
 
+    /// Which meter it is: the same for its clones, another's for any other while it lives.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.room) as usize
+    }
+
     /// The bytes admitted and not yet released.
     pub fn held(&self) -> usize {
         self.limit as usize - self.room.available_permits()
@@ -231,6 +236,11 @@ impl Out {
     pub async fn closed(&self) {
         self.tx.closed().await
     }
+
+    /// The meter its frames are counted against, if any (`RpcClient::feed_admitted`).
+    pub fn meter(&self) -> Option<&Meter> {
+        self.meter.as_ref()
+    }
 }
 
 /// Writer task: drains `rx`, coalescing all immediately available frames.
@@ -255,7 +265,7 @@ pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
 
 /// A frame's header; a frame longer than a reader takes (`MAX_FRAME_BYTES`) is an error, never
 /// a length that wraps (the reader would take its body for frames).
-fn encode_header(f: &Frame) -> Result<[u8; 13]> {
+pub(crate) fn encode_header(f: &Frame) -> Result<[u8; 13]> {
     let len = 1 + 8 + f.body.len();
     ensure!(
         frame_len_ok(len, MAX_FRAME_BYTES),
@@ -373,7 +383,28 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 // hash's, which differs from one map to the next and so kept a simulation's seed from
 // replaying, tests/sim.rs)
 type Pending = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Frame>>>>;
-type Subs = Arc<Mutex<BTreeMap<u64, mpsc::Sender<Frame>>>>;
+type Subs = Arc<Mutex<BTreeMap<u64, Sub>>>;
+
+/// A feed's frame, with the room it took in the meter its feed was opened with
+/// (`RpcClient::feed_admitted`): held until it is passed on (`Out::send`) or dropped.
+pub type Admitted = (Frame, Option<OwnedSemaphorePermit>);
+
+/// Where a feed's frames go: as they come (`feed`), or with their room (`feed_admitted`).
+#[derive(Clone)]
+enum Sub {
+    Frames(mpsc::Sender<Frame>),
+    Admitted(mpsc::Sender<Admitted>),
+}
+
+impl Sub {
+    /// False: its receiver is gone.
+    async fn send(&self, f: Frame, room: Option<OwnedSemaphorePermit>) -> bool {
+        match self {
+            Sub::Frames(tx) => tx.send(f).await.is_ok(),
+            Sub::Admitted(tx) => tx.send((f, room)).await.is_ok(),
+        }
+    }
+}
 
 /// Client side of a multiplexed connection.
 pub struct RpcClient {
@@ -384,6 +415,9 @@ pub struct RpcClient {
     closed: Arc<AtomicBool>,
     /// Frames read off the connection so far (`heard`).
     heard: Arc<AtomicU64>,
+    /// The meter every frame read off the connection takes room in before its body is read,
+    /// once a feed is opened with one (`feed_admitted`).
+    admit: Arc<std::sync::OnceLock<Meter>>,
     /// The connection's writer and reader: a client dropped closes its connection both ways
     /// (a reader left running would keep a feed, and the node's task that feeds it).
     tasks: [tokio::task::AbortHandle; 2],
@@ -404,6 +438,7 @@ impl RpcClient {
         let subs: Subs = Default::default();
         let closed = Arc::new(AtomicBool::new(false));
         let heard = Arc::new(AtomicU64::new(0));
+        let admit: Arc<std::sync::OnceLock<Meter>> = Default::default();
         let writer = {
             let closed = closed.clone();
             tokio::spawn(async move {
@@ -416,30 +451,33 @@ impl RpcClient {
         let reader = {
             let pending = pending.clone();
             let subs = subs.clone();
-            let (closed, heard) = (closed.clone(), heard.clone());
+            let (closed, heard, admit) = (closed.clone(), heard.clone(), admit.clone());
             tokio::spawn(async move {
                 let mut r = r;
                 let mut buf = BytesMut::new();
                 loop {
-                    let read = read_frame(&mut r, &mut buf).await;
+                    let read = match admit.get() {
+                        Some(m) => read_frame_admitted(&mut r, &mut buf, m).await,
+                        None => (read_frame(&mut r, &mut buf).await).map(|f| f.map(|f| (f, None))),
+                    };
                     heard.fetch_add(
                         read.as_ref().is_ok_and(|f| f.is_some()) as u64,
                         Ordering::Relaxed,
                     );
                     match read {
-                        Ok(Some(f)) if f.kind == Kind::Push => {
+                        Ok(Some((f, room))) if f.kind == Kind::Push => {
                             let id = f.req_id;
                             let tx = subs.lock().get(&id).cloned();
                             if let Some(tx) = tx {
                                 // Backpressure: a slow subscriber stalls this
                                 // connection's reader, and TCP flow
                                 // control then stalls the server's push.
-                                if tx.send(f).await.is_err() {
+                                if !tx.send(f, room).await {
                                     subs.lock().remove(&id);
                                 }
                             }
                         }
-                        Ok(Some(f)) => {
+                        Ok(Some((f, room))) => {
                             let call = pending.lock().remove(&f.req_id);
                             if let Some(tx) = call {
                                 let _ = tx.send(f);
@@ -448,14 +486,14 @@ impl RpcClient {
                                 // subscriber is told at once, not by a timeout)
                                 let sub = subs.lock().remove(&f.req_id);
                                 if let Some(tx) = sub {
-                                    let _ = tx.send(f).await;
+                                    tx.send(f, room).await;
                                 }
                             } else {
                                 // a feed's answer to a change of it (`Kind::SubscribeMany`), in
                                 // order with its pushes
                                 let tx = subs.lock().get(&f.req_id).cloned();
                                 if let Some(tx) = tx {
-                                    let _ = tx.send(f).await;
+                                    tx.send(f, room).await;
                                 }
                             }
                         }
@@ -478,6 +516,7 @@ impl RpcClient {
             next_id: AtomicU64::new(1),
             closed,
             heard,
+            admit,
             tasks: [writer.abort_handle(), reader.abort_handle()],
         }
     }
@@ -512,16 +551,40 @@ impl RpcClient {
         body: bytes::Bytes,
         buffer: usize,
     ) -> Result<(u64, mpsc::Receiver<Frame>)> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(buffer);
-        self.subs.lock().insert(id, tx);
+        Ok((self.open(kind, body, Sub::Frames(tx)).await?, rx))
+    }
+
+    /// `feed`, each frame read off the connection taking room in `meter` before its body is
+    /// read (`read_frame_admitted`), and coming with it: a node that passes the feed on to a
+    /// client (`relay_feed`) gives the client's connection meter (`Out::meter`), so what the
+    /// feed holds is that connection's `CONN_OUT_BYTES`, however far its client lags. The
+    /// connection takes the first meter it is given, for every frame read off it from then
+    /// on: one for a client, on a connection of its own.
+    pub async fn feed_admitted(
+        &self,
+        kind: Kind,
+        body: bytes::Bytes,
+        buffer: usize,
+        meter: Option<Meter>,
+    ) -> Result<(u64, mpsc::Receiver<Admitted>)> {
+        if let Some(m) = meter {
+            let _ = self.admit.set(m);
+        }
+        let (tx, rx) = mpsc::channel(buffer);
+        Ok((self.open(kind, body, Sub::Admitted(tx)).await?, rx))
+    }
+
+    async fn open(&self, kind: Kind, body: bytes::Bytes, sub: Sub) -> Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.subs.lock().insert(id, sub);
         // (registered, then checked: a reader that ends after this lets go of it)
         if self.is_closed() {
             self.subs.lock().remove(&id);
             bail!("connection closed");
         }
         self.again(Frame::new(kind, id, body)).await?;
-        Ok((id, rx))
+        Ok(id)
     }
 
     /// Sends a frame on a feed's req_id (`feed`).
@@ -1010,6 +1073,129 @@ mod props {
         };
         let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
         closed.expect("the connection outlives its client");
+    }
+
+    /// Why: a node that carries another node's feed for a client (`relay_feed`) held the frames
+    /// its connection to that node read ahead outside the client's `CONN_OUT_BYTES`: 256 feeds
+    /// of 1 MiB batches on one connection that read nothing took a node past 384 MiB
+    /// (features/memory.feature). A feed opened with the client's meter has each frame take
+    /// room there before its body is read, and pass it on with the frame: what the feed holds
+    /// is within the meter however its reader lags, and every frame comes whole, in order.
+    #[tokio::test]
+    async fn model_an_admitted_feed_holds_no_more_than_its_meter() {
+        use tokio::io::AsyncWriteExt;
+        let (ours, theirs) = tokio::io::duplex(64 << 10);
+        let (r, w) = tokio::io::split(ours);
+        let client = RpcClient::start(Box::new(r), Box::new(w));
+        let (n, len) = (12u8, 1 << 20);
+        let (mut r, mut w) = tokio::io::split(theirs);
+        tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            let f = read_frame(&mut r, &mut buf).await.unwrap().unwrap();
+            for i in 0..n {
+                let mut out = BytesMut::new();
+                let body = bytes::Bytes::from(vec![i; len]);
+                Frame::new(Kind::Push, f.req_id, body).encode_into(&mut out);
+                w.write_all(&out).await.unwrap();
+            }
+            std::future::pending::<()>().await // (keeps its half open)
+        });
+        let frame = 4 + 9 + len;
+        let meter = Meter::new(3 * frame);
+        let (_, mut rx) =
+            (client.feed_admitted(Kind::Subscribe, bytes::Bytes::new(), 4, Some(meter.clone())))
+                .await
+                .unwrap();
+        // the reader takes none: what came stays within the meter
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut held = vec![];
+        while let Ok(got) = rx.try_recv() {
+            held.push(got);
+        }
+        assert!(
+            !held.is_empty() && held.len() <= 3,
+            "{} frames held",
+            held.len()
+        );
+        assert!(
+            meter.held() <= 3 * frame,
+            "{} held past {}",
+            meter.held(),
+            3 * frame
+        );
+        assert!(
+            held.iter().all(|(_, room)| room.is_some()),
+            "each holds its room"
+        );
+        // taken: the rest comes, whole and in order, and gives its room back
+        let mut next = 0u8;
+        for (f, room) in held {
+            assert_eq!((f.body.len(), f.body[0]), (len, next));
+            drop(room);
+            next += 1;
+        }
+        while next < n {
+            let (f, _) = rx.recv().await.unwrap();
+            assert_eq!(
+                (f.body.len(), f.body[0], f.body[len - 1]),
+                (len, next, next)
+            );
+            next += 1;
+        }
+        assert_eq!(meter.held(), 0, "room given back");
+    }
+
+    /// Why: a node keys a client connection's relayed feeds by its meter (`relay_link`): two
+    /// connections' meters are two keys and a meter's clones one, or two clients' feeds share
+    /// one link and one's room. And an `Out` gives the meter it counts against, which a
+    /// relayed feed is admitted to (`feed_admitted`): without it, the feed reads ahead
+    /// outside its client's room (features/memory.feature).
+    #[test]
+    fn model_a_meter_is_known_by_its_id_and_an_out_gives_its_meter() {
+        let (a, b) = (Meter::new(64), Meter::new(64));
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.id(), a.clone().id());
+        let out = Out::metered(mpsc::channel(1).0, a.clone());
+        assert_eq!(out.meter().map(Meter::id), Some(a.id()));
+        assert!(Out::from(mpsc::channel(1).0).meter().is_none());
+    }
+
+    /// Why: a feed whose receiver is gone is forgotten at its next push: kept, every frame
+    /// of it after would be read and sent nowhere, for the connection's life (a node's
+    /// relayed feed its client left, while the link carries others: `relay_link`).
+    #[tokio::test]
+    async fn model_a_feed_whose_receiver_is_gone_is_forgotten_at_its_next_push() {
+        use tokio::io::AsyncWriteExt;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(ours);
+        let client = RpcClient::start(Box::new(r), Box::new(w));
+        let (mut r, mut w) = tokio::io::split(theirs);
+        for admitted in [false, true] {
+            let meter = admitted.then(|| Meter::new(1 << 20));
+            let body = bytes::Bytes::new();
+            let id = match admitted {
+                false => client.feed(Kind::Subscribe, body, 1).await.unwrap().0,
+                true => {
+                    (client.feed_admitted(Kind::Subscribe, body, 1, meter))
+                        .await
+                        .unwrap()
+                        .0
+                }
+            }; // (its receiver dropped at once)
+            let mut buf = BytesMut::new();
+            read_frame(&mut r, &mut buf).await.unwrap().unwrap();
+            let mut out = BytesMut::new();
+            Frame::new(Kind::Push, id, bytes::Bytes::from_static(b"x")).encode_into(&mut out);
+            w.write_all(&out).await.unwrap();
+            let gone = async {
+                while client.subs.lock().contains_key(&id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), gone)
+                .await
+                .expect("still held");
+        }
     }
 
     /// Why: a holder tells a connection that stalled (a flow a middlebox forgot drops every

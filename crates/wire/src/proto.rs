@@ -996,11 +996,12 @@ impl Frame {
     pub fn new(kind: Kind, req_id: u64, body: Bytes) -> Self {
         Frame { kind, req_id, body }
     }
+    /// The frame's bytes, `rpc::encode_header`'s header (checked: a frame past what a reader
+    /// takes, `MAX_FRAME_BYTES`, is the caller's bug, never written) and its body.
     pub fn encode_into(&self, out: &mut BytesMut) {
+        let h = crate::rpc::encode_header(self).unwrap_or_else(|e| panic!("{e}"));
         out.reserve(13 + self.body.len());
-        out.put_u32_le((9 + self.body.len()) as u32);
-        out.put_u8(self.kind as u8);
-        out.put_u64_le(self.req_id);
+        out.put_slice(&h);
         out.put_slice(&self.body);
     }
 }
@@ -1444,32 +1445,10 @@ pub struct Hello {
 /// start or from now by the node's log, it had nothing to resume from, and of every stream it
 /// was every tenant's. A reader from the start sends an empty cursor; from now, the cursor a
 /// `Control::CursorAt` at `u64::MAX` answers.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscribe {
     pub stream: String,
     pub cursor: WireCursor,
-}
-
-/// Written with `from_start: false`, which a node of the protocol before (5) asks for and does
-/// not look at beside a cursor: a feed opened or carried through a node of this version reaches
-/// such a node as the same feed while a cluster rolls. Limitation: drop it once
-/// `OLDEST_PEER_PROTOCOL` is past 5.
-impl Serialize for Subscribe {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            stream: &'a str,
-            cursor: &'a WireCursor,
-            from_start: bool,
-        }
-        let (stream, cursor) = (&self.stream, &self.cursor);
-        Wire {
-            stream,
-            cursor,
-            from_start: false,
-        }
-        .serialize(s)
-    }
 }
 
 impl Subscribe {
@@ -2452,6 +2431,23 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why: a reader takes a frame of at most `MAX_FRAME_BYTES` (`rpc::frame_len_ok`), and the
+    /// length field is a u32: a frame past that encoded by `Frame::encode_into` (the gateway's
+    /// writes and the tests' fakes, beside `rpc::encode_header`'s checked one) went out with a
+    /// length its reader refuses, or wrapped, its body read as frames. The largest a reader takes
+    /// is written; one byte more is the writer's bug, and never written.
+    #[test]
+    fn a_frame_is_encoded_only_within_what_a_reader_takes() {
+        let at = |body| {
+            let mut out = BytesMut::new();
+            Frame::new(Kind::Push, 1, Bytes::from(vec![7u8; body])).encode_into(&mut out);
+            out.len()
+        };
+        assert_eq!(at(MAX_FRAME_BYTES - 9), 4 + MAX_FRAME_BYTES);
+        let past = std::panic::catch_unwind(|| at(MAX_FRAME_BYTES - 8));
+        assert!(past.is_err(), "a frame past MAX_FRAME_BYTES was written");
+    }
+
     proptest! {
         /// Why (an earlier change's review): a reader that asked for its batches' node times gets them
         /// beside the batches, which read as an answer of `Kind::Batches` would: the times come
@@ -3156,31 +3152,6 @@ mod props {
             }
             let e = Subscribe::decode(&serde_json::to_vec(&v).unwrap()).unwrap_err().to_string();
             prop_assert!(e.starts_with("a feed is of one stream from a cursor"), "{}", e);
-        }
-
-        /// Why: a node of the protocol before (`OLDEST_PEER_PROTOCOL`) takes a feed's request
-        /// only with its `from_start`, which it does not look at when a cursor is given: a
-        /// request of this version must read there as the same feed, or a reader (a client, a
-        /// gateway, a node carrying the feed) upgraded before the stream's node is refused
-        /// every feed while a cluster rolls.
-        #[test]
-        fn a_feed_s_request_reads_as_the_same_feed_on_a_node_of_the_protocol_before(
-            stream in "[a-z/]{0,12}",
-            cursor in proptest::collection::vec(("[a-z]{1,4}", any::<u64>(), any::<u64>()), 0..4),
-        ) {
-            /// `Subscribe` as a node of protocol 5 reads it.
-            #[derive(Deserialize)]
-            struct Before {
-                stream: Option<String>,
-                from_start: bool,
-                #[serde(default)]
-                cursor: Option<WireCursor>,
-            }
-            let sub = Subscribe { stream: stream.clone(), cursor: cursor.clone() };
-            let before: Before = serde_json::from_slice(&serde_json::to_vec(&sub).unwrap()).unwrap();
-            prop_assert_eq!(before.stream, Some(stream));
-            prop_assert_eq!(before.cursor, Some(cursor));
-            prop_assert!(!before.from_start);
         }
 
         /// Why: from peer protocol 5 a node answers `Latest` with each value's order, always,

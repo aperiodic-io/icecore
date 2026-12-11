@@ -2,20 +2,24 @@
 Feature: A node whose disk fills up or fails an fsync stops, and comes back with everything
   A write or an fsync that fails is fatal (ack means durable): the log refuses every later
   write, and the node exits with status 70 so its supervisor restarts it. A full disk is such
-  a failure. While the disk stays full the node does not start: its recovery seals the
-  segment it was rolling, and that needs room. The other nodes go on acknowledging. Once the
+  a failure. While the disk stays full the node does not stay up. Fenced at its log's roll,
+  it does not start: its recovery seals the segment it was rolling, and that needs room.
+  Fenced at a commit of its streams database (a failed write of it is as fatal), it has no
+  roll to seal and may start, and its first write that needs room fences it again. What it
+  acknowledges meanwhile went into space its segment already had, and is durable. The other
+  nodes go on acknowledging. Once the
   disk has room, the node starts, recovers, and repair brings it what it missed. (The disks
   here are the shim of `lostwrites.c`: a write that would grow a file, and a new file, fail
   with ENOSPC while the disk is full; a write into a segment's preallocated space does not.)
 
-  Scenario: A node whose disk fills up exits, does not start while full, and comes back whole
+  Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
     And a 3-node cluster with 1 MiB segments
     When a writer appends 20 batches of 4000 bytes with 2 copies
     And node 2's disk fills up
     And the writer appends 300 more batches
     Then node 2 exits with status 70 within 30 seconds
-    And node 2 refuses to start, saying "No space left on device"
+    And node 2 does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room
     When the writer appends 20 more batches
     And node 2's disk has room again
     And node 2 is started

@@ -1,5 +1,6 @@
 # Run against nodes built without the `agents` feature (ci.yml's shard of nodes without it): `@no_agents`
-# keeps them out of the shards, whose nodes have it.
+# keeps them out of the shards, whose nodes have it. `@tenants`: the public exports leave them out
+# (scripts/core-strip.toml), with the tenants.
 @enterprise @no_agents
 Feature: A node built without agents refuses agent settings and requests, by name
   A node built without the `agents` feature (the design notes §4.3) has no
@@ -19,26 +20,6 @@ Feature: A node built without agents refuses agent settings and requests, by nam
     Then a client asking node 0 for one event of stream "acme/session-1" is told the request is unknown
     When a writer appends 200 batches of 2000 bytes with 1 copy
     Then every acknowledged batch is readable from node 0
-
-  Scenario: A control plane without agents refuses a tenant's extents class
-    Given a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
-    When the operator creates tenant "acme" and issues it key "k1"
-    Then the operator giving tenant "acme" an extents class is refused, told "an extents class is not in this build"
-    And key "k1" appends 5 batches to stream "acme/session-1" and reads them from every node
-
-  # the design notes §7.1.3: nodes without agents replace nodes with them one at a time. The
-  # plane applies a command alike in every build; a node without agents cannot serve an extents
-  # class, so it stops its plane when one commits, by name, and the nodes with agents go on.
-  Scenario: A node without agents beside nodes with them stops its control plane, by name, once an extents class is committed
-    Given nodes of the build with agents
-    And a 3-node cluster with 1 MiB segments, where the nodes keep the control plane
-    When node 2 is restarted on the build without agents
-    And the operator creates tenant "acme" and issues it key "k1"
-    And the operator gives tenant "acme" an extents class through the nodes with agents
-    Then node 2's log says "extents is not in this build" within 60 seconds
-    And node 2 refuses the cluster's token an append and a read of stream "acme/session-1"
-    And node 2 exits with status 70 within 30 seconds
-    When the operator creates tenant "bolt" and issues it key "k2"
 
   # the design notes §7.1.2: no format names a brand, so a node without agents opens the data
   # directory a node with them wrote (shared features) and serves it unchanged: every batch, and a

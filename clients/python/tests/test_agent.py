@@ -95,6 +95,74 @@ class Agents(unittest.TestCase):
             for got, want in zip(waited[1:], waits):
                 self.assertAlmostEqual(got, want)
 
+    def loopback(self, event):
+        """A client (backoff 300 ms) of a loopback door whose nth read of events is answered
+        a page of `event(n)` (None: no events), but the second 503; and the reads' times."""
+        import http.server
+        import json
+
+        gets = []
+
+        class Door(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if "/cursor?" in self.path:
+                    body, status = b'{"cursor":""}', 200
+                else:
+                    gets.append(time.monotonic())
+                    n = len(gets)
+                    if n == 2:
+                        body, status = b'{"code":"unavailable","error":"no answer in time"}', 503
+                    else:
+                        e = event(n)
+                        body, status = json.dumps({"events": [e] if e else [], "cursor": f"c{n}"}).encode(), 200
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        door = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Door)
+        door.daemon_threads = True
+        threading.Thread(target=door.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(lambda: (door.shutdown(), door.server_close()))
+        return Icecore(f"http://127.0.0.1:{door.server_address[1]}", "good", backoff=0.3), gets
+
+    def test_a_retried_read_never_outlasts_the_deadline(self):
+        # Why: a read the door answers 503 is sent again after a backoff that slept whatever
+        # its length, each try with the client's whole timeout, so a wait of 100 ms read on
+        # past 300 ms and took a reply that came after it (audit 2026-12-10, "A Python reply
+        # retry can outlast the caller's deadline"). Over a loopback server: an unrelated reply
+        # at once, then a 503, then (a third GET, which must not be made) the reply.
+        from fake import _event
+
+        want = Message("want", "", b"yes").encode()
+        c, gets = self.loopback(lambda n: _event(Message("other", "", b"x").encode() if n == 1 else want, n))
+        asker = c.requester("acme/agents/c10/replies", cursor="")
+        t0 = time.monotonic()
+        self.assertIsNone(asker.reply("want", timeout=0.1))
+        self.assertLess(time.monotonic() - t0, 0.25)
+        time.sleep(0.4)  # (a third GET, if one were still to come, has come by now)
+        self.assertEqual(len(gets), 2)
+
+    def test_a_mailbox_s_retried_read_never_outlasts_its_wait(self):
+        # Why: as a reply's, a mailbox's read the door answers 503 was sent again after
+        # a backoff whatever its length, each try with the client's whole timeout: a wait of
+        # 100 ms read on past 300 ms and took a request that came after it. An empty page,
+        # then a 503, then (a third read, which must not be made) a request.
+        from fake import _event
+
+        c, gets = self.loopback(lambda n: None if n == 1 else _event(Message("late", "", b"x").encode(), n))
+        mailbox = c.mailbox("acme", "a10")
+        t0 = time.monotonic()
+        self.assertEqual(mailbox.next(wait=0.1), [])
+        self.assertLess(time.monotonic() - t0, 0.25)
+        time.sleep(0.4)  # (a third read, if one were still to come, has come by now)
+        self.assertEqual(len(gets), 2)
+
     def test_a_duplicate_reply_and_a_late_one_are_never_taken_for_the_next_request(self):
         # Why: an agent that dies before its commit answers again; a request given up is
         # answered late. Neither is taken for the next request (`OnlyItsReply`).

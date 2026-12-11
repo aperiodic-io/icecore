@@ -76,6 +76,7 @@ async fn export_holds(w: &mut Mesh, first: usize) {
     }
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^tenant "(\w+)" exporting stream "([\w/-]+)" as calls with the CLI gets a row a call, each with its request's messages and its answer's text$"#
 )]

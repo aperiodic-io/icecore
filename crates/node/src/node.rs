@@ -304,6 +304,11 @@ pub mod ext {
         fn durable(&self, batch: &Batch);
         /// A retention pass dropped what it dropped (`Node::forget_gone`).
         fn retained(&self);
+        /// Why the node is not ready (`/health` answers 503 with it, `/live` does not): the
+        /// cluster's control plane stopped for good on this node.
+        fn unready(&self) -> Option<&'static str> {
+            None
+        }
         /// The class a stream the config does not name is kept by: its tenant's (under the
         /// key `<tenant>/*`, which `LocalNode::class` makes: an append reads no key).
         fn class(&self, stream: &str) -> Option<StreamConfig>;
@@ -729,10 +734,14 @@ const WAL_PATIENCE: Duration = Duration::from_secs(10);
 /// node opened again in one process waits up to `patience` for the one before to let go (its
 /// WAL thread ends after the node is dropped), as for the control plane's log
 /// (`consensus::hold`); a second process given the same data directory then refuses to start.
-pub async fn open_wal(cfg: icecore_storage::Config, patience: Duration) -> Result<Wal> {
+pub async fn open_wal(
+    cfg: icecore_storage::Config,
+    delay: crate::wal::Delay,
+    patience: Duration,
+) -> Result<Wal> {
     let until = crate::clock::tokio_now() + patience;
     loop {
-        match Wal::open(cfg.clone()) {
+        match Wal::open_with(cfg.clone(), delay) {
             Err(e) if matches!(e.downcast_ref(), Some(icecore_storage::Error::Locked(_))) => {
                 if crate::clock::tokio_now() >= until {
                     bail!("another node holds this data directory: {e:#}");
@@ -1125,6 +1134,33 @@ pub fn write_durably(dir: &std::path::Path, files: Vec<(PathBuf, Vec<u8>)>) -> R
     // the renames are durable only once the directory is
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// Each of `names`' snapshots (empty where none was written), from `db` (streams.redb 12), with
+/// the file a node before kept each in (`snapshot_path`, PCS2) carried into it first, once
+/// (`Db::carry`). A file that does not read or decode is refused, and kept: once retention
+/// dropped the segments of a key, it is the only copy of its newest value.
+pub(crate) fn load_snapshots<'a>(
+    db: &crate::summary::Db,
+    dir: &std::path::Path,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, Compacted>> {
+    let mut out = HashMap::new();
+    for name in names {
+        let p = snapshot_path(dir, name);
+        if p.try_exists()? {
+            let b = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
+            decode_snapshot(&b).with_context(|| format!("{}", p.display()))?;
+            db.carry_snapshot(&p, name, &b)?;
+        }
+        let m = match db.snapshot(name)? {
+            Some(b) => decode_snapshot(&b)
+                .with_context(|| format!("streams.redb: stream {name:?}'s snapshot"))?,
+            None => Compacted::new(),
+        };
+        out.insert(name.to_string(), m);
+    }
+    Ok(out)
 }
 
 fn snapshot_path(dir: &std::path::Path, stream: &str) -> PathBuf {

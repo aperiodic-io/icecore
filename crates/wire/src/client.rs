@@ -36,7 +36,7 @@ struct Link {
 }
 
 /// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
-type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Frame>>);
+type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Ack>>);
 
 /// How long a node that failed is not asked (`Link::down_until`).
 const DOWN: Duration = Duration::from_millis(250);
@@ -103,7 +103,7 @@ impl Link {
         body: Bytes,
         window: usize,
         timeout: Duration,
-    ) -> Result<Frame> {
+    ) -> Result<Ack> {
         self.queue(c, body, window, timeout).await
     }
 
@@ -115,11 +115,11 @@ impl Link {
         body: Bytes,
         window: usize,
         timeout: Duration,
-    ) -> futures::future::BoxFuture<'static, Result<Frame>> {
+    ) -> futures::future::BoxFuture<'static, Result<Ack>> {
         if window == 0 {
             let t = crate::rpc::deadline(timeout, body.len());
             let (link, c) = (self.clone(), c.clone());
-            return Box::pin(async move { link.timed(&c, Kind::Append, body, t).await });
+            return Box::pin(async move { ack_of(link.timed(&c, Kind::Append, body, t).await) });
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let start = {
@@ -173,14 +173,10 @@ impl Link {
             // ack i is append i's, and an answer that is not one ack each fails them all (the
             // model's `ack_per_batch`): each is then retried on its own (`MeshClient::append`)
             let acks = match (kind, answer) {
-                (Kind::Append, a) => a.map(|f| vec![f]),
-                (_, a) => a.and_then(RpcClient::answer).and_then(|f| {
-                    let acks = decode_acks(f.body, group.len())?;
-                    Ok(acks
-                        .iter()
-                        .map(|a| Frame::new(Kind::Ack, f.req_id, a.encode()))
-                        .collect())
-                }),
+                (Kind::Append, a) => ack_of(a).map(|a| vec![a]),
+                (_, a) => a
+                    .and_then(RpcClient::answer)
+                    .and_then(|f| decode_acks(f.body, group.len())),
             };
             match acks {
                 Ok(acks) => {
@@ -296,6 +292,11 @@ async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClie
     Ok(Arc::new(c))
 }
 
+/// An `Append`'s answer as its ack: a refusal (`Kind::Error`) or any other frame is an error.
+fn ack_of(answer: Result<Frame>) -> Result<Ack> {
+    crate::proto::parse_frame_ack(&RpcClient::answer(answer?)?)
+}
+
 /// One attempt of an append at a node (`MeshClient::append`): Err if it was not sent (the
 /// node passed over, or not reached), else the node's answer. It runs to its end in a task
 /// of its own, even once another node settled the append: a node that does not answer is
@@ -306,10 +307,9 @@ async fn attempt(
     timeout: Duration,
     body: Bytes,
     window: usize,
-) -> std::result::Result<Result<Frame>, anyhow::Error> {
+) -> std::result::Result<Result<Ack>, anyhow::Error> {
     let c = link.conn(&token, timeout, true).await?;
-    let r = link.append(&c, body, window, timeout).await;
-    Ok(r.and_then(RpcClient::answer))
+    Ok(link.append(&c, body, window, timeout).await)
 }
 
 /// An append's first attempt, sent (`MeshClient::start_append`): its node, and its answer.
@@ -319,7 +319,7 @@ pub struct Started {
 }
 
 /// What an attempt at one node gives: its answer, or why none came.
-type Attempt = std::result::Result<Result<Frame>, anyhow::Error>;
+type Attempt = std::result::Result<Result<Ack>, anyhow::Error>;
 
 /// An attempt in flight at node `i`, as `append_started` waits for them.
 async fn fly(
@@ -615,8 +615,7 @@ impl MeshClient {
     ) -> Started {
         let body = encode_append(copies, batch);
         let answer = link.queue(c, body, self.append_window, self.rpc_timeout);
-        let answer =
-            tokio::spawn(async move { Attempt::Ok(answer.await.and_then(RpcClient::answer)) });
+        let answer = tokio::spawn(async move { Attempt::Ok(answer.await) });
         Started { node: i, answer }
     }
 
@@ -659,7 +658,7 @@ impl MeshClient {
             let now = crate::clock::now();
             let stop = refused.is_some() || old.is_some();
             if stop {
-                hedge = None; // (the attempts in flight are waited for: no deadline to spin on)
+                hedge = None; // (the attempts in flight are waited for, up to the deadline)
             } else if flying.is_empty() || hedge.is_some_and(|t| now >= t) {
                 hedge = None;
                 // the next node not passed over and not sent it yet: a hedge's of `nodes`
@@ -694,17 +693,22 @@ impl MeshClient {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
-            let (i, r) = match hedge {
-                Some(t) => tokio::select! {
-                    r = flying.next() => r,
-                    _ = tokio::time::sleep_until(t) => continue,
-                },
-                None => flying.next().await,
+            // (an attempt in flight is waited for until the hedge or the deadline, not its own
+            // rpc_timeout past it: given up on there, the outcome unknown, model `Deadline`)
+            let end = start + self.append_deadline;
+            let (i, r) = tokio::select! {
+                r = flying.next() => r,
+                _ = tokio::time::sleep_until(hedge.map_or(end, |t| t.min(end))) => {
+                    if crate::clock::now() >= end {
+                        bail!("append outcome unknown after {attempts} attempts: {last_err}");
+                    }
+                    continue;
+                }
             }
             .expect("an attempt in flight");
             busy.retain(|&b| b != i);
             let r = r.unwrap_or_else(|e| Ok(Err(e.into())));
-            match r.map(|f| f.and_then(|f| crate::proto::parse_frame_ack(&f))) {
+            match r {
                 // a deployment to fix, not a node to fail over from
                 Err(e) if e.root_cause().is::<OldProtocol>() => old = Some(e),
                 // (a node that cannot be reached was not sent the batch)
@@ -1288,6 +1292,25 @@ mod props {
             "retried until its deadline: {took:?}"
         );
         // (given up once past it, not at the next dial of the node, `DOWN` later)
+        assert!(took < Duration::from_millis(450), "given up late: {took:?}");
+    }
+
+    /// Why: `append_deadline` is how long an append may take (a gateway sets it to answer its
+    /// own client in time, an earlier change's class of bug): an attempt sent just before it, at a node
+    /// that never answers, is not waited for its whole `rpc_timeout` past it.
+    #[test]
+    fn an_attempt_in_flight_does_not_outlast_the_append_deadline() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = MeshClient::new(vec![frozen()], String::new()).unwrap();
+        Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
+        let b = batch(0, 0, 1).bytes;
+        let start = crate::clock::now();
+        let r = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
+        });
+        let took = crate::clock::now() - start;
+        let e = r.expect("given up within 10 s").expect_err("no answer");
+        assert!(e.to_string().contains("outcome unknown"), "{e}");
         assert!(took < Duration::from_millis(450), "given up late: {took:?}");
     }
 
@@ -2274,7 +2297,7 @@ mod model_append_many {
             *link.waiting.lock() = (vec![(encode_append(1, &batch(0)), tx)], 1);
             link.send_waiting(closed, Duration::from_secs(5)).await;
             let ack = rx.await.unwrap().expect("sent on the live connection");
-            assert!(Ack::decode(ack.body).unwrap().is_success());
+            assert!(ack.is_success());
             assert_eq!(seen.lock().len(), 1);
         });
     }
@@ -2449,14 +2472,15 @@ mod model_append_many {
         /// stored. Each append is acknowledged with the ack
         /// naming its own batch; a node never holds more than `window` of a connection's frames
         /// unanswered, a frame of one is an `Append`, and with no fault fewer frames than appends
-        /// go (those waiting went together); a frame whose answer is
+        /// go (those waiting went together); with a window of 0, each goes alone, as an
+        /// `Append`, at once; a frame whose answer is
         /// `Unknown` for an append, short or never comes has each of its appends retried. The
         /// runtime's clock is paused, and moves only while nothing can run: a runner that stalled
         /// the test for its deadline failed an append that was on its way (CI: "append 0 was
         /// not answered", `Fault::Close`). (`props::paused`)
         #[test]
         fn each_append_gets_its_own_ack_and_those_waiting_go_together(
-            window in 1usize..4,
+            window in 0usize..4,
             n in 1usize..10,
             fault in prop::sample::select(vec![Fault::None, Fault::Unknown, Fault::Short, Fault::Close]),
         ) {
@@ -2493,9 +2517,13 @@ mod model_append_many {
                     prop_assert_eq!(*k == Kind::Append, parts.len() == 1, "{:?}", k);
                 }
                 let most = most.load(Ordering::Relaxed);
-                prop_assert!(most <= window, "{} frames unanswered, window {}", most, window);
+                if window == 0 {
+                    prop_assert!(seen.iter().all(|(k, _)| *k == Kind::Append), "{:?}", seen);
+                } else {
+                    prop_assert!(most <= window, "{} frames unanswered, window {}", most, window);
+                }
                 // (two or more wait for the window: they go together)
-                if matches!(fault, Fault::None) && n >= window + 2 {
+                if matches!(fault, Fault::None) && window > 0 && n >= window + 2 {
                     prop_assert!(seen.len() < n, "{} frames for {} appends", seen.len(), n);
                 }
                 Ok(())

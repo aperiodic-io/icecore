@@ -371,6 +371,10 @@ fn a_started_node_answers_its_probes_as_serving_and_a_failed_start_frees_the_por
     let node = rt.block_on(Node::start(c.clone())).unwrap();
     assert_eq!(get(addr, "/live"), Some((200, "ok\n".into())));
     assert_eq!(get(addr, "/health"), Some((200, "ok\n".into())));
+    // a cluster's hooks that say nothing of the node's readiness (`Ext::unready`'s default,
+    // which only a cluster whose control plane stopped overrides): still serving
+    let _x = super::fake_ext::Fake::default().attach(&node);
+    assert_eq!(get(addr, "/health"), Some((200, "ok\n".into())));
     assert_eq!(get(addr, "/started").map(|a| a.0), Some(404));
     assert!(
         get(addr, "/metrics")

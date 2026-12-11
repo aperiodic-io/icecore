@@ -54,6 +54,7 @@ pub mod durable;
 pub mod export;
 pub mod frames;
 pub mod http;
+pub(crate) mod lru;
 pub mod mcp;
 pub mod otlp;
 pub mod serve;
@@ -246,6 +247,18 @@ type Opened = (
 /// What makes a gateway's tenancy (`admit::Admit`) of the nodes' client.
 pub type MakeAdmit = fn(&icecore_client::Client) -> Arc<dyn admit::Admit>;
 
+/// The products a gateway this crate opens serves above the door's routes, in the order the
+/// door asks them (`http::Adapter`): Durable Streams, the LLM proxy, MCP, A2A, OTLP.
+pub const PRODUCTS: http::Products = |cfg| {
+    Ok(vec![
+        Arc::new(durable::Durable::default()),
+        Arc::new(http::proxy::Proxy::new(cfg)?),
+        Arc::new(mcp::Mcp::new(cfg)),
+        Arc::new(a2a::A2a::new(cfg)?),
+        Arc::new(otlp::Otlp::default()),
+    ])
+};
+
 /// The tenancy of a gateway this crate opens: the operator's tokens alone (`admit::Operator`;
 /// the Enterprise gateway's is icecore-tenancy's).
 pub const DEFAULT_ADMIT: MakeAdmit = |_| Arc::new(admit::Operator);
@@ -265,7 +278,7 @@ pub(crate) fn doors(cfg: &Config, make: MakeAdmit) -> Result<Opened> {
     // listen (`Shared`)
     let shared = frames::Shared::open(cfg, make).context("config")?;
     let door = (cfg.listen_http.is_some())
-        .then(|| http::Http::open_with(cfg, shared.clone()))
+        .then(|| http::Http::open_with(cfg, shared.clone(), PRODUCTS))
         .transpose()?;
     let gw = (cfg.listen_tcp.is_some()).then(|| Gateway::open_with(cfg.clone(), shared.clone()));
     Ok((door, gw, shared))
@@ -276,19 +289,31 @@ pub async fn open(cfg: Config) -> Result<Doors> {
     open_with(cfg, DEFAULT_ADMIT).await
 }
 
-/// Opens the doors `cfg` names, with the tenancy `make` makes.
+/// A door's socket, bound, and its TLS prepared, not yet served (`Gateway::bind`, `Http::bind`).
+pub(crate) struct Bound {
+    l: tokio::net::TcpListener,
+    at: SocketAddr,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+}
+
+/// Opens the doors `cfg` names, with the tenancy `make` makes. Every socket is bound and every
+/// TLS prepared before a task is spawned (a door's, the tenancy's meter): an error drops what
+/// was bound, and starts nothing.
 pub async fn open_with(cfg: Config, make: MakeAdmit) -> Result<Doors> {
     let (door, gw, shared) = doors(&cfg, make)?;
+    let frames = match (cfg.listen_tcp, &gw) {
+        (Some(at), Some(gw)) => Some(gw.bind(at).await?),
+        _ => None,
+    };
+    let http = match (cfg.listen_http, &door) {
+        (Some(at), Some(door)) => Some(door.bind(at).await?),
+        _ => None,
+    };
     shared.admit.spawn(&cfg);
-    let frames = match (cfg.listen_tcp, gw) {
-        (Some(at), Some(gw)) => Some(gw.spawn_listener(at).await?),
-        _ => None,
-    };
-    let http = match (cfg.listen_http, door) {
-        (Some(at), Some(door)) => Some(door.spawn_listener(at).await?),
-        _ => None,
-    };
-    Ok(Doors { frames, http })
+    Ok(Doors {
+        frames: gw.zip(frames).map(|(gw, b)| gw.listen(b)),
+        http: door.zip(http).map(|(door, b)| door.listen(b)),
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +335,32 @@ mod model {
             let open = |d: Option<std::net::SocketAddr>| d.is_some_and(|a| a.port() != 0);
             assert_eq!((open(doors.frames), open(doors.http)), (tcp, http));
         }
+    }
+
+    /// Why: a gateway that fails to start left its first door's listener task holding its socket,
+    /// so an in-process retry met `AddrInUse` on the address that was free, even after the
+    /// operator freed the one that was not (audit 2026-12-10, "Failed gateway startup retains
+    /// resources"). The sockets are bound before any task is spawned, so an error drops them.
+    #[tokio::test]
+    async fn a_gateway_whose_startup_fails_gives_back_the_address_it_bound() {
+        let free = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let frames = free();
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = serde_json::json!({
+            "listen_tcp": frames, "listen_http": taken.local_addr().unwrap(),
+            "nodes": ["tcp://127.0.0.1:1"], "node_token": "tok",
+            "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
+        });
+        let cfg: super::Config = serde_json::from_value(cfg).unwrap();
+        assert!(super::open(cfg).await.is_err());
+        // (the listener task, were there one, gets to run)
+        tokio::task::yield_now().await;
+        tokio::net::TcpListener::bind(frames)
+            .await
+            .expect("the frames door's address is free again");
     }
 
     /// Why: the gateway this crate opens is the Community one (`admit::Operator`): a token's

@@ -15,9 +15,8 @@
 //! - **An `Origin` not named in `Config::cors_origins` is 403**, before anything else: a page
 //!   in a browser that reaches the door is not an agent (DNS rebinding), and `*` admits none
 //!   here (`origins`).
-use crate::admit::Use;
 use crate::http::{
-    Body, Http, READ_BYTES, Refusal, Tenant, Waited, code, json as answer_json, page, refuse,
+    Body, Http, READ_BYTES, Refusal, Tenant, code, json as answer_json, page, refuse,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -100,36 +99,50 @@ pub fn header_value(raw: &str) -> Option<String> {
     }
 }
 
+/// A JSON-RPC 2.0 request's envelope in `body` (MCP's and A2A's): its id (None: a
+/// notification, a request only where `notify`), method and params (an object, `{}` if
+/// none). A refusal carries the request's id where it has a valid one (a string or a number).
+pub fn envelope(body: &[u8], notify: bool) -> Result<(Option<Value>, String, Value), Fail> {
+    let null = Value::Null;
+    let msg: Value = serde_json::from_slice(body)
+        .map_err(|e| fail(400, &null, err::PARSE, format!("not JSON: {e}")))?;
+    // (a batch is no request of MCP's since 2025-06-18, nor of A2A's)
+    let Some(m) = msg.as_object() else {
+        return Err(fail(
+            400,
+            &null,
+            err::INVALID_REQUEST,
+            "a request is one JSON-RPC object",
+        ));
+    };
+    let id = m.get("id").filter(|id| id.is_string() || id.is_number());
+    let bad = |why: &str| Err(fail(400, id.unwrap_or(&null), err::INVALID_REQUEST, why));
+    if m.get("jsonrpc") != Some(&json!("2.0")) {
+        return bad("not JSON-RPC 2.0");
+    }
+    if id.is_none() && m.get("id").is_some() {
+        return bad("an id is a string or a number");
+    }
+    if id.is_none() && !notify {
+        return bad("a request has an id, a string or a number");
+    }
+    let Some(method) = m.get("method").and_then(Value::as_str) else {
+        return bad("no method");
+    };
+    let params = m.get("params").cloned().unwrap_or(json!({}));
+    if !params.is_object() {
+        return bad("params are an object");
+    }
+    Ok((id.cloned(), method.into(), params))
+}
+
 /// The request in `body`, checked against its headers (`header`: a value by its lower-case
 /// name, as sent). The era is the body's: `initialize` is legacy; a `_meta` that names a
 /// version, or an `MCP-Protocol-Version` of `MODERN`, is modern; anything else is legacy.
 pub fn parse(header: impl Fn(&str) -> Option<String>, body: &[u8]) -> Result<Rpc, Fail> {
-    let null = Value::Null;
-    let bad = |why: &str| fail(400, &null, err::INVALID_REQUEST, why);
-    let msg: Value = serde_json::from_slice(body)
-        .map_err(|e| fail(400, &null, err::PARSE, format!("not JSON: {e}")))?;
-    // (a batch is no request of a revision since 2025-06-18)
-    let Some(m) = msg.as_object() else {
-        return Err(bad("a request is one JSON-RPC object"));
-    };
-    if m.get("jsonrpc") != Some(&json!("2.0")) {
-        return Err(bad("not JSON-RPC 2.0"));
-    }
-    let id = m.get("id").cloned();
-    if id
-        .as_ref()
-        .is_some_and(|id| !id.is_string() && !id.is_number())
-    {
-        return Err(bad("an id is a string or a number"));
-    }
+    let (id, method, params) = envelope(body, true)?;
     let at = id.clone().unwrap_or(Value::Null);
-    let Some(method) = m.get("method").and_then(Value::as_str) else {
-        return Err(fail(400, &at, err::INVALID_REQUEST, "no method"));
-    };
-    let params = m.get("params").cloned().unwrap_or(json!({}));
-    if !params.is_object() {
-        return Err(fail(400, &at, err::INVALID_REQUEST, "params are an object"));
-    }
+    let method = method.as_str();
     let meta = &params["_meta"];
     let said = meta.get("io.modelcontextprotocol/protocolVersion");
     let version = header("mcp-protocol-version");
@@ -202,6 +215,33 @@ pub fn parse(header: impl Fn(&str) -> Option<String>, body: &[u8]) -> Result<Rpc
         }
     }
     Ok(rpc(true))
+}
+
+/// MCP (`/mcp`) as a product of the door: the `Origin`s it serves (`origins`).
+pub struct Mcp {
+    pub(crate) origins: Vec<String>,
+}
+
+impl Mcp {
+    pub fn new(cfg: &crate::Config) -> Mcp {
+        Mcp {
+            origins: origins(&cfg.cors_origins),
+        }
+    }
+}
+
+impl crate::http::Adapter for Mcp {
+    fn take(
+        &self,
+        door: &std::sync::Arc<Http>,
+        req: Request<Incoming>,
+    ) -> Result<crate::http::Answer, Request<Incoming>> {
+        if req.uri().path() != "/mcp" {
+            return Err(req);
+        }
+        let door = door.clone();
+        Ok(Box::pin(async move { door.mcp(req).await }))
+    }
 }
 
 /// The `Origin`s `/mcp` serves, of the door's CORS origins: those named, never `*`.
@@ -652,7 +692,8 @@ impl Http {
         let origin = req.headers().get(ORIGIN);
         if origin.is_some_and(|o| {
             !self
-                .mcp_origins
+                .part::<Mcp>()
+                .origins
                 .iter()
                 .any(|a| a.as_bytes() == o.as_bytes())
         }) {
@@ -668,7 +709,6 @@ impl Http {
             return Ok(r);
         }
         let tenant = self.tenant(&req).await?;
-        tenant.meter(Use::Requests, 1);
         let header = |name: &str| {
             let v = req.headers().get(name)?;
             Some(String::from_utf8_lossy(v.as_bytes()).into_owned())
@@ -758,25 +798,17 @@ impl Http {
                     );
                 };
                 let deadline = crate::clock::tokio_now() + Duration::from_millis(timeout_ms);
-                let mut cursor = cursor;
+                let (mut cursor, mut woke) = (cursor, false);
                 loop {
                     let (events, next) = self.read_as(tenant, &stream, &cursor, READ_BYTES).await?;
                     let left = deadline.saturating_duration_since(crate::clock::tokio_now());
                     if !events.is_empty() || left.is_zero() {
                         return Ok(page(&events, &next));
                     }
+                    // (the read after says why, if no node is left)
                     let from = self.reader(&stream, &next)?;
-                    // Limitation: from a page's position behind an event whose chunks are on their
-                    // way the wait ends at once, so this reads every 10 ms until the event is
-                    // whole or the wait is over; from the reader's own read position if it costs
-                    match self.wait_past(&stream, from.cursor(), left).await {
-                        Waited::More => tokio::time::sleep(Duration::from_millis(10)).await,
-                        // (the read after the pause says why, if no node is left)
-                        Waited::NoNode => {
-                            tokio::time::sleep(left.min(Duration::from_secs(1))).await;
-                        }
-                        Waited::Nothing => {}
-                    }
+                    self.wait_live(&stream, from.cursor(), left, &mut woke)
+                        .await;
                     cursor = next;
                 }
             }
@@ -1834,7 +1866,8 @@ mod model {
     async fn the_endpoint_answers_what_the_transport_says() {
         let good = "https://agents.example";
         let (at, _node, _dir) = door(|h| {
-            (h.mcp_origins, h.body_timeout) = (vec![good.into()], Duration::from_millis(200));
+            h.part_mut::<Mcp>().origins = vec![good.into()];
+            h.body_timeout = Duration::from_millis(200);
         })
         .await;
         let (head, body) = modern("tools/list", json!({}));

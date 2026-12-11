@@ -168,8 +168,27 @@ enum Key {
     Link(crate::share::KeyOf),
 }
 
+/// A product served at paths of its own above the door's routes (Durable Streams, the LLM
+/// proxy, MCP, A2A, OTLP), with its own state: the door asks each in order (`Http::serve`,
+/// after `/health`, `/ui` and a preflight, before its own routes), and the first that takes
+/// a request answers it. A product's code reaches its state by `Http::part`.
+pub trait Adapter: std::any::Any + Send + Sync {
+    /// Takes `req` if it is this product's (Err gives it back, as it came, moved not copied),
+    /// to answer it on `door`.
+    #[allow(clippy::result_large_err)]
+    fn take(&self, door: &Arc<Http>, req: Request<Incoming>) -> Result<Answer, Request<Incoming>>;
+}
+
+/// An adapter's answer to a request it took.
+pub type Answer = futures_util::future::BoxFuture<'static, Result<Response<Body>, Refusal>>;
+
+/// What makes the products a door serves (`Adapter`), in the order it asks them, of `cfg`.
+pub type Products = fn(&Config) -> Result<Vec<Arc<dyn Adapter>>>;
+
 pub struct Http {
     pub(crate) client: Client,
+    /// The products served above the door's routes, in the order they are asked.
+    adapters: Vec<Arc<dyn Adapter>>,
     tenants: Vec<Arc<Tenant>>,
     /// The tenancy and the tokens', as the frames door holds them too.
     pub shared: Shared,
@@ -181,10 +200,8 @@ pub struct Http {
     /// The owners of the streams claimed through this door.
     owners: parking_lot::Mutex<Owners<Held>>,
     /// The sessions this door writes: a producer each, with the stream's arena.
-    writers: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Writer>>>>,
+    writers: parking_lot::Mutex<crate::lru::Lru<String, Arc<tokio::sync::Mutex<Writer>>>>,
     pub(crate) open_streams: usize,
-    /// The Durable Streams streams this door serves (`durable`).
-    pub(crate) durable: crate::durable::Streams,
     /// The bytes the writers hold together, and the most they may (`Config::writers_bytes`).
     held: Arc<AtomicUsize>,
     writers_bytes: usize,
@@ -198,32 +215,19 @@ pub struct Http {
     pub(crate) tail_max: Option<Duration>,
     /// `Config::write_timeout_ms` (`icecore_node::stalled::Stalled`).
     write_timeout: Duration,
-    /// The spans `POST /v1/traces` stored lately, and is storing, a tenant (`crate::otlp::Spans`).
-    pub(crate) spans: parking_lot::Mutex<crate::otlp::Spans>,
-    /// The origins `/mcp` serves (`mcp::origins`).
-    pub(crate) mcp_origins: Vec<String>,
     pub(crate) tails: Arc<Semaphore>,
     conns: Arc<Semaphore>,
     pub(crate) tls: Option<icecore_node::node::TlsConfig>,
-    /// `Config::public_url` (`a2a::public_url`).
-    pub(crate) public_url: Option<String>,
     /// `KEEP_ALIVE` (a field for its test, which does not wait that long).
     pub keep_alive: Duration,
-    /// How long a Durable Streams long poll waits (`durable::LONG_POLL`; a field for tests).
-    pub long_poll: Duration,
-    /// How long a Durable Streams SSE response lasts (`durable::SSE_FOR`; a field for tests).
-    pub sse_for: Duration,
     /// `FORK_TIMEOUT` (a field for its test).
     pub(crate) fork_timeout: Duration,
     /// `Config::share_secret`: the key of the share links (`share`); None: none are given.
     pub(crate) share_secret: Option<Vec<u8>>,
     /// `Config::cors_origins`.
     pub(crate) cors_origins: Vec<String>,
-    proxy: proxy::Proxy,
     /// `DIGEST_BYTES` (a field for its test).
     digest_bytes: u32,
-    /// `a2a::TASK_EVENTS` (a field for its test).
-    pub(crate) a2a_events: u64,
 }
 
 /// Tails a tenant's share links have open at once: links are public, and hold none of the
@@ -255,16 +259,28 @@ static UI_CSP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     )
 });
 
+/// A request with a share link that is not a read, a tail or a digest of its stream.
+pub const SHARE_ONLY_READS: &str = "a share link reads, tails and digests its stream: nothing else";
+
+/// Whether `req` comes with a share link (`Icecore-Share`, or `?share=`): a product's request
+/// with one is refused 403 (`SHARE_ONLY_READS`), never served by the token it also names.
+pub fn names_a_share(req: &Request<Incoming>) -> bool {
+    let query = params(req.uri().query().unwrap_or("")).unwrap_or_default();
+    req.headers().contains_key("icecore-share") || query.contains_key("share")
+}
+
 /// The fewest bytes of a `share_secret`: an HMAC-SHA256 key of less is weaker than its tag.
 pub const MIN_SHARE_SECRET: usize = 32;
 
 impl Http {
     pub fn open(cfg: &Config) -> Result<Arc<Http>> {
-        Http::open_with(cfg, Shared::open(cfg, crate::DEFAULT_ADMIT)?)
+        let shared = Shared::open(cfg, crate::DEFAULT_ADMIT)?;
+        Http::open_with(cfg, shared, crate::PRODUCTS)
     }
 
-    /// `open`, holding with the frames door what they `share` (`icecore_gateway::open`).
-    pub fn open_with(cfg: &Config, shared: Shared) -> Result<Arc<Http>> {
+    /// `open`, holding with the frames door what they `share` (`icecore_gateway::open`), and
+    /// serving the products `products` makes.
+    pub fn open_with(cfg: &Config, shared: Shared, products: Products) -> Result<Arc<Http>> {
         let client = shared.client.clone();
         // (a gateway's own writer: no two gateways, and no two starts of one, share it)
         let nonce: u64 = rand::random();
@@ -276,6 +292,7 @@ impl Http {
             "share_secret is at least {MIN_SHARE_SECRET} bytes"
         );
         let mut door = Http {
+            adapters: products(cfg)?,
             places: Default::default(),
             share_secret,
             cors_origins: cfg.cors_origins.clone(),
@@ -293,20 +310,12 @@ impl Http {
             body_timeout: Duration::from_millis(cfg.body_timeout_ms.max(1)),
             tail_max: (cfg.tail_max_ms > 0).then(|| Duration::from_millis(cfg.tail_max_ms)),
             write_timeout: Duration::from_millis(cfg.write_timeout_ms.max(1)),
-            spans: parking_lot::Mutex::new(crate::otlp::Spans::new(crate::otlp::SEEN)),
-            mcp_origins: crate::mcp::origins(&cfg.cors_origins),
             tails: Arc::new(Semaphore::new(MAX_TAILS)),
             conns: Arc::new(Semaphore::new(crate::frames::MAX_CONNS)),
             tls: cfg.tls.clone(),
-            public_url: crate::a2a::public_url(cfg.public_url.as_deref())?,
             keep_alive: KEEP_ALIVE,
-            durable: Default::default(),
-            long_poll: crate::durable::LONG_POLL,
-            sse_for: crate::durable::SSE_FOR,
             fork_timeout: FORK_TIMEOUT,
-            proxy: proxy::Proxy::new(cfg)?,
             digest_bytes: DIGEST_BYTES,
-            a2a_events: crate::a2a::TASK_EVENTS,
         };
         for (t, held) in door.shared.tenants.clone() {
             let tenant = Tenant {
@@ -319,6 +328,24 @@ impl Http {
             door.tenants.push(Arc::new(tenant));
         }
         Ok(Arc::new(door))
+    }
+
+    /// The state of product `T`, which this door serves: called by `T`'s own code alone.
+    pub fn part<T: Adapter>(&self) -> &T {
+        let mut all = self
+            .adapters
+            .iter()
+            .map(|a| a.as_ref() as &dyn std::any::Any);
+        all.find_map(|a| a.downcast_ref())
+            .expect("a product this door serves")
+    }
+
+    /// `part`, to change before the door serves (`Arc::get_mut`): its tests' settings.
+    pub fn part_mut<T: Adapter>(&mut self) -> &mut T {
+        let all = self.adapters.iter_mut().filter_map(Arc::get_mut);
+        let mut all = all.map(|a| a as &mut dyn std::any::Any);
+        all.find_map(|a| a.downcast_mut())
+            .expect("a product this door serves, held once")
     }
 
     /// The tails of the tenant under `prefix` that comes with keys, and of its links.
@@ -336,12 +363,27 @@ impl Http {
 
     /// Listens at `at`, and returns where (the config may ask for port 0).
     pub async fn spawn_listener(self: &Arc<Self>, at: SocketAddr) -> Result<SocketAddr> {
+        Ok(self.listen(self.bind(at).await?))
+    }
+
+    /// The socket at `at` and the TLS of the door, no task spawned: an error later in startup
+    /// drops the socket with it (`crate::open_with`).
+    pub(crate) async fn bind(&self, at: SocketAddr) -> Result<crate::Bound> {
         let l = tokio::net::TcpListener::bind(at).await?;
-        let at = l.local_addr()?;
         let tls = match &self.tls {
             Some(t) => Some(icecore_wire::transport::acceptor(&t.cert, &t.key)?),
             None => None,
         };
+        Ok(crate::Bound {
+            at: l.local_addr()?,
+            l,
+            tls,
+        })
+    }
+
+    /// Listens on what `bind` bound, and says where.
+    pub(crate) fn listen(self: &Arc<Self>, b: crate::Bound) -> SocketAddr {
+        let crate::Bound { l, at, tls } = b;
         tracing::info!("gateway's HTTP door listening on {at}");
         // writers idle past `writer_idle` let go of their arenas
         let door = Arc::downgrade(self);
@@ -390,7 +432,7 @@ impl Http {
                 });
             }
         });
-        Ok(at)
+        at
     }
 
     /// The tenant a request's bearer token names: every token of the config is compared,
@@ -403,8 +445,19 @@ impl Http {
         self.tenant_of(bearer, "Authorization: Bearer").await
     }
 
-    /// The tenant of `token`, as `tenant` says; `header`: where a request carries it.
+    /// The tenant of `token`, as `tenant` says, metered the request (every product's: each
+    /// request is found its tenant once); `header`: where a request carries it.
     async fn tenant_of(&self, token: Option<&str>, header: &str) -> Result<Arc<Tenant>, Refusal> {
+        let t = self.token_tenant(token, header).await?;
+        t.meter(Use::Requests, 1);
+        Ok(t)
+    }
+
+    async fn token_tenant(
+        &self,
+        token: Option<&str>,
+        header: &str,
+    ) -> Result<Arc<Tenant>, Refusal> {
         let unknown = || {
             refuse(
                 StatusCode::UNAUTHORIZED,
@@ -503,7 +556,7 @@ impl Http {
         Ok(r)
     }
 
-    /// The reader a share link stands for (`share::verify`): the tenant it is metered to,
+    /// The reader a share link stands for (`share::verify`), metered the request: the tenant it is metered to,
     /// reading exactly its stream, on a read, a tail or a digest of that stream and nothing else. 401:
     /// not a share this gateway gave, or expired; 403: another request or another stream.
     async fn shared(&self, route: &Route, share: &str) -> Result<Arc<Tenant>, Refusal> {
@@ -525,10 +578,7 @@ impl Http {
                 &thread
             }
             _ => {
-                return refuse(
-                    StatusCode::FORBIDDEN,
-                    "a share link reads, tails and digests its stream: nothing else",
-                );
+                return refuse(StatusCode::FORBIDDEN, SHARE_ONLY_READS);
             }
         };
         // (exactly its stream: not one its name is a prefix of)
@@ -562,13 +612,15 @@ impl Http {
             write: false,
             append_bytes_per_s: None,
         };
-        Ok(Arc::new(Tenant {
+        let t = Arc::new(Tenant {
             cfg,
             held,
             key,
             expires_s: Some(claims.e),
             tails: links,
-        }))
+        });
+        t.meter(Use::Requests, 1);
+        Ok(t)
     }
 
     /// What the nodes say a key opens now: a token's, or a link's key by name.
@@ -632,22 +684,13 @@ impl Http {
             (&Method::OPTIONS, _) => return self.preflight(&req),
             _ => {}
         }
-        // the Durable Streams protocol's own layout (`durable`)
-        if let Some(name) = req.uri().path().strip_prefix(crate::durable::PATH) {
-            let name = name.to_string();
-            let tenant = self.tenant(&req).await?;
-            tenant.meter(Use::Requests, 1);
-            return crate::durable::serve(self, &tenant, &name, req).await;
-        }
-        if let Some((upstream, path)) = proxy::route(req.uri().path()) {
-            let (upstream, path) = (upstream.to_string(), path.to_string());
-            return self.proxy(&upstream, path, req).await;
-        }
-        if req.uri().path() == "/mcp" {
-            return self.mcp(req).await;
-        }
-        if let Some((agent, card)) = crate::a2a::route(req.uri().path()) {
-            return self.a2a(agent, card, req).await;
+        // the products' own layouts, in order
+        let mut req = req;
+        for a in &self.adapters {
+            match a.take(self, req) {
+                Ok(answer) => return answer.await,
+                Err(r) => req = r,
+            }
         }
         let Some(route) = route(req.method(), req.uri().path()) else {
             return refuse(StatusCode::NOT_FOUND, "no such request");
@@ -669,10 +712,7 @@ impl Http {
             None => self.tenant(&req).await?,
         };
         let tenant = &*held;
-        tenant.meter(Use::Requests, 1);
         match route {
-            Route::Traces => crate::otlp::post::<crate::otlp::Span>(self, held.clone(), req).await,
-            Route::Logs => crate::otlp::post::<crate::otlp::Log>(self, held.clone(), req).await,
             Route::Append(stream) => {
                 scoped(tenant.cfg.writes(&stream), &stream)?;
                 self.append(tenant, &stream, req).await

@@ -5,6 +5,17 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
   repair copies it back when it returns. Subscribers see every acknowledged batch, per writer
   in sequence order.
 
+  # Placement rule config_agree (crates/models/src/mesh_b.rs): a node on its config's list (a
+  # cluster never given one by `place`) that once heard a majority of that list go by it is no
+  # joiner, and answers as before with a node down (an earlier change's review).
+  Scenario: A two-node cluster that was never given a list serves a reader caught up with one node down
+    Given a 2-node cluster with 4 MiB segments
+    When a writer appends 2 batches of 2000 bytes to stream "s" with 2 copies
+    And the cluster has settled
+    And node 1 is stopped
+    And repair runs on node 0 with node 1 down
+    Then an SDK reader of stream "s" that asks node 0 first reads both of its events
+
   # A batch acknowledged on 2 copies is on 2 of the 3 nodes, and a reader is caught up only when
   # enough of the stream's nodes said they have nothing more that one of them holds every
   # acknowledged batch (any 2 of 3, as the stream's end is counted). One node that was down when
@@ -169,7 +180,8 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     When node 0 is frozen
     And 8 producers append batches of 1000 bytes with 2 copies for 6 seconds, each trying node 0 first
     Then 99 of every 100 of their appends were acknowledged within 250 milliseconds
-    And every one of their appends was acknowledged within 1 seconds
+    And every one of their appends was acknowledged before the client's timeout
+    And no producer waited over a third of the client's timeout more than once
     When the frozen nodes run again
     And repair has run on every node
     Then the clients' history checks out against what every node serves
@@ -181,7 +193,8 @@ Feature: The mesh replicates every acknowledged batch and keeps serving through 
     Given a 3-node cluster with 4 MiB segments
     When 8 producers append batches of 1000 bytes with 2 copies for 6 seconds, each trying node 0 first, and it is frozen 2 seconds in
     Then 99 of every 100 of their appends were acknowledged within 250 milliseconds
-    And every one of their appends was acknowledged within 1 seconds
+    And every one of their appends was acknowledged before the client's timeout
+    And no producer waited over a third of the client's timeout more than once
     When the frozen nodes run again
     And repair has run on every node
     Then the clients' history checks out against what every node serves

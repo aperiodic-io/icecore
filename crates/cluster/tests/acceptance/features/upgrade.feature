@@ -174,6 +174,28 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     Then agent "first"'s next append to stream "session-1" is refused, as another owner took over
     And agent "second" reads every acknowledged event of stream "session-1" at its number, 10 of them
 
+  # streams.redb 12: a node of the previous release kept each compacted stream's snapshot in
+  # compact/<hex>.snap (PCS2). A node of this release carries each into streams.redb at its first
+  # start, once, and removes the file: the newest value of every key outlives the upgrade and
+  # every restart after it, and the log replayed past the snapshot is still newer than it.
+  Scenario: A compacted stream's newest values are read back after an upgrade and a restart
+    Given nodes of the previous release
+    And a 3-node cluster with 1 MiB segments, where stream "state" is compacted
+    When a writer puts 0 = 10, 1 = 11, 0 = 12 to stream "state", a batch each
+    And retention has run on every node
+    Then every node's data directory holds a snapshot file of stream "state"
+    When a writer puts 2 = 20 to stream "state", a batch each
+    And node 0 is restarted on this release
+    And node 1 is restarted on this release
+    And node 2 is restarted on this release
+    And node 0 is killed and restarted
+    And node 1 is killed and restarted
+    And node 2 is killed and restarted
+    Then no node's data directory holds a snapshot file of stream "state"
+    And node 0 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
+    And node 1 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
+    And node 2 answers the newest values of stream "state" as 0 = 12, 1 = 11, 2 = 20
+
   # Placement format 4 (crates/models/src/mesh_b.rs, the reader across a move): a node of this
   # release reads the previous release's placement (format 3; an earlier list in it reads as a
   # config list, which places nothing, so a node mid-move is new to its streams till it

@@ -27,9 +27,11 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zeebo/xxh3"
@@ -520,9 +522,11 @@ type Client struct {
 	RPCTimeout, AppendDeadline time.Duration
 }
 
+// link is a node's connection: c, read without a lock (an append queued under a producer's lock
+// never waits for a dial: an earlier change), and mu, held by the one dial at a time.
 type link struct {
 	mu sync.Mutex
-	c  *conn
+	c  atomic.Pointer[conn]
 }
 
 // Connect makes a client for the nodes at `nodes` (tcp://host:port each, or tls://host:port of
@@ -554,9 +558,8 @@ func (cl *Client) Close() error {
 	for i := range cl.links {
 		l := &cl.links[i]
 		l.mu.Lock()
-		if l.c != nil {
-			l.c.fail(errors.New("client closed"))
-			l.c = nil
+		if c := l.c.Swap(nil); c != nil {
+			c.fail(errors.New("client closed"))
 		}
 		l.mu.Unlock()
 	}
@@ -601,14 +604,13 @@ func (cl *Client) dial(ctx context.Context, i int) (*conn, error) {
 // link is node i's connection, dialled by deadline d if it has none open.
 func (cl *Client) link(ctx context.Context, i int, d time.Time) (*conn, error) {
 	l := &cl.links[i]
+	if c := l.open(); c != nil {
+		return c, nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.c != nil {
-		select {
-		case <-l.c.done:
-		default:
-			return l.c, nil
-		}
+	if c := l.open(); c != nil { // (another's dial, while this one waited)
+		return c, nil
 	}
 	ctx, cancel := context.WithDeadline(ctx, d)
 	defer cancel()
@@ -616,8 +618,22 @@ func (cl *Client) link(ctx context.Context, i int, d time.Time) (*conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.c = c
+	l.c.Store(c)
 	return c, nil
+}
+
+// open is the link's connection if it is open, else nil.
+func (l *link) open() *conn {
+	c := l.c.Load()
+	if c == nil {
+		return nil
+	}
+	select {
+	case <-c.done:
+		return nil
+	default:
+		return c
+	}
 }
 
 // call sends one request to node i; on any failure it drops the link, so a hung connection
@@ -648,13 +664,9 @@ func (e notSent) Unwrap() error { return e.error }
 
 // drop takes c off link i, if it is still there, and fails it.
 func (cl *Client) drop(i int, c *conn, err error) {
-	l := &cl.links[i]
-	l.mu.Lock()
-	if l.c == c {
-		l.c = nil
+	if cl.links[i].c.CompareAndSwap(c, nil) {
 		c.fail(err)
 	}
-	l.mu.Unlock()
 }
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
@@ -697,17 +709,9 @@ func (cl *Client) queueNow(i int, body []byte, answer func(answer)) bool {
 	if cl.AppendWindow <= 0 {
 		return false
 	}
-	l := &cl.links[i]
-	l.mu.Lock()
-	c := l.c
-	l.mu.Unlock()
+	c := cl.links[i].open()
 	if c == nil {
 		return false
-	}
-	select {
-	case <-c.done:
-		return false
-	default:
 	}
 	cl.queue(i, c, body, answer)
 	return true
@@ -939,12 +943,30 @@ func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred i
 	}
 }
 
+// lastEpoch is the last epoch this process took (epochNow).
+var lastEpoch atomic.Uint64
+
+// epochNow is a producer's or an owner's epoch: the wall clock in nanoseconds, above every one
+// this process took before, whatever the clock read. Two taken at once, or on a clock that read
+// the same twice or went back, are never the same (two producers never share a writer and an
+// epoch; the Rust SDK's epoch_nanos).
+func epochNow() uint64 {
+	now := uint64(time.Now().UnixNano())
+	for {
+		last := lastEpoch.Load()
+		e := max(now, last+1)
+		if lastEpoch.CompareAndSwap(last, e) {
+			return e
+		}
+	}
+}
+
 // Producer returns a writer log of `stream` named `writer`, with a new (time-based) epoch.
 // A Producer is not safe for concurrent use.
 func (cl *Client) Producer(stream, writer string) *Producer {
 	return &Producer{
 		cl:     cl,
-		log:    logID{stream, writer, uint64(time.Now().UnixNano())},
+		log:    logID{stream, writer, epochNow()},
 		copies: byte(min(len(cl.addrs), 2)),
 		codec:  Zstd,
 	}
@@ -1643,9 +1665,9 @@ func (p *Producer) Flush(ctx context.Context) error {
 }
 
 // hold puts the buffered events in the batch held while CoalesceAt appends are unanswered, and
-// whether it did: they join it while their sequences follow its own and it stays within the
-// batch limits; otherwise they start a new one, and the one held before, full or of an older
-// epoch, goes now. Joined or not, a batch sent is never changed, so a retry is its very bytes.
+// whether it did: they join it while their sequences follow its own, their codec is its own and
+// it stays within the batch limits; otherwise they start a new one, and the one held before,
+// full, of an older epoch or of another codec, goes now. Joined or not, a batch sent is never changed, so a retry is its very bytes.
 // Each Flush keeps its own place in flight, told oldest first: the first of a batch held waits
 // for its outcome, and each that joined it (a rider, its outcome given at once) is told only
 // past that one: acked with it, or past its refusal as the younger of its epoch are (finish).
@@ -1656,8 +1678,15 @@ func (p *Producer) hold(ids []uint64) bool {
 	if g.busy < CoalesceAt {
 		return false // (none is held below CoalesceAt: the answer that drops below sends it)
 	}
+	// (one the encoder may refuse goes as a batch alone, after the one held: its error its own,
+	// and the batch held within the limits, its launch never refused)
+	tooLong := func(e pending) bool { return len(e.key) > maxKey }
+	if len(p.events) > MaxBatchEvents || p.bytes > MaxBatchBytes || slices.ContainsFunc(p.events, tooLong) {
+		g.launch(p.cl, p.home, p.copies)
+		return false
+	}
 	f := flight{ids: ids, epoch: p.log.Epoch, size: p.bytes}
-	if h := g.held; h != nil && h.log == p.log && h.first+uint64(len(h.events)) == p.nextSeq &&
+	if h := g.held; h != nil && h.log == p.log && h.codec == p.codec && h.first+uint64(len(h.events)) == p.nextSeq &&
 		len(h.events)+len(p.events) <= MaxBatchEvents && h.bytes+p.bytes <= MaxBatchBytes {
 		h.events = append(h.events, p.events...)
 		h.bytes += p.bytes
@@ -1803,7 +1832,7 @@ func (p *Producer) finish(err error) (bool, error) {
 	if !errors.Is(err, ErrOutcomeUnknown) && (retried || !nothing) {
 		err = fmt.Errorf("%w (an attempt before was of an outcome unknown, or the client closed): %v", ErrOutcomeUnknown, err)
 	}
-	p.log.Epoch = max(uint64(time.Now().UnixNano()), p.log.Epoch+1)
+	p.log.Epoch = max(epochNow(), p.log.Epoch+1)
 	p.nextSeq = 0
 	p.unsure = errors.Is(err, ErrOutcomeUnknown)
 	return true, err

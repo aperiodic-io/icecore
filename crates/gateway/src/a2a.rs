@@ -39,7 +39,7 @@
 //!   `-32009`; one with none is served as 1.0.
 use crate::admit::Use;
 use crate::http::{
-    Body, Http, READ_BYTES, Refusal, Tenant, Waited, code, event_body, json as answer_json, named,
+    Body, Http, READ_BYTES, Refusal, Tenant, code, event_body, json as answer_json, named,
     percent_decode, percent_encode,
 };
 use crate::mcp::{Fail, refusal};
@@ -160,33 +160,8 @@ pub struct Call {
 
 /// The request in `body`.
 pub fn parse(body: &[u8]) -> Result<Call, Fail> {
-    let null = Value::Null;
-    let msg: Value = serde_json::from_slice(body)
-        .map_err(|e| fail(400, &null, err::PARSE, format!("not JSON: {e}")))?;
-    let Some(m) = msg.as_object() else {
-        return Err(fail(
-            400,
-            &null,
-            err::INVALID_REQUEST,
-            "a request is one JSON-RPC object",
-        ));
-    };
-    let id = m.get("id").filter(|id| id.is_string() || id.is_number());
-    let bad = |why: &str| Err(fail(400, id.unwrap_or(&null), err::INVALID_REQUEST, why));
-    if m.get("jsonrpc") != Some(&json!("2.0")) {
-        return bad("not JSON-RPC 2.0");
-    }
-    let Some(id) = id else {
-        return bad("a request has an id, a string or a number");
-    };
-    let Some(method) = m.get("method").and_then(Value::as_str) else {
-        return bad("no method");
-    };
-    let params = m.get("params").cloned().unwrap_or(json!({}));
-    if !params.is_object() {
-        return bad("params are an object");
-    }
-    let (id, method) = (id.clone(), method.into());
+    let (id, method, params) = crate::mcp::envelope(body, false)?;
+    let id = id.expect("a request's");
     Ok(Call { id, method, params })
 }
 
@@ -471,6 +446,37 @@ pub fn worker_event(task: &Value, event: &Value, ms: u64) -> Result<Value, Strin
 }
 
 /// The agent's card: served at `url`.
+/// A2A (`PREFIX`) as a product of the door: the URL its cards name (`public_url`), and the
+/// events a task holds at most (`TASK_EVENTS`; a field for its test).
+pub struct A2a {
+    pub(crate) public_url: Option<String>,
+    pub(crate) events: u64,
+}
+
+impl A2a {
+    pub fn new(cfg: &crate::Config) -> anyhow::Result<A2a> {
+        let public_url = public_url(cfg.public_url.as_deref())?;
+        Ok(A2a {
+            public_url,
+            events: TASK_EVENTS,
+        })
+    }
+}
+
+impl crate::http::Adapter for A2a {
+    fn take(
+        &self,
+        door: &Arc<Http>,
+        req: Request<Incoming>,
+    ) -> Result<crate::http::Answer, Request<Incoming>> {
+        let Some((agent, card)) = route(req.uri().path()) else {
+            return Err(req);
+        };
+        let door = door.clone();
+        Ok(Box::pin(async move { door.a2a(agent, card, req).await }))
+    }
+}
+
 /// `Config::public_url`, checked: an `http` or `https` URL with a host and no query, fragment
 /// or credentials; without its last `/` (a card's path goes after it).
 pub(crate) fn public_url(url: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -576,6 +582,8 @@ struct Follow {
     /// The task as it stood when the stream started, to be sent first.
     first: Option<String>,
     ended: bool,
+    /// Its last wait ended with a batch (`Http::wait_live`).
+    woke: bool,
     _place: (
         tokio::sync::OwnedSemaphorePermit,
         tokio::sync::OwnedSemaphorePermit,
@@ -620,18 +628,15 @@ impl Follow {
             }
             self.cursor = next;
             if !out.is_empty() {
+                self.woke = false;
                 return Some(out);
             }
             let from = self.door.reader(&self.stream, &self.cursor).ok()?;
-            let wait = self
-                .door
-                .wait_past(&self.stream, from.cursor(), self.door.keep_alive);
-            // (as the tail's: woken by a batch an event of which is on its way, read again
-            // after a pause; with no node, after a longer one, and the read says why)
-            match wait.await {
-                Waited::More => tokio::time::sleep(Duration::from_millis(10)).await,
-                Waited::NoNode => tokio::time::sleep(Duration::from_secs(1)).await,
-                Waited::Nothing => return Some(": nothing new\n\n".into()),
+            let (door, wait) = (&self.door, self.door.keep_alive);
+            if let Some(comment) =
+                (door.wait_live(&self.stream, from.cursor(), wait, &mut self.woke)).await
+            {
+                return Some(comment);
             }
         }
     }
@@ -648,7 +653,6 @@ impl Http {
         req: Request<Incoming>,
     ) -> Result<Response<Body>, Refusal> {
         let tenant = self.tenant(&req).await?;
-        tenant.meter(Use::Requests, 1);
         // (a task is an owned stream; one under `<tenant>/agents/` is raw and owned by no one)
         if crate::http::raw_stream(&task_stream(&agent, "")) {
             let why = format!(
@@ -673,7 +677,7 @@ impl Http {
             // (the gateway's public URL; else the Host, a host and a port alone, with the
             // scheme the door listens with: a gateway behind a proxy that ends TLS is given
             // its `public_url`)
-            let base = match &self.public_url {
+            let base = match &self.part::<A2a>().public_url {
                 Some(base) => base.clone(),
                 None => {
                     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
@@ -796,18 +800,11 @@ impl Http {
         tenant: &Tenant,
         stream: &str,
     ) -> Result<(Option<Value>, String), Refusal> {
-        let (mut task, mut cursor) = (None, String::new());
-        loop {
-            let (events, next) = self.read_as(tenant, stream, &cursor, READ_BYTES).await?;
-            if events.is_empty() {
-                return Ok((task, cursor));
-            }
-            let parsed = events
-                .iter()
-                .filter_map(|e| serde_json::from_slice(&e.payload).ok());
-            task = fold(task, &parsed.collect::<Vec<Value>>());
-            cursor = next;
-        }
+        let (events, cursor) = self.read_whole_as(tenant, stream, READ_BYTES).await?;
+        let parsed = events
+            .iter()
+            .filter_map(|e| serde_json::from_slice(&e.payload).ok());
+        Ok((fold(None, &parsed.collect::<Vec<Value>>()), cursor))
     }
 
     /// The task `stream` holds, read by this door's owner of it at `epoch`, and the sequence
@@ -854,6 +851,10 @@ impl Http {
         mut decide: impl FnMut(Option<&Value>) -> Result<Option<Value>, Fail>,
     ) -> Result<Value, Fail> {
         let failed = |r| door_fail(id, r);
+        // (the scope first: a held stream is read below with no claim, which would check it)
+        if !tenant.cfg.writes(stream) {
+            return Err(forbidden(id, format!("forbidden: {stream}")));
+        }
         for _ in 0..WRITE_TRIES {
             let epoch = match self.held_epoch(stream) {
                 Some(epoch) => epoch,
@@ -882,7 +883,7 @@ impl Http {
                 };
                 // (past its bound a task takes only the status that ends it: it can always end)
                 let ending = TERMINAL.contains(&state(&event["statusUpdate"]));
-                if next + 1 >= self.a2a_events && !ending {
+                if next + 1 >= self.part::<A2a>().events && !ending {
                     let why = format!("the task holds {next} events: it takes only its end");
                     return Ok(Err(fail(200, id, err::INVALID_PARAMS, why)));
                 }
@@ -925,10 +926,8 @@ impl Http {
         };
         let mid = &message["messageId"];
         let stream = task_stream(agent, &task);
-        // (the inbox is written for the client, as its task is: within the task's scope)
-        if !tenant.cfg.writes(&stream) {
-            return Err(forbidden(id, format!("forbidden: {stream}")));
-        }
+        // (the inbox is written for the client, as its task is: within the task's scope,
+        // which `a2a_write` checks first)
         let t = self
             .a2a_write(tenant, &stream, of.is_some(), id, |t| {
                 let invalid = |why: &str| Err(fail(200, id, err::INVALID_PARAMS, why));
@@ -985,6 +984,7 @@ impl Http {
             task,
             first,
             ended: false,
+            woke: false,
             _place: place,
         })
     }
@@ -1208,6 +1208,78 @@ mod props {
                 left + 1, ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000
             );
             prop_assert_eq!(rfc3339(days * 86_400_000 + ms), want);
+        }
+    }
+
+    /// A JSON-RPC envelope's parts, each absent or of a kind a client may send.
+    fn envelope() -> impl Strategy<Value = Vec<u8>> {
+        let part = |vs: Vec<Option<Value>>| proptest::sample::select(vs);
+        let jsonrpc = part(vec![
+            None,
+            Some(json!("2.0")),
+            Some(json!("1.0")),
+            Some(json!(2)),
+        ]);
+        let id = part(vec![
+            None,
+            Some(json!("s")),
+            Some(json!(7)),
+            Some(json!(null)),
+            Some(json!({})),
+        ]);
+        let method = part(vec![None, Some(json!("ping")), Some(json!(5))]);
+        let params = part(vec![
+            None,
+            Some(json!({})),
+            Some(json!({"k": 1})),
+            Some(json!([])),
+            Some(json!(3)),
+        ]);
+        let whole = (jsonrpc, id, method, params).prop_map(|(j, i, m, p)| {
+            let fields = [("jsonrpc", j), ("id", i), ("method", m), ("params", p)];
+            let o: serde_json::Map<_, _> = (fields.into_iter())
+                .filter_map(|(k, v)| Some((k.to_string(), v?)))
+                .collect();
+            serde_json::to_vec(&o).unwrap()
+        });
+        prop_oneof![
+            8 => whole,
+            1 => proptest::sample::select(vec![b"{".to_vec(), b"[]".to_vec(), b"3".to_vec()]),
+        ]
+    }
+
+    proptest! {
+        /// Why: MCP and A2A take one JSON-RPC 2.0 envelope (`mcp::envelope`), and a client
+        /// of either is answered by the same rules: a request is one object of version 2.0,
+        /// whose id is a string or a number (an MCP notification has none), with a method and
+        /// an object of params; a refusal names the request's id where it has a valid one.
+        /// Each of the two doors' parsers agrees with this reference on any envelope (failed
+        /// first: MCP's refusal of a version other than 2.0 named no id).
+        #[test]
+        fn mcp_and_a2a_parse_one_json_rpc_envelope(body in envelope()) {
+            let want = |notify: bool| -> Result<(Option<Value>, String, Value), (i64, Value)> {
+                let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                    return Err((err::PARSE, Value::Null));
+                };
+                let Some(m) = v.as_object() else {
+                    return Err((err::INVALID_REQUEST, Value::Null));
+                };
+                let id = m.get("id").filter(|i| i.is_string() || i.is_number()).cloned();
+                let refused = Err((err::INVALID_REQUEST, id.clone().unwrap_or(Value::Null)));
+                let params = m.get("params").cloned().unwrap_or(json!({}));
+                match (m.get("jsonrpc"), m.get("method").and_then(Value::as_str)) {
+                    (Some(j), Some(method)) if j == "2.0" && params.is_object()
+                        && (id.is_some() || (notify && !m.contains_key("id"))) =>
+                    {
+                        Ok((id, method.into(), params))
+                    }
+                    _ => refused,
+                }
+            };
+            let a2a = parse(&body).map(|c| (Some(c.id), c.method, c.params));
+            prop_assert_eq!(a2a.map_err(|f| (f.code, f.id)), want(false));
+            let mcp = crate::mcp::parse(|_| None, &body).map(|r| (r.id, r.method, r.params));
+            prop_assert_eq!(mcp.map_err(|f| (f.code, f.id)), want(true));
         }
     }
 
@@ -2012,7 +2084,9 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_card_names_the_public_url_or_a_host_and_port_alone() {
         let card = format!("{AT}{CARD}");
-        let public = |d: &mut Http| d.public_url = Some("https://gw.example.com/edge".into());
+        let public = |d: &mut Http| {
+            d.part_mut::<A2a>().public_url = Some("https://gw.example.com/edge".into())
+        };
         let (at, _node, _dir) = door(public).await;
         let (status, c) = ask_with(at, "GET", &card, "acme", "host: evil.example\r\n", b"").await;
         assert_eq!(status, 200, "{c}");
@@ -2368,12 +2442,33 @@ mod model {
         assert_eq!(code, 403, "a key that writes no task reads no card");
     }
 
+    /// Why: an agent's tasks are its tenant's. Another tenant's write of one is refused before
+    /// the task is read, whether or not this door holds the task's stream: its answer must not
+    /// say whether the task exists or how it ended (a cancel was decided on the task as read,
+    /// then refused only at the write).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_tenant_learns_nothing_of_a_task() {
+        let (at, _node, _dir) = door(|_| {}).await;
+        let (running, ended) = (task_id("x1"), task_id("x2"));
+        ok(at, "SendMessage", send(msg("x1", "hi"))).await;
+        ok(at, "SendMessage", send(msg("x2", "hi"))).await;
+        ok(at, UPDATE, status(&ended, "TASK_STATE_COMPLETED")).await;
+        for task in [&running, &ended, &task_id("nobody")] {
+            let r = refused(at, "bolt", "CancelTask", json!({"id": task})).await;
+            assert_eq!(r, (403, err::INTERNAL), "{task}");
+        }
+        assert_eq!(
+            state(&ok(at, "GetTask", json!({"id": running})).await),
+            SUBMITTED
+        );
+    }
+
     /// Why: a task's stream is bounded: past `a2a_events - 1` events it takes nothing but the
     /// status that ends it (-32602 otherwise), so a task always ends, and a write's read of it
     /// is bounded.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_s_events_are_bounded_and_it_can_always_end() {
-        let (at, _node, _dir) = door(|d| d.a2a_events = 4).await;
+        let (at, _node, _dir) = door(|d| d.part_mut::<A2a>().events = 4).await;
         let id = task_id("z1");
         ok(at, "SendMessage", send(msg("z1", "go"))).await;
         ok(at, UPDATE, status(&id, WORKING)).await;

@@ -210,20 +210,25 @@ impl LocalNode {
         }
     }
 
-    /// Writes every compacted stream's snapshot durably (before retention frees segments), on
-    /// a blocking thread: a slow disk holds that, not a worker that answers requests.
+    /// Writes every compacted stream's snapshot into the streams database, in one commit
+    /// (before retention frees segments), on a blocking thread: a slow disk holds that, not a
+    /// worker that answers requests. A failed commit fences the node (`Db::fence_with`).
     async fn write_snapshots(&self) -> Result<()> {
-        let snaps: Vec<(PathBuf, Vec<u8>)> = self
+        let snaps: Vec<(String, Vec<u8>)> = self
             .compact
             .lock()
             .iter()
-            .map(|(s, m)| (snapshot_path(&self.cfg.data_dir, s), encode_snapshot(m)))
+            .map(|(s, m)| (s.clone(), encode_snapshot(m)))
             .collect();
         if snaps.is_empty() {
             return Ok(());
         }
-        let dir = self.cfg.data_dir.join("compact");
-        blocking(move || write_durably(&dir, snaps)).await?
+        let (db, hold) = (self.store.db().share(), self.cfg.hold_checkpoint.clone());
+        blocking(move || {
+            let _held = hold.as_ref().map(|h| h.lock());
+            db.set_snapshots(&snaps)
+        })
+        .await?
     }
 
     /// Applies each stream's own retention, then the node's bounds. Before the node drops its

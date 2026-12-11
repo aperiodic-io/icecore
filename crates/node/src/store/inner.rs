@@ -380,14 +380,26 @@ impl Inner {
 
     /// The log's batches retained in the absorbed segment at `base`, by sequence.
     fn run(&self, r: &Reader, ix: u32, base: Lsn) -> Res<Vec<Rec>> {
-        self.run_from(r, ix, base, 0)
-    }
-
-    /// Like `run`, starting at `from_seq` via `Reader::by_key_from`.
-    fn run_from(&self, r: &Reader, ix: u32, base: Lsn, from_seq: u64) -> Res<Vec<Rec>> {
         let l = &self.logs[ix as usize];
         self.reads.set(self.reads.get() + 1);
-        Ok(self.kept(ix, read_run_from(r, &l.id, base, from_seq)?))
+        Ok(self.kept(ix, read_run(r, &l.id, base)?))
+    }
+
+    /// The next batch of `p`'s run (`log_from`) as (first sequence, entry), its next page read
+    /// once the one before is taken.
+    fn peek(&self, r: &Reader, ix: u32, from: u64, p: &mut Page) -> Res<Option<(u64, Entry)>> {
+        while p.got.is_empty() && p.size > 0 {
+            let raw = r.by_key_page(p.base, &p.key, from, p.skip, p.size)?;
+            p.skip += raw.len();
+            p.size = if raw.len() < p.size {
+                0
+            } else {
+                (p.size * 2).min(1 << 16)
+            };
+            p.got
+                .extend(self.kept(ix, raw).into_iter().map(|x| (x.first, x.e)));
+        }
+        Ok(p.got.front().copied())
     }
 
     /// Of `run` (log `ix`'s records in an absorbed segment, `read_run`), what the log retains.
@@ -443,31 +455,44 @@ impl Inner {
         parts.sort_by_key(|p| p.0);
         let mut i = 0;
         while i < parts.len() {
-            // parts whose ranges overlap are read before any of them is visited; the next one
-            // is read only if the visit gets that far
-            let (mut j, mut hi, mut v, mut with_hot) = (i, 0, vec![], false);
+            // parts whose ranges overlap are visited together, merged by first sequence; the
+            // next one is read only if the visit gets that far. Each part's run a page at a
+            // time: a visit that stops at its first batch (`find`, each batch a feed far behind
+            // sends) reads a page, not the rest of the segment, under the store's lock
+            let (mut j, mut hi, mut pages, mut with_hot) = (i, 0, vec![], false);
             while j < parts.len() && (j == i || parts[j].0 < hi) {
                 hi = hi.max(parts[j].1);
                 match parts[j].2 {
-                    Some(base) => v.extend(
-                        self.run_from(r, ix, base, from)?
-                            .iter()
-                            .map(|x| (x.first, x.e)),
-                    ),
+                    Some(base) => {
+                        self.reads.set(self.reads.get() + 1);
+                        // a replacement is logged under the log's replacing key (its own run)
+                        for key in [encode_log_key(&l.id), encode_replacing_key(&l.id)] {
+                            pages.push(Page::new(base, key));
+                        }
+                    }
                     None => with_hot = true,
                 }
                 j += 1;
             }
-            v.sort_by_key(|x| x.0);
-            let mut cold = v.into_iter().peekable();
             loop {
+                // the lowest first sequence of the runs (the first run's on a tie, as a stable
+                // sort of them all put it)
+                let mut cold: Option<(usize, u64)> = None;
+                for (k, p) in pages.iter_mut().enumerate() {
+                    if let Some((s, _)) = self.peek(r, ix, from, p)?
+                        && cold.is_none_or(|c| s < c.1)
+                    {
+                        cold = Some((k, s));
+                    }
+                }
+                let mut take = |k: usize| pages[k].got.pop_front();
                 // the lower first sequence of the two (RAM's only in its own group: the last)
-                let next = match (cold.peek(), hot.peek().filter(|_| with_hot)) {
-                    (Some(c), Some(h)) => match c.0.cmp(&h.0) {
-                        std::cmp::Ordering::Less => cold.next(),
+                let next = match (cold, hot.peek().filter(|_| with_hot)) {
+                    (Some((k, c)), Some(h)) => match c.cmp(&h.0) {
+                        std::cmp::Ordering::Less => take(k),
                         _ => hot.next(),
                     },
-                    (Some(_), None) => cold.next(),
+                    (Some((k, _)), None) => take(k),
                     (None, Some(_)) => hot.next(),
                     (None, None) => None,
                 };
@@ -1479,5 +1504,29 @@ impl Inner {
         self.free.shrink_to_fit();
         self.evictions += n as u64;
         (streams, logs)
+    }
+}
+
+/// A log's run under one key in an absorbed segment, read a page at a time (`Inner::peek`):
+/// what is read and not yet visited, how many of the run are read, and the next page's size
+/// (0: the run is read).
+pub(super) struct Page {
+    base: Lsn,
+    key: Vec<u8>,
+    got: std::collections::VecDeque<(u64, Entry)>,
+    skip: usize,
+    size: usize,
+}
+
+impl Page {
+    fn new(base: Lsn, key: Vec<u8>) -> Self {
+        let got = Default::default();
+        Page {
+            base,
+            key,
+            got,
+            skip: 0,
+            size: 64,
+        }
     }
 }

@@ -42,6 +42,9 @@ pub trait Held: Send + Sync {
     fn rate(&self, bytes: u64) -> Fut<'_, Result<(), Refused>>;
     /// Adds `n` to what the tenant used.
     fn meter(&self, what: Use, n: u64);
+    /// Whether it counts what a request carries (`Use::AppendedEvents` and the bytes): a door
+    /// works that out (parses the batches) only for a tenancy that does.
+    fn meters(&self) -> bool;
 }
 
 /// A tenant a key names: its scope as a token, and its tenancy.
@@ -92,6 +95,10 @@ impl Held for Free {
     }
 
     fn meter(&self, _: Use, _: u64) {}
+
+    fn meters(&self) -> bool {
+        false
+    }
 }
 
 impl Admit for Operator {
@@ -172,6 +179,8 @@ pub mod testing {
         unsaid: bool,
         /// The keys `grant` gave: each one's tenant's prefix, and its room.
         keys: parking_lot::Mutex<HashMap<String, (String, Room)>>,
+        /// The prefixes whose key's tenancy counts no bytes (`Held::meters`).
+        unmetered: parking_lot::Mutex<BTreeSet<String>>,
     }
 
     impl Counted {
@@ -190,6 +199,11 @@ pub mod testing {
         /// Takes `key` (`pk_<tenant>_<id>_<secret>`) as the tenant of `prefix`'s, held to `room`.
         pub fn grant(&self, key: &str, prefix: &str, room: Room) {
             self.keys.lock().insert(key.into(), (prefix.into(), room));
+        }
+
+        /// The tenancy of `prefix`'s key counts no bytes (as a Community gateway's, `Free`).
+        pub fn unmetered(&self, prefix: &str) {
+            self.unmetered.lock().insert(prefix.into());
         }
 
         /// What is said of the key the first of the given ones `grant` gave names.
@@ -214,6 +228,7 @@ pub mod testing {
                 rate: None,
                 quota: room,
                 streams: Default::default(),
+                meters: !self.unmetered.lock().contains(&prefix),
             });
             Ok(Some((cfg, held)))
         }
@@ -244,6 +259,7 @@ pub mod testing {
                 rate: None,
                 quota,
                 streams: Default::default(),
+                meters: true,
             });
             self.own.lock().push((held.clone(), used));
             held
@@ -274,6 +290,7 @@ pub mod testing {
         rate: Option<(Limiter, u64, std::time::Instant)>,
         quota: Room,
         streams: parking_lot::Mutex<BTreeSet<String>>,
+        meters: bool,
     }
 
     impl Held for Tenant {
@@ -312,6 +329,10 @@ pub mod testing {
         fn meter(&self, what: Use, n: u64) {
             self.used[at(what)].fetch_add(n, Ordering::Relaxed);
         }
+
+        fn meters(&self) -> bool {
+            self.meters
+        }
     }
 
     impl Admit for Counted {
@@ -327,6 +348,7 @@ pub mod testing {
                 rate,
                 quota: Room::None,
                 streams: Default::default(),
+                meters: true,
             });
             if let Some(k) = key {
                 self.rates.lock().push((k, held.clone()));
@@ -404,6 +426,7 @@ mod props {
         assert_eq!(held.admit("acme/s", u64::MAX).await, Ok(()));
         assert_eq!(held.rate(u64::MAX).await, Ok(()));
         held.meter(Use::Requests, 1);
+        assert!(!held.meters(), "no batch is parsed to count nothing");
         assert!(Operator.key("pk_acme_k1_s3cret").await.unwrap().is_none());
         assert!(
             Operator

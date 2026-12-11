@@ -51,3 +51,12 @@ Feature: A session's re-sent context is stored once
     When stream "acme/old-session" holds a request an SDK of format version 1 stored
     Then an extents SDK reader of stream "acme/old-session" is refused, naming format version 1, and gets no request
     And a node refuses request 0 of stream "acme/old-session", naming format version 1
+
+  @community
+  Scenario: A session that rebuilds to more than a node rebuilds for one request is refused by the node, not decoded
+    Each request is a few KiB as stored and 15 MiB as rebuilt. A node decodes at most 64 MiB for
+    one request, as it reads at most 64 MiB of it stored; a larger session is read with the SDK.
+    Given a 1-node cluster with 8 MiB segments
+    When the SDK sends 5 requests of 15 MiB of zeros to stream "acme/zeros" as an extents producer that never resets
+    Then a reader without the SDK's state gets request 3 of stream "acme/zeros" from a node, byte for byte
+    And a node refuses request 4 of stream "acme/zeros", told "an arena that rebuilds to over 67108864 bytes"

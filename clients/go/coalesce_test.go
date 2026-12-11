@@ -256,3 +256,102 @@ func TestEachFlushOfAMergedBatchIsToldItsOutcome(t *testing.T) {
 		}
 	}
 }
+
+// drained waits for every batch p has in flight, the error of each told (t fails on one).
+func drained(t *testing.T, p *Producer) {
+	t.Helper()
+	for p.InFlight() > 0 {
+		if err := p.waitOldest(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Why: an invalid write (a compaction key past 1,024 bytes) joined the batch held and failed
+// the whole of it at its launch, so a valid Flush before it, already told nil, was reported
+// refused and never sent (codebase audit 2026-12-10, High). The invalid Flush gets its own
+// error, sent or held, and the valid one before it reaches the node.
+func TestAnInvalidFlushGetsItsOwnErrorAndTheValidOneBeforeItIsSent(t *testing.T) {
+	// (each past one of the encoder's limits: a key, a batch's bytes, its events)
+	invalid := []func(p *Producer){
+		func(p *Producer) { p.Put(0, make([]byte, maxKey+1), []byte("invalid")) },
+		func(p *Producer) { p.Send(0, nil, make([]byte, maxBatchBytes)) },
+		func(p *Producer) {
+			for range maxEvents + 1 {
+				p.Send(0, nil, nil)
+			}
+		},
+	}
+	for c := range 2 * len(invalid) {
+		held, invalid := c >= len(invalid), invalid[c%len(invalid)]
+		release := make(chan struct{})
+		// (the outstanding append answered in time: an invalid flush may wait for room)
+		time.AfterFunc(200*time.Millisecond, func() { close(release) })
+		p, sent := faked(t, func([]byte) error { <-release; return nil })
+		p.SetCompression(false) // (a batch's bytes are its payloads')
+		if held {
+			for i := 0; i < CoalesceAt; i++ {
+				p.Send(0, nil, []byte("open"))
+				if err := p.Flush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		p.Send(0, nil, []byte("valid"))
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !held {
+			drained(t, p) // (answered before the invalid flush: it goes at once)
+		}
+		invalid(p)
+		if err := p.Flush(context.Background()); err == nil {
+			t.Fatalf("held %v: invalid flush %d taken", held, c%3)
+		}
+		drained(t, p)
+		got := map[uint64]string{} // (by sequence: the fake records attempts as they reach it)
+		for _, b := range sent() {
+			bt, err := parseBatch(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range bt.events {
+				got[e.Seq] = string(e.Payload)
+			}
+		}
+		want := "map[0:valid]"
+		if held {
+			want = "map[0:open 1:valid]"
+		}
+		if fmt.Sprint(got) != want {
+			t.Fatalf("held %v: sent %v; want %v", held, got, want)
+		}
+	}
+}
+
+// Why: the batch held took every Flush that followed it, whatever the codec, so one flushed
+// after SetCompression(true) went uncompressed (codebase audit 2026-12-10, Low). A Flush whose
+// codec differs starts a batch of its own.
+func TestAFlushAfterTheCodecChangesGoesInItsCodec(t *testing.T) {
+	release := make(chan struct{})
+	p, sent := faked(t, func([]byte) error { <-release; return nil })
+	p.SetCompression(false)
+	for _, z := range []bool{false, false, true} { // (the first: the append outstanding)
+		p.SetCompression(z)
+		p.Send(0, nil, []byte("tick"))
+		if err := p.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	if err := p.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range sent() {
+		got = append(got, string(b[:4]))
+	}
+	if fmt.Sprint(got) != "[PCB3 PCB3 PCZ5]" {
+		t.Fatalf("batches went as %v; want [PCB3 PCB3 PCZ5]", got)
+	}
+}

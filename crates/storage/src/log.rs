@@ -111,12 +111,6 @@ pub struct Config {
     /// unsynced group is this old or `flush_bytes` are unsynced (`flush_due` says when).
     pub flush_delay_ms: u64,
     pub flush_bytes: u64,
-    /// `icecore-node`'s WAL thread (PostgreSQL's `commit_delay` and `commit_siblings`): once a
-    /// group commit held at least `commit_siblings` batches, the next waits up to this many µs
-    /// (and no longer than that group's write and fsync took) before its own, until as many
-    /// have queued, so they share its fsync. 0: no wait. Acks still follow the group's fsync.
-    pub commit_delay_us: u64,
-    pub commit_siblings: usize,
     pub failpoints: Failpoints,
     /// Where `Log::open` is, for whoever reports it while it runs.
     pub progress: Arc<Progress>,
@@ -149,12 +143,6 @@ pub struct Failpoints {
     /// Every data sync waits for this lock first: a test that holds it holds the log's syncs
     /// (and what waits for them) where they are.
     pub hold_data_sync: Option<Arc<std::sync::Mutex<()>>>,
-    /// The node's checkpoint (the commit of its summary database, `icecore-node`) waits for
-    /// this lock first: a test that holds it holds that commit as a slow disk would.
-    pub hold_checkpoint: Option<Arc<std::sync::Mutex<()>>>,
-    /// Every commit of the control plane's log (`icecore-cluster`'s consensus) waits for this
-    /// lock first: a test that holds it holds the control plane as a slow disk would.
-    pub hold_control_commit: Option<Arc<std::sync::Mutex<()>>>,
     /// The background maker of spares waits for this lock before each one: a test that holds
     /// it has no spare ready (an early seal finds none) until it lets go, as a slow disk would.
     pub hold_spare: Option<Arc<std::sync::Mutex<()>>>,
@@ -171,8 +159,6 @@ impl Config {
             fallocate_spares: false,
             flush_delay_ms: 0,
             flush_bytes: 8 << 20,
-            commit_delay_us: 0,
-            commit_siblings: 4,
             failpoints: Failpoints::default(),
             progress: Arc::default(),
         }
@@ -967,6 +953,20 @@ impl Reader {
     /// Like `by_key`, binary-searching `first_seq` inside the key's sorted run so records whose
     /// non-overlapping range ends at or before `from_seq` are not read from the index file.
     pub fn by_key_from(&self, base: Lsn, key: &[u8], from_seq: u64) -> Result<Vec<Entry>> {
+        self.by_key_page(base, key, from_seq, 0, usize::MAX)
+    }
+
+    /// `by_key_from`'s records past the first `skip` of them, `max` at most: a reader that
+    /// stops early reads a page of a long run, not the rest of it (a feed far behind looks up
+    /// each batch it sends).
+    pub fn by_key_page(
+        &self,
+        base: Lsn,
+        key: &[u8],
+        from_seq: u64,
+        skip: usize,
+        max: usize,
+    ) -> Result<Vec<Entry>> {
         let seg = {
             let segs = self.shared.segs.read().unwrap();
             match segs.iter().find(|g| g.base_lsn == base) {
@@ -991,8 +991,7 @@ impl Reader {
                 })
                 .collect();
             v.sort_by_key(|(i, e)| (e.meta.first_seq, *i));
-            let v = v
-                .into_iter()
+            let v = (v.into_iter().skip(skip).take(max))
                 .map(|(i, e)| entry(&seg, base + i as u64, e.clone()));
             return Ok(v.collect());
         };
@@ -1014,7 +1013,11 @@ impl Reader {
                 }
             }
         }
-        (d.read(1, start + lo, n - lo)?.into_iter())
+        let lo = lo
+            .saturating_add(u32::try_from(skip).unwrap_or(u32::MAX))
+            .min(n);
+        let take = u32::try_from(max).unwrap_or(u32::MAX).min(n - lo);
+        (d.read(1, start + lo, take)?.into_iter())
             .map(|(rel, e)| {
                 seg.check_span(e.offset, e.len, e.meta.key.len())?;
                 Ok(entry(&seg, base + rel as u64, e))
@@ -1562,6 +1565,26 @@ impl Spares {
         let path = self.dir.join(format!("spare-{n:08}.log"));
         let f = File::create(&tmp)?;
         self.made.fetch_add(1, Ordering::Relaxed);
+        // every failure before the rename removes the file (on a full disk the preallocator
+        // retries every 100 ms: one file, and its blocks, a retry)
+        let made = self.fill(&f, &tmp, &path, paced);
+        drop(f);
+        let fallocate = match made {
+            Ok(fallocate) => fallocate,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        sync_dir(&self.dir)?;
+        self.zeroed.fetch_add(!fallocate as u64, Ordering::Relaxed);
+        Ok(path)
+    }
+
+    /// `make`'s spare from its created file `f` at `tmp` to its name `path`: its space reserved
+    /// or zero-filled, synced, renamed (true: reserved by `fallocate`). `make` removes `tmp`
+    /// when this fails.
+    fn fill(&self, f: &File, tmp: &Path, path: &Path, paced: bool) -> std::io::Result<bool> {
         let mut fallocate = self.fallocate || (!paced && self.roll_reserves);
         let paced = paced && self.rate > 0;
         self.paced.fetch_add(paced as u64, Ordering::Relaxed);
@@ -1574,7 +1597,7 @@ impl Spares {
             // the chunk's space reserved, at the zeros' pace (a spare reserved at once takes its
             // segment of disk at the open: `spares_are_filled_at_a_paced_rate_in_the_background`),
             // or zeros where the filesystem has no `fallocate`
-            fallocate = fallocate && self.reserve(&f, done, k as u64)?;
+            fallocate = fallocate && self.reserve(f, done, k as u64)?;
             if !fallocate {
                 // (`vec!`, zeroed pages from the allocator: a `resize` wrote 4 MiB of zeros a
                 // spare first, 70 ms in a debug build, and the node's seal found none ready)
@@ -1592,8 +1615,6 @@ impl Spares {
                     drop(self.cv.wait_timeout_while(pool, wait, stopped).unwrap());
                 }
                 if self.stop.load(Ordering::Acquire) {
-                    drop(f);
-                    let _ = fs::remove_file(&tmp);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "log closed",
@@ -1602,10 +1623,8 @@ impl Spares {
             }
         }
         f.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        sync_dir(&self.dir)?;
-        self.zeroed.fetch_add(!fallocate as u64, Ordering::Relaxed);
-        Ok(path)
+        fs::rename(tmp, path)?;
+        Ok(fallocate)
     }
 
     /// Reserves `len` bytes of the spare from `at` with `fallocate`; false where the filesystem
@@ -2256,8 +2275,12 @@ impl Log {
             let zeros = vec![0u8; s.dirty_end.saturating_sub(s.end) as usize];
             if !zeros.is_empty() {
                 seg.file.write_all_at(&zeros, s.end)?;
-                seg.file.sync_data()?;
             }
+            // and what the scan kept made durable before anything counts on it: a killed
+            // process's unsynced tail is still in the page cache, read as if on disk, and a
+            // node's checkpoint covers it from its start (SegmentLog's `sync_on_open`,
+            // `SyncedOnDisk`; the Jepsen run of 2026-12-11)
+            seg.file.sync_data()?;
             *seg.entries.write().unwrap() = s.entries;
             let file = seg.file.try_clone()?;
             let capacity = file.metadata()?.len();
@@ -3148,7 +3171,7 @@ fn scan(
             // Short: the record runs past the end of the file
             Decoded::Short => break,
             Decoded::Invalid => {
-                stopped_on_written = w.written_at(rel, generation);
+                stopped_on_written = w.written_at(rel, (generation, format));
                 break;
             }
         }
@@ -3179,7 +3202,7 @@ fn scan(
     let mut pos = x + 8;
     while pos < window_end {
         let rel = w.cover_ahead(pos, window_end)?;
-        if w.written_at(rel, generation) {
+        if w.written_at(rel, (generation, format)) {
             // zeroing a record's header is enough to make it unreadable for good
             dirty = dirty.max(pos + record::HEADER as u64);
             if let Decoded::Record { header, next, .. } = decode_in(&w.buf, rel, generation, format)
@@ -3242,7 +3265,7 @@ fn written_end(
     let mut last = pos;
     while pos < end {
         let rel = w.cover_ahead(pos, end)?;
-        if w.written_at(rel, generation) {
+        if w.written_at(rel, (generation, format)) {
             last = pos + record::HEADER as u64;
             if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
                 pos += (next - rel) as u64;
@@ -3298,10 +3321,17 @@ impl Window<'_> {
         self.cover(from, from.saturating_add(MAX_SCAN).min(limit))
     }
 
-    /// Bytes at `rel` start with this generation's record magic: something was written there.
-    fn written_at(&self, rel: usize, generation: u64) -> bool {
+    /// Bytes at `rel` start with a record header of this generation, in the segment's format
+    /// (its magic: an active segment of an older format holds that format's records):
+    /// something was written there.
+    fn written_at(&self, rel: usize, (generation, format): (u64, u8)) -> bool {
+        let magic = match format {
+            1 => record::MAGIC_V1,
+            2 => record::MAGIC_V2,
+            _ => record::MAGIC,
+        };
         let b = &self.buf[rel..];
-        b.len() >= 24 && u32_at(b, 0) == record::MAGIC && u64_at(b, 16) == generation
+        b.len() >= 24 && u32_at(b, 0) == magic && u64_at(b, 16) == generation
     }
 }
 
@@ -4236,6 +4266,64 @@ mod model_format {
     #[test]
     fn a_log_of_format_2_still_reads_its_32_bit_tags_and_appends_in_format_3() {
         a_log_of_an_old_format_still_reads_and_appends_in_this_one(2);
+    }
+
+    /// Why: recovery fails closed on damage followed by a later group (`scan`), and tells the
+    /// two apart by what is written past the damage (`Window::written_at`). That looked for
+    /// this format's record magic alone: in an active segment of an older format (a node
+    /// upgraded before it rolled) no later record was seen, the damage was taken for a torn
+    /// tail, and the records after it were dropped. Of each older format, damage in a middle
+    /// group of three is refused, never truncated.
+    #[test]
+    fn damage_followed_by_a_later_group_of_an_older_format_fails_closed() {
+        for format in [1u8, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(dir.path());
+            (cfg.segment_size, cfg.spares) = (1 << 20, 0);
+            let (id, generation, base) = {
+                let log = Log::open(cfg.clone()).unwrap();
+                let a = log.active.as_ref().unwrap();
+                (a.seg.id, a.seg.generation, a.seg.base_lsn)
+            };
+            let mut b = seg_header(id, generation, base);
+            b[4..8].copy_from_slice(&(format as u32).to_le_bytes());
+            let c = crc32c::crc32c(&b[..32]);
+            b[32..36].copy_from_slice(&c.to_le_bytes());
+            let mut middle = 0;
+            for i in 0..3u64 {
+                let at = b.len();
+                let meta = Meta {
+                    key: b"k".to_vec(),
+                    first_seq: i,
+                    count: 1,
+                    ..Meta::default()
+                };
+                record::encode_in(
+                    format,
+                    &mut b,
+                    (generation, at as u64, base + i),
+                    &meta,
+                    b"payload",
+                );
+                if i == 1 {
+                    middle = b.len() - 4; // (a byte of its payload: its checksum fails)
+                }
+            }
+            b[middle] ^= 0xff;
+            let f = OpenOptions::new()
+                .write(true)
+                .open(seg_path(dir.path(), id))
+                .unwrap();
+            f.write_all_at(&b, 0).unwrap();
+            f.sync_data().unwrap();
+            drop(f);
+            let r = Log::open(cfg);
+            assert!(
+                matches!(r, Err(Error::Corrupt(_))),
+                "format {format}: {:?}",
+                r.err()
+            );
+        }
     }
 
     fn a_log_of_an_old_format_still_reads_and_appends_in_this_one(format: u8) {
@@ -5222,6 +5310,58 @@ mod props_paced_index {
                 let got = log.reader().by_key(base, format!("k{k}").as_bytes()).unwrap();
                 prop_assert_eq!(got.len(), (k..n).step_by(3).count());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod props_spare_cleanup {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The files a failed spare left behind, before any open sweeps them.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        (fs::read_dir(dir).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("spare-tmp-"))
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+        /// Why: a spare whose space could not be reserved (a full disk) left its `spare-tmp-*`
+        /// file, and the preallocator retried every 100 ms under a new name: a node on a full
+        /// disk piled up files (and the blocks a later failure had already taken) until a
+        /// restart swept them. Every failure before the rename removes its file: the
+        /// preallocator's retries, and a roll that found no spare (on the caller's thread).
+        #[test]
+        fn a_spare_that_fails_leaves_no_file(attempts in 1u64..5, roll in any::<bool>(), paced in any::<bool>()) {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(d.path());
+            (cfg.segment_size, cfg.spares, cfg.fallocate_spares) = (16 << 10, 0, true);
+            cfg.prealloc_bytes_per_s = if paced { 1 << 30 } else { 0 };
+            drop(Log::open(cfg.clone()).unwrap());
+            cfg.failpoints.fail_at = Some("spare:full");
+            if roll {
+                // no spare kept: the roll makes its own, and fails
+                let mut log = Log::open(cfg).unwrap();
+                let meta = Meta { key: b"k".to_vec(), ..Meta::default() };
+                log.append(&[(meta.clone(), &[7u8; 100][..])]).unwrap();
+                prop_assert!(log.seal_active().is_err());
+                prop_assert!(log.is_fenced());
+                drop(log);
+            } else {
+                cfg.spares = 1;
+                let log = Log::open(cfg).unwrap();
+                let t = crate::clock::now();
+                while log.stats().spares_made < attempts {
+                    prop_assert!(crate::clock::elapsed(t) < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                drop(log);
+            }
+            // closed, not yet opened again (an open sweeps them)
+            prop_assert_eq!(leftovers(d.path()), Vec::<String>::new());
         }
     }
 }

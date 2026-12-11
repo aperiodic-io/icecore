@@ -55,7 +55,7 @@ impl LocalNode {
         };
         self.requests[SUBSCRIBE][0].fetch_add(1, Ordering::Relaxed);
         if let Some(x) = self.ext().filter(|x| x.passes_on(ident, &stream)) {
-            // (as this version writes it, which a holder of the protocol before takes too)
+            // (as this version writes it)
             let sub = Subscribe {
                 stream: stream.clone(),
                 cursor,

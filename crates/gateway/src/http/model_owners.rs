@@ -67,17 +67,17 @@ proptest! {
                     }
                     // an owner put out, or an epoch forgotten: the claiming tenant's alone
                     for (o, w) in want.iter_mut() {
-                        match door.held.get(&name(*o)) {
-                            Some(d) if d.owner.is_some() => {}
-                            Some(d) => {
-                                prop_assert_eq!(d.epoch, w.0, "an epoch put out is kept");
+                        match door.entry(&name(*o)) {
+                            Some((_, true)) => {}
+                            Some((e, false)) => {
+                                prop_assert_eq!(e, w.0, "an epoch put out is kept");
                                 prop_assert!(!w.1 || o % 2 == s % 2, "{} put out by {}", o, s);
                                 w.1 = false;
                             }
                             None => prop_assert_eq!(o % 2, s % 2, "{} forgotten by {}", o, s),
                         }
                     }
-                    want.retain(|o, _| door.held.contains_key(&name(*o)));
+                    want.retain(|o, _| door.entry(&name(*o)).is_some());
                 }
                 Step::Get(s, e) => {
                     let want = match want.get(&s) {
@@ -94,9 +94,9 @@ proptest! {
                     }
                 }
             }
-            for t in ["t0", "t1"] {
-                let of = |live: bool| (door.held.values())
-                    .filter(|d| d.tenant == t && d.owner.is_some() == live)
+            for t in 0..2 {
+                let of = |live: bool| (0..5)
+                    .filter(|s| s % 2 == t && door.entry(&name(*s)).is_some_and(|e| e.1 == live))
                     .count();
                 prop_assert!(of(true) <= most && of(true) + of(false) <= 2 * most, "{}: {} {}", t, of(true), of(false));
             }
@@ -111,7 +111,7 @@ proptest! {
 /// tenant's claims put out none of them.
 #[test]
 fn an_owner_a_request_holds_is_not_put_out() {
-    let live = |door: &Owners<u64>, s: &str| door.held[s].owner.is_some();
+    let live = |door: &Owners<u64>, s: &str| door.entry(s).unwrap().1;
     // (none held: the one used longest ago goes, a claim and a request each a use; over
     // fresh maps, whose order of iteration differs, so no tie is broken by it)
     for _ in 0..16 {
@@ -162,7 +162,7 @@ fn an_owner_a_request_holds_is_not_put_out() {
     // past `2 * most` streams of the tenant's, the epoch without an owner used longest
     // ago is forgotten
     door.claimed("t", "e", 1, 1).unwrap();
-    assert!(!door.held.contains_key("b") && !live(&door, "c") && !live(&door, "a"));
+    assert!(door.entry("b").is_none() && !live(&door, "c") && !live(&door, "a"));
     assert!(live(&door, "d") && live(&door, "e"));
 
     let mut door = Owners::new(2);
@@ -177,7 +177,10 @@ fn an_owner_a_request_holds_is_not_put_out() {
         panic!("c")
     };
     door.claimed("t", "d", 1, 1).unwrap();
-    let held = door.held.values().filter(|d| d.owner.is_some()).count();
+    let held = ["a", "b", "c", "d"]
+        .iter()
+        .filter(|s| live(&door, s))
+        .count();
     assert_eq!(held, 3, "every owner held: none put out");
     drop((a, c));
 }

@@ -166,33 +166,22 @@ impl Tailing {
                 }
                 Ok(_) => {}
             }
-            // (woken by a batch that completed no event, a chunk of one still on its way: the
-            // feed would give the same batch again at once)
-            if std::mem::take(&mut self.woke) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            // nothing to read: wait for the stream's next batch, from where the reader's
-            // reads stand (not its position, which stays at the start of an event it holds
-            // chunks of: a feed from there gives the same batch at once, for as long as the
-            // event is not whole, which may be for ever)
             // (a thread read to the end there was, with no follow: done)
             if self.agui.is_some_and(|a| !a.follow) {
                 self.ended = true;
                 return None;
             }
+            // nothing to read: wait for the stream's next batch, from where the reader's
+            // reads stand (not its position, which stays at the start of an event it holds
+            // chunks of: a feed from there gives the same batch at once, for as long as the
+            // event is not whole, which may be for ever)
             let from = self.consumer.read_position();
-            match (self.door)
-                .wait_past(
-                    &self.stream,
-                    from,
-                    left.map_or(self.door.keep_alive, |l| l.min(self.door.keep_alive)),
-                )
+            let wait = left.map_or(self.door.keep_alive, |l| l.min(self.door.keep_alive));
+            if let Some(comment) = (self.door)
+                .wait_live(&self.stream, from, wait, &mut self.woke)
                 .await
             {
-                Waited::More => self.woke = true,
-                // (not a loop without a pause)
-                Waited::NoNode => tokio::time::sleep(Duration::from_secs(1)).await,
-                Waited::Nothing => return Some(": nothing new\n\n".into()),
+                return Some(comment);
             }
         }
     }

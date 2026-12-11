@@ -167,6 +167,7 @@ async fn served(w: &Mesh, i: usize, stream: &str) -> anyhow::Result<Vec<Bytes>> 
     }
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^every node serves the same batches of stream "([\w/-]+)", which an extents SDK reader reads as the session's requests, byte for byte$"#
 )]
@@ -187,6 +188,7 @@ async fn every_node_serves(w: &mut Mesh, stream: String) {
     crate::node_rebuilds(w, n, stream).await;
 }
 
+#[cfg(feature = "agents")]
 #[then(regex = r#"^stream "([\w/-]+)" is still on the nodes' disks$"#)]
 async fn still_on_disk(w: &mut Mesh, stream: String) {
     crate::extents_reads_all(w, stream.clone()).await;

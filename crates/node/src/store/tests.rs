@@ -1205,6 +1205,56 @@ mod props_seek {
     }
 }
 
+mod props_log_from {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// Why: a feed far behind looks up each batch it sends (`find`), and each lookup read
+        /// the log's run from there to the end of its absorbed segment, under the store's lock:
+        /// one slow follower held every append and feed of the node. `log_from` reads a
+        /// run a page at a time now. Against a reference of every batch by sequence: a visit
+        /// from any sequence sees the batches past it in order, across pages, segments that
+        /// overlap (late batches) and RAM, and one that stops after `k` saw the first `k`.
+        #[test]
+        fn a_visit_by_pages_sees_what_the_whole_runs_held(
+            n in 0u64..700,
+            late in prop::collection::vec(0u64..700, 0..6),
+            from in prop::collection::vec(0u64..720, 1..6),
+            k in 1usize..200,
+        ) {
+            let mut t = store_with(64 << 10);
+            // in order but for a few held back and logged last: in a later segment than their
+            // neighbours, so the segments' ranges of the log overlap
+            let held: BTreeSet<u64> = late.into_iter().filter(|&x| x < n).collect();
+            for seq in (0..n).filter(|x| !held.contains(x)).chain(held.iter().copied()) {
+                let x = on("s", "w", seq);
+                t.s.reserve(&x);
+                t.durable(&x);
+            }
+            t.s.absorb();
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let g = t.s.inner.lock();
+            let Some((ix, _)) = g.log(&log) else {
+                prop_assert_eq!(n, 0);
+                return Ok(());
+            };
+            for from in from {
+                let want: Vec<u64> = (from..n).collect();
+                let mut got = vec![];
+                g.log_from(&t.s.reader, ix, (from, u64::MAX), |s, _| { got.push(s); true }).unwrap();
+                prop_assert_eq!(&got, &want, "from {}", from);
+                let mut first = vec![];
+                g.log_from(&t.s.reader, ix, (from, u64::MAX), |s, _| { first.push(s); first.len() < k }).unwrap();
+                prop_assert_eq!(&first[..], &want[..k.min(want.len())], "from {}, {} of them", from, k);
+                let found = g.find(&t.s.reader, ix, from).unwrap().map(|e| e.count);
+                prop_assert_eq!(found, (from < n).then_some(1), "find {}", from);
+            }
+        }
+    }
+}
+
 mod props_gone {
     use super::*;
 

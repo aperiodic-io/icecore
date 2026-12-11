@@ -307,9 +307,9 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
             let cfg = NodeConfig::parse(&std::fs::read(&config)?).context("read config")?;
             icecore_node::node::edition(&cfg, false)?;
             // (every chunk read before the node is written: a damaged file leaves it as it was)
-            backup::verify(&from)?;
+            let file = backup::verify(&from)?;
             let node = LocalNode::open_restoring(cfg).await?;
-            let d = backup::restore(&node, &from, |i, n| {
+            let d = backup::restore(&node, file, |i, n| {
                 println!("restored chunk {i} of {n}");
                 Ok(())
             })

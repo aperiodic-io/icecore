@@ -13,11 +13,18 @@ pub fn system_now() -> SystemTime {
 }
 
 /// The wall clock in nanoseconds since the Unix epoch (0 before it): a producer's and an
-/// owner's epoch.
+/// owner's epoch. Above every one this process took before, whatever the clock read: two
+/// taken at once, or on a clock that read the same twice or went back, are never the same
+/// (two producers never share a writer and an epoch).
 pub fn epoch_nanos() -> u64 {
-    system_now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = system_now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let take = |last: u64| Some(now.max(last + 1));
+    let last = LAST.fetch_update(Ordering::AcqRel, Ordering::Acquire, take);
+    now.max(last.unwrap_or_default() + 1)
 }
 
 #[cfg(test)]
@@ -31,5 +38,30 @@ mod props {
         let b = super::epoch_nanos();
         assert!(a > 1_577_836_800_000_000_000, "{a}"); // after 2020-01-01
         assert!(b >= a, "{b} < {a}");
+    }
+
+    /// Why: two producers never share a writer and an epoch (`Client::producer_at`): a batch of
+    /// one under the other's identity is a Conflict. Producers started at once on several
+    /// threads, or one after another on a clock that reads the same twice, took the same
+    /// nanosecond (an earlier change's `sdk_model` failure: a fresh producer's first batch refused as a
+    /// Conflict by every node). Every epoch a process takes is above the one before.
+    #[test]
+    fn every_epoch_a_process_takes_is_above_the_one_before() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..50_000).map(|_| super::epoch_nanos()).collect()))
+            .collect();
+        let mut all: Vec<u64> = Vec::new();
+        for t in threads {
+            let mine: Vec<u64> = t.join().unwrap();
+            assert!(
+                mine.windows(2).all(|w| w[1] > w[0]),
+                "a thread's own went back"
+            );
+            all.extend(mine);
+        }
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n, "{} epochs taken twice", n - all.len());
     }
 }

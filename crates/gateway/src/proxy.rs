@@ -26,7 +26,6 @@
 //!   `Proxy::session`'s lock, held by a task of its own), not a count in the door. A recording is no owned stream, so this is a
 //!   copy through the session's writer, not a fork (`fork_as`).
 use super::{Body, Http, MAX_EVENT, Refusal, StatusCode, Tenant, named, refuse, refuse_as};
-use crate::admit::Use;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -176,7 +175,7 @@ impl Sse {
 
 /// The proxy's part of the door: the upstreams, the client that reaches them, and the replays'
 /// counts.
-pub(super) struct Proxy {
+pub struct Proxy {
     upstreams: BTreeMap<String, String>,
     client: reqwest::Client,
     replays: parking_lot::Mutex<Replays>,
@@ -188,46 +187,33 @@ pub(super) struct Proxy {
 /// The calls each replay answered, by tenant and the name it counts by: `most` names a
 /// tenant at most, past which its least recently used is forgotten (and never another's).
 pub struct Replays {
-    /// Each name's count, and its last use (a count of uses).
-    counts: HashMap<(String, String), (usize, u64)>,
-    uses: u64,
+    counts: HashMap<String, crate::lru::Lru<String, usize>>,
     most: usize,
 }
 
 impl Replays {
     pub fn new(most: usize) -> Replays {
-        Replays {
-            counts: HashMap::new(),
-            uses: 0,
-            most,
-        }
+        let counts = HashMap::new();
+        Replays { counts, most }
     }
 
     /// The index (from 0) of `tenant`'s next call counted by `by`.
-    /// Limitation: looks at every name for the one to forget; an order by last use per tenant
-    /// if replays churn at the bound
     pub fn next(&mut self, tenant: &str, by: &str) -> usize {
-        self.uses += 1;
-        let key = (tenant.to_string(), by.to_string());
-        if !self.counts.contains_key(&key) {
-            let mine = || self.counts.iter().filter(|((t, _), _)| t == tenant);
-            if mine().count() >= self.most
-                && let Some(old) = mine()
-                    .min_by_key(|(_, (_, used))| *used)
-                    .map(|(k, _)| k.clone())
-            {
-                self.counts.remove(&old);
+        let mine = self.counts.entry(tenant.into()).or_default();
+        if !mine.contains(by) {
+            if mine.len() >= self.most {
+                mine.put_out(|_| true);
             }
+            mine.insert(by.into(), 0);
         }
-        let (n, used) = self.counts.entry(key).or_default();
-        *used = self.uses;
+        let n = mine.get(by).expect("counted");
         *n += 1;
         *n - 1
     }
 }
 
 impl Proxy {
-    pub(super) fn new(cfg: &crate::Config) -> anyhow::Result<Proxy> {
+    pub fn new(cfg: &crate::Config) -> anyhow::Result<Proxy> {
         for (name, base) in &cfg.proxy_upstreams {
             upstream(name, base)?;
         }
@@ -336,6 +322,22 @@ enum Rec {
     Bytes(Vec<u8>, Vec<OwnedSemaphorePermit>),
 }
 
+impl super::Adapter for Proxy {
+    fn take(
+        &self,
+        door: &Arc<Http>,
+        req: Request<Incoming>,
+    ) -> Result<super::Answer, Request<Incoming>> {
+        let Some((upstream, path)) = route(req.uri().path()) else {
+            return Err(req);
+        };
+        let (upstream, path, door) = (upstream.to_string(), path.to_string(), door.clone());
+        Ok(Box::pin(
+            async move { door.proxy(&upstream, path, req).await },
+        ))
+    }
+}
+
 impl Http {
     /// A call through the proxy to `upstream`'s `path`: forwarded and recorded, or replayed.
     pub(super) async fn proxy(
@@ -346,8 +348,7 @@ impl Http {
     ) -> Result<Response<Body>, Refusal> {
         let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let tenant = self.tenant_of(header("icecore-key"), "Icecore-Key").await?;
-        tenant.meter(Use::Requests, 1);
-        let Some(base) = self.proxy.upstreams.get(upstream).cloned() else {
+        let Some(base) = self.part::<Proxy>().upstreams.get(upstream).cloned() else {
             return refuse(StatusCode::NOT_FOUND, format!("no upstream {upstream:?}"));
         };
         let stream = |name: &str| match header(name) {
@@ -414,7 +415,11 @@ impl Http {
             }
         } else if let Some(r) = replay {
             let by = session.clone().unwrap_or(r.clone());
-            let n = self.proxy.replays.lock().next(&tenant.cfg.prefixes[0], &by);
+            let n = self
+                .part::<Proxy>()
+                .replays
+                .lock()
+                .next(&tenant.cfg.prefixes[0], &by);
             let Some((_, head, body)) = self.recorded(&tenant, &r, n, &request).await? else {
                 let why = format!("{r} records no call {}", n + 1);
                 return Err(refuse_as(
@@ -431,7 +436,7 @@ impl Http {
             self.append_as(&tenant, &session, request.to_string().into())
                 .await?;
         }
-        let sent = (self.proxy.client.request(method, to))
+        let sent = (self.part::<Proxy>().client.request(method, to))
             .headers(headers)
             .body(body)
             .send()
@@ -703,7 +708,9 @@ impl Http {
         session: String,
         request: serde_json::Value,
     ) -> Result<Option<(serde_json::Value, Vec<u8>)>, Refusal> {
-        let cell = self.proxy.session(&tenant.cfg.prefixes[0], &session);
+        let cell = self
+            .part::<Proxy>()
+            .session(&tenant.cfg.prefixes[0], &session);
         let Ok(mut stands) = tokio::time::timeout(self.body_timeout, cell.lock_owned()).await
         else {
             let why = format!("{session} is busy with another call: try again");
@@ -1879,7 +1886,7 @@ mod model {
             post_event(at, "acme/big", &body("b", t.clone())).await;
         }
         post_event(at, "acme/big", &end("b")).await;
-        let read = || counted.used("acme/", Use::ReadBytes);
+        let read = || counted.used("acme/", crate::admit::Use::ReadBytes);
         let before = read();
         let path = "/v1/proxy/anthropic/v1/messages";
         let replay = "icecore-key: acme\r\nicecore-replay: acme/big\r\n";
@@ -2288,7 +2295,7 @@ mod model {
             travel("acme/rec", "acme/x", 2),
             travel("acme/rec", "acme/y", 2),
         );
-        let ((a, _, _), (b, _, _), (c, _, got)) = tokio::join!(
+        let ((a, _, aw), (b, _, bw), (c, _, got)) = tokio::join!(
             call(slow, path, &x, b"1"),
             async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2299,7 +2306,10 @@ mod model {
                 call(slow, path, &y, b"1").await
             },
         );
-        assert_eq!((a, b, c), (200, 503, 200));
+        // (with what each said: a 502 on CI twice, whose cause the codes alone did not say)
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let bodies = (said(&aw), said(&bw), said(&got));
+        assert_eq!((a, b, c), (200, 503, 200), "{bodies:?}");
         assert_eq!(got, answer);
         // (one session at most: x was forgotten for y, and is read again from its start)
         assert_eq!(call(slow, path, &x, b"2").await.0, 200);

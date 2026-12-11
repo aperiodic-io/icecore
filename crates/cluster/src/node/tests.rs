@@ -55,6 +55,25 @@ mod props_lists {
     }
 
     proptest! {
+        /// Why (Placement rule `config_agree`): a node on its config's list says nothing more
+        /// only when none of the lists it heard is another, and more than half the nodes,
+        /// itself among them, go by its own; half is not enough (the mutants of an earlier change found
+        /// `config_agrees`' count run by no test).
+        #[test]
+        fn a_config_list_agrees_only_with_none_other_and_a_strict_majority(
+            same in proptest::collection::vec(any::<bool>(), 0..8),
+            extra in 0usize..4,
+        ) {
+            let (mine, other) = ((0, 1), (0, 2));
+            let heard: Vec<_> = same.iter().map(|&s| if s { mine } else { other }).collect();
+            let nodes = 1 + heard.len() + extra;
+            let agreeing = 1 + same.iter().filter(|&&s| s).count();
+            let want = same.iter().all(|&s| s) && agreeing > nodes / 2;
+            prop_assert_eq!(list_agrees(mine, &heard, nodes), want);
+        }
+    }
+
+    proptest! {
         /// Why: a node that adopts a list follows every peer's log again from its start, to
         /// find what the list gave it: the whole log of every peer, on every node, for every
         /// change. A node skips that when the list can have given it nothing. If that
@@ -324,7 +343,7 @@ mod props_tokens {
         let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "t".into());
         c.control = true;
         let disk = Arc::new(std::sync::Mutex::new(()));
-        c.storage_failpoints.hold_control_commit = Some(disk.clone());
+        c.hold_control_commit = Some(disk.clone());
         let node = Node::open(c).await.unwrap();
         node.spawn_listeners().await.unwrap();
         // (the disk held on a thread of its own until told: a guard is not held across awaits)
@@ -364,7 +383,7 @@ mod props_tokens {
         let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "t".into());
         c.control = true;
         let disk = Arc::new(std::sync::Mutex::new(()));
-        c.storage_failpoints.hold_control_commit = Some(disk.clone());
+        c.hold_control_commit = Some(disk.clone());
         let node = Node::open(c).await.unwrap();
         node.spawn_listeners().await.unwrap();
         // (the disk held, on a thread of its own, for 2 s: for good, to a backstop of 1 s; let
@@ -795,6 +814,54 @@ mod props_fence {
             .map(|id| (id.log.epoch, id.first_seq))
             .collect();
         assert_eq!(ids, [(1, 0), (2, 0), (1, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod props_control_stopped {
+    use super::*;
+
+    fn get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let code = out.split(' ').nth(1).unwrap().parse().unwrap();
+        (code, out.split("\r\n\r\n").nth(1).unwrap().to_string())
+    }
+
+    /// Why: the control plane's log stops for good on a failed write of its disk (`state.redb`:
+    /// redb latches the failure, and the library retries nothing), and the node goes on serving
+    /// its streams without it. An operator must see that: `icecore_control_stopped` is 1 and
+    /// `/health` (readiness) answers 503, while `/live` stays 200, as the node is not stuck.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_control_plane_stopped_says_so_and_is_not_ready() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "t".into());
+        c.control = true;
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        c.listen_metrics = Some(addr);
+        let node = Node::open(c).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let ask = |path: &'static str| tokio::task::spawn_blocking(move || get(addr, path));
+        let stopped = |node: &Node| {
+            node.local
+                .metrics()
+                .contains("\nicecore_control_stopped 1\n")
+        };
+        assert_eq!(ask("/health").await.unwrap(), (200, "ok\n".into()));
+        assert!(!stopped(&node));
+        node.consensus.get().unwrap().stop().await;
+        assert!(stopped(&node), "{}", node.local.metrics());
+        let not_ready = (503, "control plane stopped\n".into());
+        assert_eq!(ask("/health").await.unwrap(), not_ready);
+        assert_eq!(ask("/live").await.unwrap(), (200, "ok\n".into()));
     }
 }
 
@@ -5706,7 +5773,7 @@ mod props_control_metrics {
         let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "admin".into());
         c.control = true;
         let commits = Arc::new(std::sync::Mutex::new(()));
-        c.storage_failpoints.hold_control_commit = Some(commits.clone());
+        c.hold_control_commit = Some(commits.clone());
         let node = Node::open(c).await.unwrap();
         node.spawn_listeners().await.unwrap();
         let end = Instant::now() + Duration::from_secs(90);
@@ -5986,7 +6053,9 @@ mod props_restart {
             assert!(mc.append(0, &b(0), 1).await.unwrap().ack.is_success());
             let held = Arc::strong_count(&node);
             node.shutdown().await;
-            let wal = open_wal(c.storage(), Duration::ZERO).await.unwrap();
+            let wal = open_wal(c.storage(), c.commit_delay(), Duration::ZERO)
+                .await
+                .unwrap();
             assert_eq!(wal.reader.next_lsn(), 1);
             let control = std::fs::File::open(d.path().join("control/lock")).unwrap();
             assert!(
@@ -7297,5 +7366,221 @@ mod props_waits {
         assert_eq!(hand_off_waits(&Err(anyhow::anyhow!("no node")), 2), 1 << 2);
         assert_eq!(hand_off_waits(&Ok(false), 2), 1 << 2);
         assert_eq!(hand_off_waits(&Ok(true), 2), 0);
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "enterprise")] // (a cluster: the Community build runs one node)
+mod props_relay {
+    use super::*;
+
+    /// Two nodes over TCP, stream "big" on one of them (one copy): the other relays its feeds.
+    async fn two() -> (tempfile::TempDir, Vec<Arc<Node>>, Vec<std::net::SocketAddr>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut held, mut addrs) = (vec![], vec![]);
+        for _ in 0..2 {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.set_reuseaddr(true).unwrap();
+            s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            addrs.push(s.local_addr().unwrap());
+            held.push(s);
+        }
+        let domains = ["a", "b"];
+        let mut nodes = vec![];
+        for i in 0..2u32 {
+            let path = dir.path().join(format!("n{i}"));
+            let mut c = icecore_node::test_util::single(i, domains[i as usize], path, "tok".into());
+            c.listen_tcp = Some(addrs[i as usize]);
+            c.peers = vec![PeerConfig {
+                id: 1 - i,
+                domain: domains[1 - i as usize].into(),
+                addr: format!("tcp://{}", addrs[1 - i as usize]).parse().unwrap(),
+            }];
+            let one = StreamConfig {
+                copies: Some(1),
+                ..Default::default()
+            };
+            c.streams.insert("big".into(), one);
+            let node = Node::open(c).await.unwrap();
+            node.spawn_listeners().await.unwrap();
+            nodes.push(node);
+        }
+        drop(held);
+        (dir, nodes, addrs)
+    }
+
+    /// Why: a node passed each feed of a stream it does not hold to one of the stream's nodes
+    /// over a connection of its own, and each such connection had the stream's node's
+    /// `CONN_OUT_BYTES` (64 MiB): 256 feeds of one client connection that read nothing took
+    /// that node past 384 MiB (features/memory.feature). The feeds of one client connection
+    /// share one link to a node (`relay_link`), each carried whole and in order, and the
+    /// link goes with the client's connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_a_client_connection_s_relayed_feeds_share_one_link_to_a_node() {
+        let (_dir, nodes, addrs) = two().await;
+        let holder = (0..2).find(|&i| nodes[i].holds("big")).unwrap();
+        let relay = 1 - holder;
+        let t = Duration::from_secs(10);
+        let sub = Subscribe {
+            stream: "big".into(),
+            cursor: vec![],
+        };
+        let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
+        // a client connection to the node that does not hold "big", with `n` feeds of it
+        let open = async |n: usize| {
+            let at = format!("tcp://{}", addrs[relay]).parse().unwrap();
+            let c = crate::transport::connect(&at, t).await.unwrap();
+            let hello = Hello {
+                token: "tok".into(),
+                node_id: None,
+                incarnation: None,
+                protocol: None,
+            };
+            let hello = serde_json::to_vec(&hello).unwrap().into();
+            c.call(Kind::Hello, hello, t).await.unwrap();
+            let mut feeds = vec![];
+            for _ in 0..n {
+                feeds.push(
+                    c.subscribe(Kind::Subscribe, body.clone(), 16)
+                        .await
+                        .unwrap(),
+                );
+            }
+            (c, feeds)
+        };
+        let (c, mut feeds) = open(8).await;
+        let log = LogId {
+            stream: "big".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let batch = |seq: u64| Batch::encode(&log, seq, &[(seq, &[seq as u8; 1000][..])]).unwrap();
+        for seq in 0..4 {
+            let f = Frame::new(Kind::Append, 1, encode_append(1, &batch(seq)));
+            let ack = parse_frame_ack(&nodes[holder].handle(f, Ident::Client).await.unwrap());
+            assert!(ack.unwrap().is_success());
+        }
+        for rx in &mut feeds {
+            let mut got = vec![];
+            while got.len() < 4 {
+                let f = tokio::time::timeout(t, rx.recv()).await.unwrap().unwrap();
+                if f.kind == Kind::Push && !f.body.is_empty() {
+                    got.push(f.body);
+                }
+            }
+            assert_eq!(got, (0..4).map(batch).collect::<Vec<_>>());
+        }
+        let links = |n: &Node| {
+            let r = n.relays.lock();
+            let mut held: Vec<usize> = (r.values())
+                .map(|s| s.try_lock().map_or(0, |l| l.strong_count()))
+                .collect();
+            held.sort();
+            held
+        };
+        let until = async |want: &[usize], why: &str| {
+            let came = async {
+                while links(&nodes[relay]) != want {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let came = tokio::time::timeout(t, came).await;
+            assert!(came.is_ok(), "{why}: {:?}", links(&nodes[relay]));
+        };
+        until(&[8], "one link, held by the 8 feeds").await;
+        assert!(
+            links(&nodes[holder]).is_empty(),
+            "the holder relays nothing"
+        );
+        // another client's feed takes a link of its own, and the first's, held, stays
+        let (_c2, _f2) = open(1).await;
+        until(&[1, 8], "a link a client connection").await;
+        // the first client gone, its feeds end, and no feed holds its link
+        drop((c, feeds));
+        until(&[0, 1], "the link outlived its feeds").await;
+        // the next link dialed takes the place of the one no feed holds
+        let (_c3, _f3) = open(1).await;
+        until(&[1, 1], "a link no feed holds is kept").await;
+    }
+}
+
+/// A read's re-ask of the peers' lists (`Node::look`, Placement rule `config_agree`), against
+/// a peer that answers slowly.
+#[cfg(test)]
+#[cfg(feature = "enterprise")]
+mod props_reask {
+    use super::*;
+    use crate::rpc::read_frame;
+    use bytes::BytesMut;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncWriteExt;
+
+    /// Why: reads that come together to a node on its config's list that has not yet
+    /// heard it agree each wait for one re-ask, and go by its answer: the peer is asked its
+    /// list once, not once a read. A read that waited behind another's ask and asked again
+    /// would dial every peer once more, and wait a down mark's time first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_that_wait_behind_a_re_ask_go_by_its_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        assert!(
+            node.looked.load(Ordering::Acquire),
+            "a fresh node has looked"
+        );
+        // a peer that goes by the same list, and takes 300 ms to say so
+        let m = node.members();
+        let said = ControlResp::Placement {
+            version: 0,
+            nodes: m.nodes.clone(),
+            rules: m.rules.clone(),
+            settled: false,
+            waits: vec![],
+        };
+        let said = Bytes::from(serde_json::to_vec(&said).unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (said, count) = (said.clone(), count.clone());
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                        let (kind, body) = match f.kind {
+                            Kind::Hello => (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into()),
+                            Kind::Control => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                (Kind::ControlResp, said.clone())
+                            }
+                            _ => (Kind::ControlResp, Bytes::new()),
+                        };
+                        let mut out = BytesMut::new();
+                        Frame::new(kind, f.req_id, body).encode_into(&mut out);
+                        if s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let (first, second) = tokio::join!(node.look(true), async {
+            tokio::time::sleep(Duration::from_millis(50)).await; // (behind the first's ask)
+            node.look(true).await
+        });
+        assert!(first && second, "{first} {second}");
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "the peer was asked once a read"
+        );
     }
 }

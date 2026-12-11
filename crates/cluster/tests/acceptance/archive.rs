@@ -676,20 +676,6 @@ async fn lists<T: PartialEq + std::fmt::Debug>(
     }
 }
 
-#[then(regex = r#"^within (\d+) seconds the archive holds that tenant "(\w+)" is deleted$"#)]
-async fn archived_deleted(w: &mut Mesh, secs: u64, tenant: String) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    let path = store(w).join("_").join("control");
-    loop {
-        let read = std::fs::read(&path).ok();
-        let state = read.and_then(|b| icecore_cluster::archive::decode_control(&b).ok());
-        if state.is_some_and(|s| s.is_deleted(&tenant)) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{path:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 
 #[when(
     regex = r"^every node's disk is lost, and the nodes are started again on their old config for (\d+) seconds$"
@@ -785,44 +771,32 @@ async fn copy_archive(w: &mut Mesh) {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let ok = Command::new("cp")
-        .arg("-r")
-        .arg(store(w))
-        .arg(w.root().join("copy"))
-        .status()
-        .unwrap();
-    assert!(ok.success());
+    copy_objects(&store(w), &w.root().join("copy"));
 }
 
-#[when(
-    regex = r#"^the part of tenant "(\w+)" in the archive is replaced by one that also holds tenant "(\w+)" with a key$"#
-)]
-async fn forge_part(w: &mut Mesh, tenant: String, other: String) {
-    use icecore_cluster::control::{Command as C, State};
-    let path = store(w).join(&tenant).join("tenant");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !path.exists() {
-        assert!(Instant::now() < deadline, "{path:?}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+/// The objects of a store the nodes are writing, copied as an operator's copy of a live store
+/// takes them: whole objects, not one being written (`object_store`'s local store stages it at
+/// `<name>#<n>` and renames it into place) nor one removed after it was listed. `cp -r` failed
+/// on a staged object renamed before it was copied (an earlier change's CI: `cannot stat .../nodes/1#1`).
+fn copy_objects(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let (path, name) = (e.path(), e.file_name());
+        if name.to_string_lossy().contains('#') {
+            continue;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() => copy_objects(&path, &to.join(&name)),
+            Ok(_) => match std::fs::copy(&path, to.join(&name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                r => drop(r.unwrap()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{path:?}: {e}"),
+        }
     }
-    // (the nodes stopped: none puts it again)
-    for i in 0..w.n {
-        w.kill(i);
-    }
-    let bytes = std::fs::read(&path).unwrap();
-    let mut state: State = icecore_cluster::archive::decode_control(&bytes).unwrap();
-    state.apply(&C::CreateTenant { id: other.clone() }).unwrap();
-    let issue = C::IssueKey {
-        tenant: other,
-        key: "planted".into(),
-        digest: [7; 32],
-        read: true,
-        write: true,
-        expires_ms: None,
-    };
-    state.apply(&issue).unwrap();
-    std::fs::write(&path, icecore_cluster::archive::encode_control(&state)).unwrap();
 }
+
 
 #[then(regex = r#"^a restore of the tenants is refused, naming the part of tenant "(\w+)"$"#)]
 async fn restore_tenants_refused(w: &mut Mesh, tenant: String) {

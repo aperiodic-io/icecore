@@ -505,6 +505,21 @@ func TestAControlEventReadsAsItsTypeAndOtherEventsAsNone(t *testing.T) {
 		{`{"type":"fork","from":1,"at":1}`, ControlEvent{}, false},
 		{`[1]`, ControlEvent{}, false},
 		{"text", ControlEvent{}, false},
+		// (a JSON null unmarshals into a Go scalar and leaves its zero value: it is no value, a
+		// zero is one, a field missing is none; a checkpoint's state may be null, audit
+		// 2026-12-10, "The Go SDK interprets null control fields as real values")
+		{`{"type":"handoff","from":null,"to":"b","note":""}`, ControlEvent{}, false},
+		{`{"type":"handoff","from":0,"to":"b","note":""}`, ControlEvent{Type: "handoff", To: "b"}, true},
+		{`{"type":"handoff","from":1,"to":null,"note":""}`, ControlEvent{}, false},
+		{`{"type":"handoff","from":1,"to":"b","note":null}`, ControlEvent{}, false},
+		{`{"type":"handoff","to":"b","note":""}`, ControlEvent{}, false},
+		{`{"type":"fork","from":"acme/a","at":null}`, ControlEvent{}, false},
+		{`{"type":"fork","from":"acme/a","at":0}`, ControlEvent{Type: "fork", From: "acme/a"}, true},
+		{`{"type":"fork","from":null,"at":1}`, ControlEvent{}, false},
+		{`{"type":"fork","from":"acme/a"}`, ControlEvent{}, false},
+		{`{"type":null,"state":1}`, ControlEvent{}, false},
+		{`{"type":"checkpoint","state":null}`, ControlEvent{Type: "checkpoint", State: json.RawMessage(`null`)}, true},
+		{`{"type":"checkpoint"}`, ControlEvent{}, false},
 	} {
 		got, ok := ParseControlEvent([]byte(c.payload))
 		if ok != c.ok || (ok && !reflect.DeepEqual(got, c.want)) {

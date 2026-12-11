@@ -1,6 +1,6 @@
 @formats @community
 Feature: A node refuses data of a newer format than it reads, before it writes anything
-  A release that changes a format bumps its version (AGENTS.md). A node rolled back onto a log
+  A release that changes a format bumps its version. A node rolled back onto a log
   a newer release wrote, or sent a batch of a newer format, refuses it and says so: which file,
   its format, and the one the node reads, not that it is damaged. It writes nothing on the way,
   so the operator rolls forward again and loses nothing. (the design notes, delivery

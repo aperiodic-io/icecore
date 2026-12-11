@@ -14,3 +14,5 @@ cc 454f35961d77b47364c31ffee06e8eff15ed6d1d65f145f5be9c8c527991b797 # shrinks to
 cc 79a46eb5c171225529042f589c40c283a03a1fd48bc7446c7327dd5963c78abd # shrinks to ops = [Delete(2), Append(1, 4, 1), Append(2, 6, 1), Away(1, false), Check, Restart(0), Pass(1), Append(2, 5, 0), Append(2, 3, 2), Append(1, 6, 0), Pass(0), Append(2, 1, 1), Pass(0), Away(1, true), Append(1, 3, 2), Append(2, 2, 0), Pass(0), Retain(0), Pass(1), Retain(0), Pass(0), Append(2, 1, 0)]
 cc e0fa435ae01a013796228a25243758625f33c4a1dffee53e965d4b9f1b6919a8 # shrinks to seg_kib = 16, over = 1, keyed = false
 cc 6293db89d521540a390d6352434fbbb88e2cf541c835a334323c5e9891299a99 # shrinks to nodes = 2, copies = 1, gap = true
+cc 23ab9e9a61e4cfc0b4b5f51d94c3737d9f7dfea4ef99c89124adf7a759077a2a # shrinks to same = [true, true], extra = 2
+cc 0d899f92171f55c63cc4446725e9d9a4f8466c09c2d498d87bf79b2edd0db25f # shrinks to same = [], extra = 1

@@ -1,5 +1,5 @@
 //! The segment log on the simulated disk (the `sim` feature, turmoil's `unstable-fs`), crashed
-//! at random and opened again, over many seeds: what an append acknowledged is still there, in
+//! or killed at random and opened again, over many seeds: what an append acknowledged is still there, in
 //! its order, and past it at most a prefix of the one group whose sync failed (written, not
 //! synced: lost or torn at the crash, at 512-byte blocks); what an open served survives the
 //! next crash. The deterministic simulation's disk
@@ -78,7 +78,9 @@ mod model_crash {
         t.acked = have;
         t.unsure.clear();
         drop(t);
-        for _ in 0..rng.random_range(1..30) {
+        // (none at times: a host killed again before it syncs anything, as a node under write
+        // caching is before its deferred flush)
+        for _ in 0..rng.random_range(0..30) {
             let k = rng.random_range(1..4);
             let group: Vec<Vec<u8>> = (0..k)
                 .map(|_| vec![rng.random::<u8>(); rng.random_range(1..3_000)])
@@ -125,7 +127,12 @@ mod model_crash {
             for _ in 0..faults.random_range(1..5) {
                 sim.step().map_err(|e| e.to_string())?;
             }
-            sim.crash("h");
+            // a power loss (the unsynced writes lost or torn), or a kill of the process alone
+            // (they stay in the page cache, where the next open reads them, and a later power
+            // loss can still drop them: the Jepsen run of 2026-12-11, `MC_kill_noopensync`)
+            if faults.random_bool(0.5) {
+                sim.crash("h");
+            }
             sim.bounce("h");
             sim.step().map_err(|e| e.to_string())?;
             if let Some(e) = told.lock().unwrap().failed.take() {

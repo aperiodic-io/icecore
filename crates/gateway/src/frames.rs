@@ -132,6 +132,14 @@ impl Tenant {
     fn meter(&self, what: Use, n: u64) {
         self.held.meter(what, n);
     }
+
+    /// Adds what `n` works out, if the tenancy counts it (`Held::meters`: a Community
+    /// gateway's does not, and no batch is parsed for it).
+    fn meter_with(&self, what: Use, n: impl FnOnce() -> u64) {
+        if self.held.meters() {
+            self.held.meter(what, n());
+        }
+    }
 }
 
 /// How long a gateway goes by what a node said of a key before it asks again. A revoked key
@@ -308,12 +316,27 @@ impl Gateway {
 
     /// Listens for tenants at `at`, and returns where (`at` may ask for port 0).
     pub async fn spawn_listener(self: &Arc<Self>, at: SocketAddr) -> Result<SocketAddr> {
+        Ok(self.listen(self.bind(at).await?))
+    }
+
+    /// The socket at `at` and the TLS of the door, no task spawned: an error later in startup
+    /// drops the socket with it (`crate::open_with`).
+    pub(crate) async fn bind(&self, at: SocketAddr) -> Result<crate::Bound> {
         let l = (tokio::net::TcpListener::bind(at).await).with_context(|| format!("bind {at}"))?;
-        let at = l.local_addr()?;
         let tls = match &self.cfg.tls {
             Some(t) => Some(icecore_wire::transport::acceptor(&t.cert, &t.key)?),
             None => None,
         };
+        Ok(crate::Bound {
+            at: l.local_addr()?,
+            l,
+            tls,
+        })
+    }
+
+    /// Listens for tenants on what `bind` bound, and says where.
+    pub(crate) fn listen(self: &Arc<Self>, b: crate::Bound) -> SocketAddr {
+        let crate::Bound { l, at, tls } = b;
         tracing::info!("gateway listening on {at}");
         let gw = self.clone();
         tokio::spawn(async move {
@@ -338,7 +361,7 @@ impl Gateway {
                 });
             }
         });
-        Ok(at)
+        at
     }
 
     /// Who a hello's token names. Every tenant's token is compared, each without stopping
@@ -604,6 +627,16 @@ impl Gateway {
                         t.counts.refused.fetch_add(1, Ordering::Relaxed);
                         return Err(e);
                     }
+                    // (a commit is a record on every node of the stream: admitted as a claim,
+                    // as the HTTP door admits it)
+                    let admitted = t.held.admit(stream, crate::http::CLAIM_BYTES).await;
+                    if let Err(r) = admitted {
+                        t.counts.refused.fetch_add(1, Ordering::Relaxed);
+                        match r {
+                            Refused::Quota(why) => bail!("{why}"),
+                            Refused::Rate => bail!("over the append rate: try again"),
+                        }
+                    }
                 }
                 let room = tx.room(answer_bound(&c)).await;
                 let answer = match c {
@@ -646,7 +679,7 @@ impl Gateway {
                 // what a reader got: the events of the batches, as it rebuilds them (an event
                 // it asks for whole, `ReadEvent`, it read in a batch already)
                 // (a refusal's body is no batch, and counts nothing)
-                let read = match &c {
+                t.meter_with(Use::ReadBytes, || match &c {
                     // (a read that asked for times: its batches after them)
                     Control::ReadCursor { .. } if answer.kind == Kind::TimedBatches => {
                         decode_timed_batches(answer.body.clone())
@@ -657,8 +690,7 @@ impl Gateway {
                     | Control::FetchLog { .. } => logical_of_batches(&answer.body),
                     Control::Read { .. } => logical_of_read(&answer.body),
                     _ => 0,
-                };
-                t.meter(Use::ReadBytes, read);
+                });
                 Ok((answer, room))
             }
             // a hello again, a replicate, anything a node says to a node
@@ -747,10 +779,12 @@ impl Gateway {
                 if a.is_success() {
                     t.counts.appends.fetch_add(1, Ordering::Relaxed);
                     (t.counts.append_bytes).fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    let (events, bytes) = logical(batch.clone());
-                    t.meter(Use::AppendedEvents, events);
-                    t.meter(Use::AppendedBytes, bytes);
-                    t.meter(Use::AppendedWireBytes, batch.len() as u64);
+                    if t.held.meters() {
+                        let (events, bytes) = logical(batch.clone());
+                        t.meter(Use::AppendedEvents, events);
+                        t.meter(Use::AppendedBytes, bytes);
+                        t.meter(Use::AppendedWireBytes, batch.len() as u64);
+                    }
                 }
                 break;
             }
@@ -805,7 +839,7 @@ impl Gateway {
                         // (the node ended it: the tenant is told, and opens it again)
                         let Some(mut push) = got else { bail!("the feed's node ended it") };
                         push.req_id = f.req_id;
-                        t.meter(Use::ReadBytes, logical(push.body.clone()).1);
+                        t.meter_with(Use::ReadBytes, || logical(push.body.clone()).1);
                         anyhow::ensure!(tx.send(push, &mut None).await, "the tenant went");
                     }
                     () = tx.closed() => return Ok(()),
@@ -879,7 +913,7 @@ impl Gateway {
                         let Some(mut f) = got else { bail!("the feed's node ended it") };
                         f.req_id = first.req_id;
                         if f.kind == Kind::Push {
-                            t.meter(Use::ReadBytes, logical(f.body.clone()).1);
+                            t.meter_with(Use::ReadBytes, || logical(f.body.clone()).1);
                         }
                         anyhow::ensure!(tx.send(f, &mut None).await, "the tenant went");
                     }
@@ -1793,7 +1827,87 @@ mod model_admit {
         let lima = through("pk_lima_k1_s3cret");
         assert!(lima.append(0, &batch("lima/s", b"l"), 1).await.is_err());
         let refused = gw.counts("lima/").unwrap().refused.load(Ordering::Relaxed);
+        // a tenancy that counts no bytes (a Community gateway's): its requests are served, and
+        // what they carry is not worked out for it
+        counted.grant("pk_mike_k1_s3cret", "mike/", Room::None);
+        counted.unmetered("mike/");
+        let mike = through("pk_mike_k1_s3cret");
+        mike.append(0, &batch("mike/s", b"mute"), 1).await.unwrap();
+        let read = Control::ReadCursor {
+            stream: "mike/s".into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&read).unwrap());
+        let got = mike.call(0, Kind::Control, body).await.unwrap();
+        assert_eq!(got.kind, Kind::Batches);
+        for u in [
+            Use::AppendedEvents,
+            Use::AppendedBytes,
+            Use::AppendedWireBytes,
+            Use::ReadBytes,
+        ] {
+            assert_eq!(used("mike/", u), 0, "{u:?}");
+        }
         assert_eq!(refused, 1);
+        // a commit is a record on every node of the stream: admitted as an append is (as the
+        // HTTP door admits it), so a tenant at its quota commits nothing
+        let commit = |stream: &str| Control::Commit {
+            group: "g".into(),
+            stream: stream.into(),
+            cursor: vec![],
+            generation: 0,
+        };
+        let body = |c: &Control| Bytes::from(serde_json::to_vec(c).unwrap());
+        counted.grant("pk_kilo_k2_s3cret", "kilo/", Room::Full);
+        let committed = kilo.call(0, Kind::Control, body(&commit("kilo/s"))).await;
+        assert_eq!(committed.unwrap().kind, Kind::ControlResp);
+        let full = through("pk_kilo_k2_s3cret");
+        let at_quota = full.call(0, Kind::Control, body(&commit("kilo/s"))).await;
+        let e = format!("{:#}", at_quota.unwrap_err());
+        assert!(e.contains("quota"), "{e}");
+        drop(node);
+    }
+
+    /// Why: a commit is a record on every node of the stream: through the frames door, as
+    /// through HTTP, a tenant's commits count against its rate, and past the longest wait one
+    /// is refused, saying so, before it reaches a node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tenant_s_commits_through_the_door_count_against_its_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_held, node_at) = icecore_node::test_util::reserve();
+        let mut node = NodeConfig::single(0, "d0", dir.path().into(), "tok".into());
+        (node.segment_size, node.listen_tcp) = (1 << 20, Some(node_at));
+        let node = Node::open(node).await.unwrap();
+        node.spawn_listeners().await.unwrap();
+        let rate = crate::http::CLAIM_BYTES;
+        let config = format!(
+            r#"{{"nodes": ["tcp://{node_at}"], "node_token": "tok",
+                "tokens": [{{"token": "slow", "prefixes": ["slow/"], "append_bytes_per_s": {rate}}}]}}"#
+        );
+        let cfg: Config = serde_json::from_str(&config).unwrap();
+        let shared = Shared::open(&cfg, |_| Counted::new() as Arc<dyn Admit>).unwrap();
+        let gw = Gateway::open_with(cfg, shared);
+        let at = gw.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
+        let addr: Addr = format!("tcp://{}", at.unwrap()).parse().unwrap();
+        let slow = MeshClient::new(vec![addr], "slow".into()).unwrap();
+        slow.append(0, &batch("slow/s", b"x"), 1).await.unwrap();
+        let mut said = vec![];
+        for i in 0..8 {
+            let commit = Control::Commit {
+                group: format!("g{i}"),
+                stream: "slow/s".into(),
+                cursor: vec![],
+                generation: 0,
+            };
+            let body = Bytes::from(serde_json::to_vec(&commit).unwrap());
+            let got = slow.call(0, Kind::Control, body).await;
+            said.push(got.map(|f| f.kind).map_err(|e| format!("{e:#}")));
+        }
+        assert_eq!(said[0], Ok(Kind::ControlResp), "{said:?}");
+        let refused = |r: &Result<Kind, String>| r.as_ref().is_err_and(|e| e.contains("rate"));
+        assert!(said.iter().any(refused), "{said:?}");
         drop(node);
     }
 

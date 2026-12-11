@@ -199,7 +199,7 @@ type Owner struct {
 
 // Own takes stream over at a new epoch, the wall clock in nanoseconds (Rust's Client::own).
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
-	return cl.Takeover(ctx, stream, uint64(time.Now().UnixNano()))
+	return cl.Takeover(ctx, stream, epochNow())
 }
 
 // Takeover takes stream over at epoch, above every owner before it. A majority of the
@@ -326,9 +326,10 @@ func ParseControlEvent(payload []byte) (ControlEvent, bool) {
 		return ControlEvent{}, false
 	}
 	var e ControlEvent
+	// (a JSON null unmarshals into a scalar and leaves its zero value: it is no value)
 	field := func(k string, to any) bool {
 		raw, ok := v[k]
-		return ok && json.Unmarshal(raw, to) == nil
+		return ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) && json.Unmarshal(raw, to) == nil
 	}
 	if !field("type", &e.Type) {
 		return ControlEvent{}, false

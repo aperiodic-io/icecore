@@ -18,31 +18,43 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "agents")]
 mod a2a;
+#[cfg(feature = "agents")]
 mod agents;
+#[cfg(feature = "agents")]
 mod agui;
 mod archive;
 mod churn;
+#[cfg(feature = "agents")]
 mod clients;
 mod conns;
+#[cfg(feature = "agents")]
 mod dev;
+#[cfg(feature = "agents")]
 mod digest;
 mod drain;
+#[cfg(feature = "agents")]
 mod durable_streams;
 mod export;
 mod followed;
 mod lostwrites;
+#[cfg(feature = "agents")]
 mod mcp;
 mod memory;
 mod object_store;
+#[cfg(feature = "agents")]
 mod otlp;
 mod owned;
+#[cfg(feature = "agents")]
 mod owned_http;
 mod panics;
 #[cfg(feature = "export")]
 mod parquet;
+#[cfg(feature = "agents")]
 mod proxy;
 mod tiered;
+#[cfg(feature = "agents")]
 mod viewer;
 
 /// The node's binary: `ICECORE_NODE_BIN`, else the one cargo built for this test.
@@ -113,6 +125,11 @@ pub struct Mesh {
     /// A reader reading a stream from its start over and over (catch-up.feature): what stops
     /// it, and the events it read.
     catching_up: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
+    /// A client following a stream that does not read its feed yet (catch-up.feature): its
+    /// client and its feed.
+    unread: Option<(Arc<MeshClient>, icecore_cluster::client::Many)>,
+    /// That client reading its feed slowly: what stops it, and the batches it read.
+    slow: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<u64>)>,
     /// How long the followed stream's batches took on average to reach the feed, as last
     /// measured (catch-up.feature).
     followed_mean: Option<Duration>,
@@ -143,6 +160,8 @@ pub struct Mesh {
     took: Duration,
     /// The median wait for an acknowledgement of the many writers and of the one beside them.
     waits: (Duration, Duration),
+    /// The most appends of one producer that waited over a third of the client's timeout.
+    slow_waits: usize,
     /// How many writers the many were, and how many of their appends were acknowledged while
     /// one of the one's waited, the median of its appends.
     meanwhile: (u64, u64),
@@ -236,21 +255,32 @@ pub struct Mesh {
     /// A writer that starts again and again, and its reader (churn.rs).
     churn: churn::Churn,
     /// The agents' messages and sessions (agents.rs).
+    #[cfg(feature = "agents")]
     a2a: a2a::A2a,
+    #[cfg(feature = "agents")]
     agents: agents::Agents,
     owned: owned::Owned,
+    #[cfg(feature = "agents")]
     http_owned: owned_http::HttpOwned,
+    #[cfg(feature = "agents")]
     viewer: viewer::Viewer,
+    #[cfg(feature = "agents")]
     agui: agui::Agui,
     /// The spans features/otlp.feature's exporter sent.
+    #[cfg(feature = "agents")]
     exported: otlp::Exported,
     /// The replicas of an agent a scenario runs, by name (clients.rs).
+    #[cfg(feature = "agents")]
     replicas: std::collections::HashMap<String, clients::Replica>,
+    #[cfg(feature = "agents")]
     proxy: proxy::Proxy,
+    #[cfg(feature = "agents")]
     mcp: mcp::Mcp,
+    #[cfg(feature = "agents")]
     dev: dev::Dev,
     /// The requests a session had when an export began, and what the export printed.
     session_export: (usize, String),
+    #[cfg(feature = "agents")]
     durable: durable_streams::Durable,
     drain: drain::Drain,
     /// Where a node panics, by node (`ICECORE_PANIC_AT`, the node's `test-util` fault:
@@ -269,7 +299,7 @@ impl Drop for Mesh {
         for s in &self.subs {
             s.1.store(true, Ordering::Release);
         }
-        if let Some((stop, _)) = &self.catching_up {
+        for (stop, _) in self.catching_up.iter().chain(&self.slow) {
             stop.store(true, Ordering::Release);
         }
         let mut gateway = self.gateway.lock().unwrap();
@@ -1464,10 +1494,12 @@ async fn keyed_through(
     k: String,
     n: String,
 ) {
+    let start = Instant::now();
     let i = match n.parse() {
         Ok(i) => i,
         Err(_) => its_node(w, &stream, &k).await,
     };
+    let found = start.elapsed();
     let log = LogId {
         stream,
         writer: writer.clone(),
@@ -1477,8 +1509,13 @@ async fn keyed_through(
     let f = w
         .client()
         .call(i, Kind::Append, encode_append(1, &batch))
-        .await
-        .unwrap();
+        .await;
+    // (failed once on CI with "rpc timeout after 1.5s" three seconds after the first writer's
+    // append, on a node doing nothing else: say how long each part took, and what the node did)
+    let f = f.unwrap_or_else(|e| {
+        let (took, log) = (start.elapsed(), w.node_log(i));
+        panic!("{e:#}: node {i} found in {found:?}, the append took {took:?}\n{log}")
+    });
     let ack = icecore_cluster::node::parse_frame_ack(&f).unwrap();
     assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
 }
@@ -2429,6 +2466,53 @@ async fn newer_batch_refused(w: &mut Mesh, i: usize) {
     );
 }
 
+/// A node on a full disk does not stay up, whichever write failed first. Fenced at its log's
+/// roll, it refuses to start: its recovery seals that segment, which needs room. Fenced at a
+/// commit of its streams database (a failed write of it is fatal), it has no roll to
+/// seal and may start, writing only into space its files already have (as on ext4); then its
+/// first write that needs room fences it again, and it exits 70. Appends it takes meanwhile,
+/// into a segment's preallocated space, are durable: a stream of its own (`full-probe`, which
+/// no history names) writes until it rolls.
+#[then(
+    regex = r"^node (\d+) does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room$"
+)]
+async fn full_node_does_not_stay_up(w: &mut Mesh, i: usize) {
+    w.start(i);
+    let (mc, deadline) = (w.client(), Instant::now() + Duration::from_secs(60));
+    let log = LogId {
+        stream: "full-probe".into(),
+        writer: "probe".into(),
+        epoch: 1,
+    };
+    let mut seq = 0;
+    loop {
+        let st = w.procs.lock().unwrap()[i]
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap();
+        if let Some(st) = st {
+            let said = w.node_log(i).to_lowercase();
+            let refused = said.contains("no space left on device");
+            assert!(
+                !st.success() && (st.code() == Some(70) || refused),
+                "node {i} exited with {st:?}, saying neither a fault nor no space: {said}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {i} stays up on a full disk: {}",
+            w.node_log(i)
+        );
+        // (100 KB a batch: a 1 MiB segment rolls within a dozen)
+        let b = Batch::encode(&log, seq, &[(seq, &vec![7u8; 100_000][..])]).unwrap();
+        let _ = mc.call(i, Kind::Append, encode_append(1, &b)).await;
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(regex = r#"^node (\d+) refuses to start, saying "([^"]+)"$"#)]
 async fn refuses(w: &mut Mesh, i: usize, msg: String) {
     w.start(i);
@@ -2443,9 +2527,11 @@ async fn refuses(w: &mut Mesh, i: usize, msg: String) {
             assert!(!st.success(), "node exited successfully");
             break;
         }
+        // (with what the node said: why it exited before, and what its start found)
         assert!(
             Instant::now() < deadline,
-            "node {i} started despite the damage"
+            "node {i} started despite the damage: {}",
+            w.node_log(i)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3165,13 +3251,13 @@ async fn backup(w: &mut Mesh, i: usize, file: String) {
 
 #[when(regex = r#"^node (\d+)'s snapshot of stream "([\w/-]+)" is damaged$"#)]
 async fn damage_snapshot(w: &mut Mesh, i: usize, stream: String) {
-    // (as a disk that acknowledged an fsync it did not keep leaves it: its length, no bytes)
-    let hex: String = stream.bytes().map(|b| format!("{b:02x}")).collect();
-    let p = w.root().join(format!("n{i}/compact/{hex}.snap"));
-    let len = std::fs::metadata(&p)
-        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-        .len();
-    std::fs::write(&p, vec![0u8; len as usize]).unwrap();
+    // (as a disk that acknowledged an fsync it did not keep leaves it: its length, no bytes;
+    // the row of its streams database that holds it, streams.redb 12)
+    let p = w.root().join(format!("n{i}/streams.redb"));
+    let db = icecore_node::summary::Db::open(&p, 1 << 20).unwrap();
+    let b = (db.snapshot(&stream).unwrap())
+        .unwrap_or_else(|| panic!("{}: no snapshot of {stream:?}", p.display()));
+    db.set_snapshots(&[(stream, vec![0u8; b.len()])]).unwrap();
 }
 
 #[when(regex = r"^node (\d+)'s data directory is moved aside$")]
@@ -3268,6 +3354,24 @@ async fn restore_killed(w: &mut Mesh, i: usize, file: String) {
     let _ = c.kill(); // SIGKILL
     let st = c.wait().unwrap();
     assert!(!st.success(), "the restore finished before it was killed");
+}
+
+#[then(regex = r#"^the backup files "([\w.-]+)" and "([\w.-]+)" are of one length$"#)]
+async fn backups_of_one_length(w: &mut Mesh, a: String, b: String) {
+    let len = |f: &str| std::fs::metadata(w.root().join(f)).unwrap().len();
+    assert_eq!(len(&a), len(&b));
+}
+
+/// The streams node `i` holds (but the node's own, `_`), sorted.
+#[then(regex = r#"^node (\d+) holds exactly the streams "([\w, -]+)"$"#)]
+async fn holds_streams(w: &mut Mesh, i: usize, want: String) {
+    let s = w.status(i).await.expect("a status");
+    let mut got: Vec<String> = (s.logs.iter().map(|f| f.log.stream.clone()))
+        .filter(|s| !s.starts_with('_'))
+        .collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(got.join(", "), want);
 }
 
 #[when(
@@ -3513,14 +3617,21 @@ async fn set_groups_quota(w: &mut Mesh, tenant: String, groups: u64) {
 }
 
 /// The key's commit of where the stream ends, under `group`, through node `i`.
+/// `through`: a node's index, or empty for the service's gateway (its frames door).
 async fn key_commit(
     w: &Mesh,
     key: &str,
     stream: &str,
     group: &str,
-    i: usize,
+    through: &str,
 ) -> anyhow::Result<()> {
-    let mc = key_client(w, key);
+    let (mc, i) = match through.parse() {
+        Ok(i) => (key_client(w, key), i),
+        Err(_) => {
+            let at: Addr = format!("tcp://127.0.0.1:{}", w.gateway_port).parse()?;
+            (MeshClient::new(vec![at], w.keys[key].clone())?, 0)
+        }
+    };
     let end = Control::CursorAt {
         stream: stream.into(),
         time_ms: u64::MAX,
@@ -3536,21 +3647,21 @@ async fn key_commit(
 }
 
 #[when(
-    regex = r#"^key "(\w+)" commits a position of stream "([\w/-]+)" under group "(\w+)" through node (\d+)$"#
+    regex = r#"^key "(\w+)" commits a position of stream "([\w/-]+)" under group "(\w+)" through (?:node (\d+)|the service's gateway)$"#
 )]
-async fn key_commits(w: &mut Mesh, key: String, stream: String, group: String, i: usize) {
-    key_commit(w, &key, &stream, &group, i).await.unwrap();
+async fn key_commits(w: &mut Mesh, key: String, stream: String, group: String, i: String) {
+    key_commit(w, &key, &stream, &group, &i).await.unwrap();
 }
 
 #[then(
-    regex = r#"^key "(\w+)" is refused a commit of stream "([\w/-]+)" under group "(\w+)" through node (\d+), told "([^"]+)"$"#
+    regex = r#"^key "(\w+)" is refused a commit of stream "([\w/-]+)" under group "(\w+)" through (?:node (\d+)|the service's gateway), told "([^"]+)"$"#
 )]
 async fn key_commit_refused(
     w: &mut Mesh,
     key: String,
     stream: String,
     group: String,
-    i: usize,
+    i: String,
     said: String,
 ) {
     // (a node takes a key once it has confirmed its copy of the control plane: seconds)
@@ -3558,7 +3669,7 @@ async fn key_commit_refused(
     loop {
         let e = format!(
             "{:#}",
-            key_commit(w, &key, &stream, &group, i).await.unwrap_err()
+            key_commit(w, &key, &stream, &group, &i).await.unwrap_err()
         );
         if e.contains(&said) {
             break;
@@ -3904,10 +4015,17 @@ async fn produce(
         }
     };
     let (all, ()) = futures::join!(futures::future::join_all(run), frozen);
-    let mut waits = vec![];
-    for (ev, r) in all.into_iter().flatten() {
-        w.history.push(ev);
-        waits.push(r.unwrap_or(Duration::MAX));
+    let (mut waits, third) = (vec![], mc.rpc_timeout / 3);
+    w.slow_waits = 0;
+    for out in all {
+        let slow = out
+            .iter()
+            .filter(|(_, r)| !matches!(r, Ok(d) if *d <= third));
+        w.slow_waits = w.slow_waits.max(slow.count());
+        for (ev, r) in out {
+            w.history.push(ev);
+            waits.push(r.unwrap_or(Duration::MAX));
+        }
     }
     waits.sort();
     w.waits = (waits[waits.len() - 1], waits[waits.len() * 99 / 100]);
@@ -3938,13 +4056,53 @@ async fn catch_up(w: &mut Mesh, stream: String) {
     w.catching_up = Some((stop, task));
 }
 
+/// A client of its own follows the stream and reads none of it: its connection fills, and the
+/// node holds the feed where it got to.
+#[when(regex = r#"^another client follows stream "([\w/-]+)" and does not read it$"#)]
+async fn follows_unread(w: &mut Mesh, stream: String) {
+    let mc = MeshClient::new(w.addrs.clone(), w.token.clone()).unwrap();
+    let many = mc.subscribe_many(0, &[stream]).await.unwrap();
+    w.unread = Some((mc, many));
+}
+
+/// That client reads its feed `n` batches a millisecond, far behind the stream's end.
+#[when(regex = r"^that client reads its feed, (\d+) batches every millisecond$")]
+async fn reads_slowly(w: &mut Mesh, n: u64) {
+    let (mc, mut many) = w.unread.take().expect("a client that does not read");
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let task = tokio::spawn(async move {
+        let _mc = mc; // (its connection, while it reads)
+        let mut read = 0;
+        while !s.load(Ordering::Acquire) {
+            // (caught up, it waits for more, and is stopped meanwhile)
+            let Ok(f) = tokio::time::timeout(Duration::from_millis(100), many.next()).await else {
+                continue;
+            };
+            match f {
+                Some(Ok(icecore_cluster::client::Fed::Batch(_))) => read += 1,
+                Some(Ok(_)) => continue,
+                _ => break,
+            }
+            if read % n == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        read
+    });
+    w.slow = Some((stop, task));
+}
+
 /// The followed stream's batches, appended one at a time, each timed from its append to its
 /// arrival on the feed; and with a reader catching up, it stopped, how much it read, and the
-/// batches' average against the one measured before it began.
+/// batches' average against the one measured before it began. The bound is the larger of a
+/// ratio and a margin: on two cores a baseline under a millisecond more than doubles while the
+/// reader runs (1.86 ms against 0.80 ms), while a reader served on the runtime thread takes it
+/// 2.5 to 3.3 ms higher (before an earlier change).
 #[then(
-    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and on average within (\d+) times as long as before the reader)?$"
+    regex = r"^batches appended to the followed stream for (\d+) seconds reach the feed, 99 of every 100 within (\d+) milliseconds(?:, and on average within (\d+) times as long as before the reader or (\d+) microseconds longer, whichever is more)?$"
 )]
-async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String) {
+async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String, us: String) {
     let writer = w.client();
     let (_, many, streams) = w.follow.as_mut().unwrap();
     let (stream, seq) = streams.first_mut().unwrap();
@@ -3975,13 +4133,22 @@ async fn followed_within_p99(w: &mut Mesh, secs: u64, ms: u64, times: String) {
             "the reader read {read} events: it was not catching up"
         );
     }
+    if let Some((stop, task)) = w.slow.take() {
+        stop.store(true, Ordering::Release);
+        let read = task.await.unwrap();
+        assert!(
+            read > 100,
+            "the slow client read {read} batches: it was not reading"
+        );
+    }
     let mean = took.iter().sum::<Duration>() / took.len() as u32;
     // (none: the feed alone, measured as what the next is held to)
-    if let Ok(times) = times.parse::<u32>() {
+    if let (Ok(times), Ok(us)) = (times.parse::<u32>(), us.parse::<u64>()) {
         let before = w.followed_mean.expect("measured before the reader");
+        let bound = (before * times).max(before + Duration::from_micros(us));
         assert!(
-            mean <= before * times,
-            "on average {mean:?}, against {before:?} before"
+            mean <= bound,
+            "on average {mean:?}, against {before:?} before (at most {bound:?})"
         );
     }
     w.followed_mean = Some(mean);
@@ -4000,6 +4167,32 @@ async fn acked_within(w: &mut Mesh, secs: u64) {
     assert!(
         longest <= Duration::from_secs(secs),
         "the longest wait: {longest:?}"
+    );
+}
+
+/// The promise of a failover: no append waits out its client's timeout at a node that does not
+/// answer (an earlier change waited one per append queued before it), whatever a loaded runner's tail is. A
+/// bound below the timeout failed on CI at 1.18 s with 99 of 100 within 250 ms: the tail, not
+/// a wait for the frozen node, which would be the timeout's 1.5 s at least.
+#[then(regex = r"^every one of their appends was acknowledged before the client's timeout$")]
+async fn acked_before_timeout(w: &mut Mesh) {
+    let (longest, timeout) = (w.waits.0, w.client().rpc_timeout);
+    assert!(
+        longest < timeout,
+        "the longest wait: {longest:?}, past the client's timeout of {timeout:?}"
+    );
+}
+
+/// A wait at a node that does not answer, if shorter than the timeout (a hedge delay gone
+/// wrong), comes back at every look at that node: each producer waits again, three or four
+/// times in 6 seconds with a 1.2 s wait. A loaded runner's stall holds all of them at once,
+/// once each (a 0.54 s stall here, 1 run of 16; the 1.18 s longest wait an earlier change saw on CI).
+#[then(regex = r"^no producer waited over a third of the client's timeout more than once$")]
+async fn slow_once(w: &mut Mesh) {
+    assert!(
+        w.slow_waits <= 1,
+        "a producer waited over a third of the client's timeout {} times",
+        w.slow_waits
     );
 }
 
@@ -4247,6 +4440,7 @@ async fn holds_nothing(w: &mut Mesh, stream: String, node: String) {
     }
 }
 
+#[cfg(feature = "agents")]
 #[when(regex = r#"^the node the gateway asks first about stream "([\w/-]+)" is frozen$"#)]
 async fn freeze_gateway_first(w: &mut Mesh, stream: String) {
     signal(w, icecore_gateway::frames::preferred(&stream, w.n), "STOP");
@@ -4267,6 +4461,7 @@ async fn tenant_delete_unknown(w: &mut Mesh, tenant: String, stream: String) {
     assert!(format!("{e:#}").contains("outcome unknown"), "{e:#}");
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^every node but the one the gateway asks first about stream "([\w/-]+)" still serves its (\d+) batches$"#
 )]
@@ -4893,6 +5088,27 @@ async fn gauge(w: &Mesh, node: usize, name: &str) -> f64 {
         .find(|l| l.starts_with(&format!("{name} ")));
     let line = line.unwrap_or_else(|| panic!("node {node} has no {name}:\n{m}"));
     line[name.len() + 1..].parse().unwrap()
+}
+
+/// `icecore_control_stopped`: this node's part of the control plane stopped for good.
+#[then(
+    regex = r"^within (\d+) seconds the metrics of node (\d+) say its control plane (stopped|runs)$"
+)]
+async fn control_stopped(w: &mut Mesh, secs: u64, i: usize, what: String) {
+    let want = if what == "stopped" { 1.0 } else { 0.0 };
+    let end = Instant::now() + Duration::from_secs(secs);
+    while gauge(w, i, "icecore_control_stopped").await != want {
+        assert!(Instant::now() < end, "node {i}: {}", w.node_log(i));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(regex = r#"^node (\d+)'s /health answers (\d+)(?: "([^"]*)")? and its /live (\d+)$"#)]
+async fn health_and_live(w: &mut Mesh, i: usize, health: u16, said: String, live: u16) {
+    let (code, body) = probe(w, i, "/health").await.expect("/health answers");
+    assert_eq!(code, health, "{body}");
+    assert!(said.is_empty() || body.trim() == said, "{body}");
+    assert_eq!(probe(w, i, "/live").await.expect("/live answers").0, live);
 }
 
 #[then(
@@ -5742,6 +5958,7 @@ async fn raw_reader(w: &mut Mesh, n: usize, stream: String) {
 
 // Appendable messages, through the SDK (features/messages.feature)
 
+#[cfg(feature = "agents")]
 #[when(regex = r#"^the SDK begins message "(\w+)" in stream "([\w/-]+)" and appends (\d+) parts$"#)]
 async fn message_begins(w: &mut Mesh, name: String, stream: String, n: usize) {
     let mut p = sdk(w).producer(&stream, "sdk-writer");
@@ -5758,6 +5975,7 @@ async fn message_begins(w: &mut Mesh, name: String, stream: String, n: usize) {
     w.producer = Some(p);
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r"^the SDK (appends (\d+) parts to its message and commits|aborts) it(?:s message)?$"
 )]
@@ -5793,6 +6011,7 @@ async fn message_whole(w: &mut Mesh, what: String, stream: String, after: String
     assert_eq!(got, want);
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^a delta SDK reader sees the message's parts in stream "([\w/-]+)", (open|committed|aborted)$"#
 )]
@@ -5891,6 +6110,7 @@ async fn gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.tenants.insert(tenant, Arc::new(t));
 }
 
+#[cfg(feature = "agents")]
 #[given(
     regex = r#"^the service's gateway where tenant "(\w+)" holds a token for "([\w/]+)"(, metering every second|, holding 1 MiB of requests and waiting 2 s for a body|, ending tails at 3 s|, reached at "[^"]+"|, dropping a client that takes nothing for 2 s)?$"#
 )]
@@ -5906,6 +6126,7 @@ async fn gateway_warns_prefix(w: &mut Mesh, prefix: String) {
     assert!(log.contains(&want), "{want} in {log}");
 }
 
+#[cfg(feature = "agents")]
 #[given(
     regex = r#"^the service's gateway where tenants "(\w+)" and "(\w+)" hold tokens for "([\w/]+)" and "([\w/]+)"$"#
 )]
@@ -5917,6 +6138,7 @@ async fn service_gateway_two(w: &mut Mesh, t1: String, t2: String, p1: String, p
     service_gateway_of(w, tokens, "").await;
 }
 
+#[cfg(feature = "agents")]
 #[given(
     regex = r#"^the service's gateway where tenant "(\w+)" holds a token for "([\w/]+)" at (\d+) KiB a second$"#
 )]
@@ -5926,6 +6148,7 @@ async fn service_gateway_rated(w: &mut Mesh, tenant: String, prefix: String, kib
     service_gateway_of(w, tokens, "").await;
 }
 
+#[cfg(feature = "agents")]
 #[given(
     regex = r#"^two of the service's gateways where tenant "(\w+)" holds a token for "([\w/]+)" at (\d+) KiB a second$"#
 )]
@@ -6053,6 +6276,7 @@ async fn held_to_one_rate(w: &mut Mesh, kib: u64) {
 }
 
 /// The service's gateway (both doors) as an operator starts it, with these tokens in its config.
+#[cfg(feature = "agents")]
 async fn service_gateway_of(w: &mut Mesh, tokens: serde_json::Value, metering: &str) {
     w.gateway_port = NEXT_PORT.fetch_add(2, Ordering::Relaxed);
     w.http_port = Some(w.gateway_port + 1);
@@ -6137,6 +6361,7 @@ async fn gateway_refuses(w: &mut Mesh, msg: String) {
     assert!(listening.is_err(), "something listens on {port}");
 }
 
+#[cfg(feature = "agents")]
 #[given(regex = r#"^the Community gateway where tenant "(\w+)" holds a token for "([\w/]+)"$"#)]
 async fn community_gateway(w: &mut Mesh, tenant: String, prefix: String) {
     w.community_gateway = true;
@@ -6177,6 +6402,7 @@ async fn usage_refused(w: &mut Mesh, tenant: String, status: u16, why: String) {
 }
 
 /// The gateway knows no tenant from its config: who comes is the control plane's to say.
+#[cfg(feature = "agents")]
 #[given(regex = r"^the service's gateway with no tenant's token of its own$")]
 async fn service_gateway_for_keys(w: &mut Mesh) {
     service_gateway_of(w, serde_json::json!([]), "").await;
@@ -6675,6 +6901,7 @@ fn post_encoded(w: &Mesh, stream: &str, tenant: &str) {
     }
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^a client with the codec posts a session of (\d+) requests to stream "([\w/-]+)" as tenant "(\w+)", each twice with its key$"#
 )]
@@ -6822,6 +7049,7 @@ async fn http_tails(w: &mut Mesh, stream: String, from: String, tenant: String) 
     assert!(got == w.session, "not the requests sent");
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^the HTTP door answers (\d+) to a (read|append|conflicting append) of stream "([\w/-]+)"(?: from time "([^"]*)")? (?:as tenant "(\w+)"|with no token)(?:, saying code "(\w+)")?$"#
 )]
@@ -7180,6 +7408,7 @@ async fn follow_lingers(w: &mut Mesh, ms: u64) {
     assert!(took >= Duration::from_millis(ms), "came after {took:?}");
 }
 
+#[cfg(feature = "agents")]
 #[when(regex = r"^the node the tenant's feed is on is killed$")]
 async fn kill_follow_node(w: &mut Mesh) {
     let (_, _, streams) = w.follow.as_ref().unwrap();
@@ -7407,7 +7636,7 @@ fn members(w: &Mesh, ids: impl Iterator<Item = usize>) -> serde_json::Value {
     ids.map(member).collect()
 }
 
-#[when(regex = r"^(\d+) nodes are added to the cluster$")]
+#[when(regex = r"^(\d+) nodes? (?:is|are) added to the cluster$")]
 async fn add_nodes(w: &mut Mesh, k: usize) {
     let (n, base) = (w.n, w.metrics_port - 5);
     w.began = n;
@@ -7495,6 +7724,37 @@ async fn looked_within(w: &mut Mesh, node: usize, secs: u64) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// A node added with a config whose list its peers do not go by says nothing more of no stream
+/// (Placement rule `config_agree`, `MC_move_join`): a cursor from each stream's start reads
+/// the stream's batches (passed on) or is told the node is behind, never that it holds nothing
+/// more; and it is behind on at least one, a stream its config's list places on it.
+#[then(
+    regex = r#"^node (\d+) says it is behind on, or reads, each of the streams ([\w", -]+), and holds nothing more of none$"#
+)]
+async fn added_says_behind(w: &mut Mesh, node: usize, streams: String) {
+    let mc = w.client.clone().unwrap();
+    let mut behind = 0;
+    for s in streams.split([',', ' ']).filter(|s| s.starts_with('"')) {
+        let stream = s.trim_matches('"');
+        let req = Control::ReadCursor {
+            stream: stream.into(),
+            cursor: vec![],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let body = Bytes::from(serde_json::to_vec(&req).unwrap());
+        match mc.call(node, Kind::Control, body).await {
+            Err(e) if format!("{e:#}").contains("says nothing more") => behind += 1,
+            Err(e) => panic!("node {node}, stream {stream:?}: {e:#}"),
+            Ok(f) => assert!(
+                f.kind == Kind::Batches && !f.body.is_empty(),
+                "node {node} says it holds nothing more of stream {stream:?}"
+            ),
+        }
+    }
+    assert!(behind > 0, "node {node} is behind on none of {streams}");
 }
 
 /// A list of the nodes named: those it leaves out hand their streams to them.
@@ -7866,6 +8126,7 @@ async fn goes_by(w: &mut Mesh, version: u64) {
 
 /// The requests of an agent's session: each is the conversation's last 20 messages of 2 KB
 /// (older tool output is dropped, as agents do) with what is new.
+#[cfg(feature = "agents")]
 fn session(calls: usize) -> Vec<Vec<u8>> {
     let mut x = 0x2545_F491_4F6C_DD1Du64 ^ calls as u64;
     let mut msgs: Vec<Vec<u8>> = vec![];
@@ -7886,6 +8147,7 @@ fn session(calls: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[cfg(feature = "agents")]
 #[when(
     regex = r#"^the SDK sends a session of (\d+) requests to stream "([\w/-]+)" as an extents producer(?: that resets every (\d+) requests)?$"#
 )]
@@ -7909,6 +8171,7 @@ async fn sdk_sends_session(w: &mut Mesh, calls: usize, stream: String, reset: St
 
 /// Every request an extents reader gets from `cursor` on, where it then stands, and how many
 /// events it passed over.
+#[cfg(feature = "agents")]
 async fn extents_read(
     w: &Mesh,
     stream: &str,
@@ -7930,6 +8193,7 @@ async fn extents_read(
     (out, c.cursor().clone(), c.passed_over())
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^an extents SDK reader reads the session's requests from stream "([\w/-]+)", byte for byte$"#
 )]
@@ -7939,6 +8203,7 @@ async fn extents_reads_all(w: &mut Mesh, stream: String) {
     assert!(got == w.session && passed == 0);
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^an extents SDK reader that stops inside the session and resumes from its position reads every request of stream "([\w/-]+)" once$"#
 )]
@@ -7970,6 +8235,7 @@ async fn stored_a_tenth(w: &mut Mesh, stream: String) {
     assert!(stored > 0 && stored * 10 < sent, "{stored} of {sent}");
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^an extents SDK reader of stream "([\w/-]+)" reads the session's newest requests whole, from a reset on, passing over fewer than (\d+)$"#
 )]
@@ -8002,12 +8268,14 @@ async fn extents_producer_stops(w: &mut Mesh) {
 /// Where request `n` of the stream's session is stored: its writer log's epoch (as any
 /// reader of the stream sees it on an event) and the request's first sequence number (a
 /// request is one stored event here: none is over a chunk).
+#[cfg(feature = "agents")]
 async fn request_at(w: &Mesh, stream: &str, n: u64) -> (u64, u64) {
     let mut c = sdk(w).consumer_at(stream, Default::default());
     let evs = c.poll(1).await.unwrap();
     (evs[0].epoch, n)
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^a reader without the SDK's state gets request (\d+) of stream "([\w/-]+)" from a node, byte for byte$"#
 )]
@@ -8020,6 +8288,7 @@ async fn node_rebuilds(w: &mut Mesh, n: u64, stream: String) {
     );
 }
 
+#[cfg(feature = "agents")]
 #[then(regex = r#"^a node answers that request (\d+) of stream "([\w/-]+)" is gone$"#)]
 async fn node_says_gone(w: &mut Mesh, n: u64, stream: String) {
     let (epoch, seq) = request_at(w, &stream, n).await;
@@ -8051,6 +8320,7 @@ async fn v1_stored(w: &mut Mesh, stream: String) {
     p.sync().await.unwrap();
 }
 
+#[cfg(feature = "agents")]
 #[then(
     regex = r#"^an extents SDK reader of stream "([\w/-]+)" is refused, naming format version 1, and gets no request$"#
 )]
@@ -8068,6 +8338,34 @@ async fn v1_refused_to_reader(w: &mut Mesh, stream: String) {
     assert!(errs.iter().any(|e| e.contains("version 1")), "{errs:?}");
 }
 
+#[cfg(feature = "agents")]
+#[when(
+    regex = r#"^the SDK sends (\d+) requests of (\d+) MiB of zeros to stream "([\w/-]+)" as an extents producer that never resets$"#
+)]
+async fn sdk_sends_zeros(w: &mut Mesh, calls: usize, mib: usize, stream: String) {
+    w.session = vec![vec![0; mib << 20]; calls];
+    let mut p = sdk(w).producer(&stream, "agent");
+    // (one chain however long: the SDK's default would start another past 32 MiB)
+    p.set_extents(Some(icecore_wire::extents::Extents {
+        reset_events: 64,
+        arena_bytes: usize::MAX,
+    }));
+    for (i, e) in w.session.iter().enumerate() {
+        p.send(i as u64, b"", e);
+    }
+    p.sync().await.unwrap();
+}
+
+#[cfg(feature = "agents")]
+#[then(regex = r#"^a node refuses request (\d+) of stream "([\w/-]+)", told "([^"]+)"$"#)]
+async fn node_refuses_event(w: &mut Mesh, n: u64, stream: String, said: String) {
+    let (epoch, seq) = request_at(w, &stream, n).await;
+    let e = sdk(w).event(&stream, "agent", epoch, seq).await;
+    let e = format!("{:#}", e.map(|b| b.map(|b| b.len())).expect_err("rebuilt"));
+    assert!(e.contains(&said), "{e}");
+}
+
+#[cfg(feature = "agents")]
 #[then(regex = r#"^a node refuses request (\d+) of stream "([\w/-]+)", naming format version 1$"#)]
 async fn v1_refused_by_node(w: &mut Mesh, n: u64, stream: String) {
     let (epoch, seq) = request_at(w, &stream, n).await;
@@ -8401,6 +8699,42 @@ async fn files_carried(w: &mut Mesh, which: String) {
                 dir.display()
             );
         }
+    }
+}
+
+/// Keyed events written as a client's batches are, one batch each, in the order given: in
+/// batch format 2, which both releases take (no SDK: the previous release takes neither its
+/// zstd batches nor format 3).
+#[when(regex = r#"^a writer puts (.+) to stream "([\w/-]+)", a batch each$"#)]
+async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
+    // (an epoch of its own each step, and times in the order given: the newest by its order)
+    let now = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_millis() as u64;
+    let log = LogId {
+        stream,
+        writer: "putter".into(),
+        epoch: now,
+    };
+    for (seq, kv) in kvs.split(", ").enumerate() {
+        let (k, v) = kv.split_once(" = ").unwrap();
+        let (k, v): (u8, u8) = (k.parse().unwrap(), v.parse().unwrap());
+        let (seq, time) = (seq as u64, now + seq as u64);
+        let batch = Batch::encode_keyed_v2(&log, seq, &[(time, &[k][..], &[v][..])]);
+        w.client().append(0, &batch.unwrap(), 3).await.unwrap();
+    }
+}
+
+/// The file a node of the previous release kept a compacted stream's snapshot in, which this
+/// release carries into streams.redb (12): each node's data directory holds it, or none does.
+#[then(regex = r#"^(every|no) node's data directory holds a snapshot file of stream "([\w/-]+)"$"#)]
+async fn snapshot_files(w: &mut Mesh, which: String, stream: String) {
+    let hex: String = stream.bytes().map(|b| format!("{b:02x}")).collect();
+    for i in 0..w.procs.lock().unwrap().len() {
+        let dir = (w.root()).join(node_config(w, i).1["data_dir"].as_str().unwrap());
+        let f = dir.join(format!("compact/{hex}.snap"));
+        assert_eq!(f.exists(), which == "every", "node {i}: {}", f.display());
     }
 }
 
@@ -9329,33 +9663,7 @@ async fn replaced_node_is_out(w: &mut Mesh, version: u64) {
 // ---------------------------------------------------------------------------
 // The Enterprise edition's entitlement (features/entitlement.feature)
 
-/// Writes the entitlement file the nodes read, signed with the tests' key: `expires_s`
-/// seconds from now (below zero: ago).
-fn write_entitlement(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) {
-    use icecore_cluster::entitlement::{Policy, TEST_SEED};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let p = Policy {
-        customer: "acme corp".into(),
-        expires_ms: (now.as_millis() as i64 + expires_s * 1000) as u64,
-        max_nodes: nodes,
-        max_tenants: tenants,
-    };
-    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).unwrap();
-    std::fs::write(w.root().join("entitlement"), p.sign(&key).unwrap()).unwrap();
-}
 
-#[given(
-    regex = r"^the nodes go by an entitlement for (\d+) tenants and (\d+) nodes that (?:expires in (\d+) seconds|expired (\d+) seconds ago)$"
-)]
-async fn entitlement(w: &mut Mesh, tenants: u32, nodes: u32, left: String, ago: String) {
-    let s = left
-        .parse::<i64>()
-        .unwrap_or_else(|_| -ago.parse::<i64>().unwrap());
-    write_entitlement(w, tenants, nodes, s);
-    go_by_entitlement(w).await;
-}
 
 /// Names the entitlement file in every node's config and restarts them on it.
 #[given(regex = r"^the nodes go by the vendor's entitlement$")]
@@ -9375,63 +9683,9 @@ async fn go_by_entitlement(w: &mut Mesh) {
     }
 }
 
-/// The vendor signs a file as a vendor does, with `icecore-node entitlement sign` and its PEM
-/// key: the tests' key as openssl writes it, which a build for tests trusts.
-fn vendor_signs(w: &Mesh, tenants: u32, nodes: u32, expires_s: i64) -> std::process::Output {
-    // PKCS#8 v1, as `openssl genpkey -algorithm ed25519` writes it (entitlement::props)
-    let v1 = [
-        0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
-    ];
-    let der = [&v1[..], &icecore_cluster::entitlement::TEST_SEED].concat();
-    let key = w.root().join("vendor-key");
-    let pem = rcgen::KeyPair::try_from(der.as_slice())
-        .unwrap()
-        .serialize_pem();
-    std::fs::write(&key, pem).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let expires = now.as_millis() as i64 + expires_s * 1000;
-    Command::new(node_bin())
-        .args(["entitlement", "sign", "--customer", "acme corp", "--key"])
-        .arg(&key)
-        .args(["--expires", &expires.to_string()])
-        .args(["--max-nodes", &nodes.to_string()])
-        .args(["--max-tenants", &tenants.to_string(), "--out"])
-        .arg(w.root().join("entitlement"))
-        .output()
-        .unwrap()
-}
 
-#[given(
-    regex = r"^the vendor signs an entitlement for (\d+) tenants and (\d+) nodes that expires in (\d+) seconds with its key$"
-)]
-async fn vendor_signs_ok(w: &mut Mesh, tenants: u32, nodes: u32, secs: i64) {
-    let out = vendor_signs(w, tenants, nodes, secs);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{said}");
-    // the key it says it signed with is the one the vendor builds the nodes to trust
-    assert!(said.contains("ICECORE_ENTITLEMENT_KEY=58cadbe9"), "{said}");
-}
 
-#[then(
-    regex = r#"^the vendor signing an entitlement that expired (\d+) seconds ago is refused, told "([^"]+)"$"#
-)]
-async fn vendor_signs_refused(w: &mut Mesh, ago: i64, why: String) {
-    let before = std::fs::read(w.root().join("entitlement")).ok();
-    let out = vendor_signs(w, 2, 3, -ago);
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains(&why), "{said}");
-    // and the file it would have written is left as it was
-    assert_eq!(std::fs::read(w.root().join("entitlement")).ok(), before);
-}
 
-#[when(
-    regex = r"^the entitlement is replaced by one for (\d+) tenants and (\d+) nodes that expired (\d+) seconds ago$"
-)]
-async fn entitlement_expired(w: &mut Mesh, tenants: u32, nodes: u32, ago: i64) {
-    write_entitlement(w, tenants, nodes, -ago);
-}
 
 #[when(regex = r"^the entitlement file can no longer be read$")]
 async fn entitlement_gone(w: &mut Mesh) {
@@ -9483,16 +9737,14 @@ async fn extents_class_refused(w: &mut Mesh, tenant: String, why: String) {
     regex = r#"^a client asking node (\d+) for one event of stream "([\w/-]+)" is told the request is unknown$"#
 )]
 async fn read_event_unknown(w: &mut Mesh, i: usize, stream: String) {
-    let log = LogId {
-        stream,
-        writer: "w".into(),
-        epoch: 1,
-    };
-    let e = (w
-        .client()
-        .control(i, &Control::ReadEvent { log, seq: 1 })
-        .await)
-        .expect_err("refused");
+    // (as a build with agents encodes `Control::ReadEvent`: the suite builds without it too)
+    let body = serde_json::json!({
+        "op": "read_event",
+        "log": { "stream": stream, "writer": "w", "epoch": 1 },
+        "seq": 1,
+    });
+    let body = Bytes::from(serde_json::to_vec(&body).unwrap());
+    let e = (w.client().call(i, Kind::Control, body).await).expect_err("refused");
     assert!(
         e.to_string().contains("unknown variant `read_event`"),
         "{e}"

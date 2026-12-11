@@ -116,6 +116,11 @@ _CODED = {"fenced": Fenced, "reclaim": Reclaim, "seq_mismatch": SeqMismatch, "de
 _NO_ANSWER = (OSError, http.client.HTTPException)
 
 
+class _Expired(Exception):
+    """A request's deadline passed while it was being sent again (`Icecore._ask`): the cause is
+    the last try's failure."""
+
+
 def _permanent(e: Exception) -> bool:
     """What a tail cannot outlast by trying again: a certificate it does not trust, or no
     such host (a resolver that is down for now, EAI_AGAIN, is the connection's)."""
@@ -391,34 +396,50 @@ class Icecore:
                 setattr(e, field, body[field])
         return e
 
-    def _ask(self, method: str, path: str, body: bytes | None, again, headers=None, timeout=None) -> dict:
+    def _ask(self, method: str, path: str, body: bytes | None, again, headers=None, timeout=None,
+             deadline=None) -> dict:
         """One request, sent again while `again(status)` says its answer allows it (status 0:
         no answer at all). The answer's JSON, or the error its status is. `timeout`: seconds
-        each try waits, in place of the client's, on a connection of its own."""
+        each try waits, in place of the client's, on a connection of its own. `deadline`
+        (`time.monotonic()`): no try waits past it, nor a wait between tries, and none starts
+        after it: `_Expired` then, from the last failure."""
         for tries in range(self._retries + 1):
             last = tries == self._retries
+            each = timeout or self._timeout
+            if deadline is not None:
+                each = min(each, max(deadline - time.monotonic(), 0.001))
             try:
-                conn, res = self._send(method, path, body, timeout or self._timeout, headers,
-                                       None if timeout else self._kept())
+                # (a try bounded by a timeout or a deadline is on a connection of its own)
+                conn, res = self._send(method, path, body, each, headers,
+                                       None if timeout or deadline is not None else self._kept())
                 try:
                     if res.status == 200:
                         # (an answer of 200 that does not parse was cut on its way: no
                         # answer at all)
                         try:
                             return json.loads(res.read())
-                        except ValueError:
+                        except ValueError as e:
                             if last or not again(0):
                                 raise
+                            failure = e
                     elif last or not again(res.status):
                         raise self._refusal(res)
+                    else:
+                        failure = self._refusal(res)
                 finally:
                     # (an answer not read to its end leaves the connection mid-answer)
                     if not res.isclosed():
                         conn.close()
-            except _NO_ANSWER:
+            except _NO_ANSWER as e:
                 if last or not again(0):
                     raise
-            time.sleep(self._backoff * 2**tries)
+                failure = e
+            wait = self._backoff * 2**tries
+            if deadline is not None:
+                wait = min(wait, max(deadline - time.monotonic(), 0))
+            time.sleep(wait)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _Expired from failure
         raise AssertionError("unreachable")
 
     def _kept(self) -> http.client.HTTPConnection:
@@ -440,8 +461,9 @@ class Icecore:
             conn.close()
         return new
 
-    def _idempotent(self, method: str, path: str, timeout=None) -> dict:
-        return self._ask(method, path, None, lambda status: status in (0, 429, 502, 503), None, timeout)
+    def _idempotent(self, method: str, path: str, timeout=None, deadline=None) -> dict:
+        return self._ask(method, path, None, lambda status: status in (0, 429, 502, 503), None, timeout,
+                         deadline)
 
     def append(self, stream: str, body: bytes | str) -> dict:
         """Appends one event (a `str` is sent as UTF-8): where it is stored
@@ -461,7 +483,7 @@ class Icecore:
         share a writer and epoch. A writer resumed at an `epoch` saved before must send an
         event whose outcome was unknown again with the same bytes, or take a new epoch: other
         bytes at the same sequence are a conflict, and the nodes may keep either."""
-        epoch = time.time_ns() if epoch is None else epoch
+        epoch = _epoch_now() if epoch is None else epoch
         return Writer(self, stream, writer or f"sdk-{uuid.uuid4().hex[:16]}", epoch)
 
     def claim(self, stream: str, encode: bool = False) -> Owner:
@@ -504,14 +526,14 @@ class Icecore:
         return Journal(self.claim(stream))
 
     def read(self, stream: str, cursor: str = "", max_bytes: int | None = None,
-             from_time_us: int | None = None, timeout: float | None = None) -> Page:
+             from_time_us: int | None = None, timeout: float | None = None, _deadline=None) -> Page:
         """The events after `cursor` ("" is the stream's start), whole, and the position
         after them. No events: the stream ends here, for now. `from_time_us` (in place of
         `cursor`): from the first event the service stored at or after that time,
         microseconds since 1970. `timeout`: seconds each try waits for the answer, in place of
         the client's."""
         q = _query(cursor=cursor, from_time=from_time_us, max_bytes=max_bytes)
-        return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}", timeout))
+        return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}", timeout, _deadline))
 
     def tail(self, stream: str, cursor: str = "", from_time_us: int | None = None) -> Iterator[Page]:
         """Follows the stream from `cursor`: each page of events as it is stored, for as long
@@ -582,6 +604,19 @@ class Icecore:
     def usage(self, from_ms: int | None = None, to_ms: int | None = None) -> dict:
         """What the tenant used in `[from_ms, to_ms)`, and the last sample of what it stores."""
         return self._idempotent("GET", "/v1/usage?" + _query(from_ms=from_ms, to_ms=to_ms))
+
+
+_last_epoch, _epoch_lock = 0, threading.Lock()
+
+
+def _epoch_now() -> int:
+    """A writer's epoch: the wall clock in nanoseconds, above every one this process took
+    before, whatever the clock read. Two taken at once, or on a clock that read the same twice
+    or went back, are never the same (two writers never share a writer and epoch)."""
+    global _last_epoch
+    with _epoch_lock:
+        _last_epoch = max(time.time_ns(), _last_epoch + 1)
+        return _last_epoch
 
 
 class Writer:
@@ -809,7 +844,13 @@ class Requester:
         deadline = time.monotonic() + timeout
         wait = None  # (the first read is the client's own: a zero timeout still looks once)
         while True:
-            page = self._icecore.read(self.reply_to, self.cursor or "", timeout=wait)
+            try:
+                # (a read the door answers with a retryable error is sent again only while
+                # the deadline allows: a zero timeout's one look is not bounded by it)
+                page = self._icecore.read(self.reply_to, self.cursor or "", timeout=wait,
+                                         _deadline=deadline if timeout > 0 else None)
+            except _Expired:
+                return None
             got = _messages(page, self.reply_to)
             self.cursor = page.cursor
             found = next((m for m in got if m.id == id), None)
@@ -838,7 +879,12 @@ class Mailbox:
             self._cursor = self._icecore._idempotent("GET", self._at)["cursor"]
         deadline = time.monotonic() + wait
         while True:
-            page = self._icecore.read(self.stream, self._cursor)
+            try:
+                # (a retried read only while the wait allows, as `Requester.reply`'s: a zero
+                # wait's one look is not bounded by it)
+                page = self._icecore.read(self.stream, self._cursor, _deadline=deadline if wait > 0 else None)
+            except _Expired:
+                return []
             if page.events or time.monotonic() >= deadline:
                 got = _messages(page, self.stream)
                 self._cursor = page.cursor

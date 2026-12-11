@@ -6,7 +6,7 @@ use super::*;
 /// a code of its own where a status has several: 409 is `conflict`, `fenced`, `reclaim`,
 /// `seq_mismatch`, `not_owned`, `beyond_end` or `exists`).
 #[derive(Debug)]
-pub(crate) struct Refusal(pub(crate) StatusCode, pub(crate) serde_json::Value);
+pub struct Refusal(pub StatusCode, pub serde_json::Value);
 
 /// As an error, for what returns one (a fork's charge for a batch): its body's words.
 impl std::fmt::Display for Refusal {

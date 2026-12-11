@@ -140,6 +140,24 @@ Feature: Key-based dedup is the operator's choice
     Then stream "raw" holds 2 events on node 0
     And two consumers of stream "raw" each deliver 2 events
 
+  # A burst (a market's open) past `dedup_max_entries` on one stream drops the oldest quarter of
+  # the seconds of ids it holds, at the next batch: its window shortens instead of memory
+  # growing, and a resend from before the cut is new to the write path. The node counts the ids
+  # its cap took and says which stream's window shortened, as it does for the cross-stream cap.
+  # (Before: the cut stepped from the window's start, 300 s back, through seconds that held no
+  # id, about 20 batches before it dropped any, and the stream kept all 4,000; and it counted
+  # none.)
+  @community
+  Scenario: A burst past a stream's dedup cap shortens its window at once, and the node counts and logs it
+    Given a 1-node cluster with 4 MiB segments
+    When the operator sets "dedup_window_ms" to 300000 in node 0's config
+    And the operator sets "dedup_max_entries" to 1000 in node 0's config
+    And node 0 is killed and restarted
+    And stream "md" gets 4 batches of 1000 events with dedup ids of their own, a second apart
+    Then node 0's metrics count at most 2000 dedup ids
+    And node 0's metrics say the cap dropped dedup ids of a stream's window
+    And node 0's log says "dedup: md past dedup_max_entries"
+
   # Batch identity, not dedup: an append that cannot reach its second copy has an unknown
   # outcome, and the producer sends the same bytes again once the peer is back. A byte-identical
   # retry is a duplicate: each node holds each event once. (Kept from the A/B standby's scenario

@@ -103,7 +103,6 @@ name = "acceptance"
 path = "tests/acceptance/main.rs"
 harness = false
 test = false
-required-features = ["agents"]
 
 # (its fixture holds a fork's event)
 [[test]]

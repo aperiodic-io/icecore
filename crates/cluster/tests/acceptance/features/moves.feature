@@ -38,6 +38,29 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     And a cursor reads every batch of stream "session-2" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
 
+  # Placement rule config_agree (crates/models/src/mesh_b.rs, MC_move_join): a node added with a
+  # config naming the cluster's nodes goes by a list they do not, till the operator gives one.
+  Scenario: A node added to the cluster says it is behind, not caught up, till the operator gives the list that adds it
+    Given a 3-node cluster with 1 MiB segments
+    When a writer appends 10 batches of 1000 bytes to stream "session-1" with 2 copies
+    And a writer appends 10 batches of 1000 bytes to stream "session-2" with 2 copies
+    And a writer appends 10 batches of 1000 bytes to stream "session-3" with 2 copies
+    And a writer appends 10 batches of 1000 bytes to stream "session-4" with 2 copies
+    And 1 node is added to the cluster
+    Then node 3 says it is behind on, or reads, each of the streams "session-1", "session-2", "session-3", "session-4", and holds nothing more of none
+    When the operator gives every node the list of all 4 nodes
+    And the cluster has settled
+    Then a cursor reads every batch of stream "session-1" from every node
+    And a cursor reads every batch of stream "session-4" from every node
+
+  Scenario: A node added to the cluster that reaches none of the nodes its config names says so in its log
+    Given a 3-node cluster with 1 MiB segments
+    When node 0 is stopped
+    And node 1 is stopped
+    And node 2 is stopped
+    And 1 node is added to the cluster
+    Then node 3's log says "hears none of the others" within 10 seconds
+
   # Placement EndCoversAckedMoved (crates/models/src/mesh_b.rs, MC_move_end): the Jepsen suite's
   # dedup found a consumer caught up without a batch acknowledged before a move, which the nodes
   # the stream left still held. A node new to a stream says "behind" till it settles.

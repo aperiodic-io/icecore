@@ -178,7 +178,7 @@ impl Http {
             let at = |k: &str| claimed[k].as_u64().expect("a claim's epoch and next_seq");
             Ok::<_, Refusal>((at("epoch"), at("next_seq")))
         };
-        let held = self.owners.lock().newest(stream);
+        let held = self.owners.lock().epoch_of(stream);
         let epoch = match held {
             Some(epoch) => epoch,
             None => claim().await?.0,
@@ -205,10 +205,10 @@ impl Http {
         (self.owned_as(tenant, stream, epoch, expect, body, room_held)).await
     }
 
-    /// The epoch this door holds `stream` at (its entry, not `Owners::newest`), for tests.
+    /// The epoch this door holds `stream` at (its entry, not `Owners::epoch_of`), for tests.
     #[cfg(test)]
     pub(crate) fn epoch_held(&self, stream: &str) -> Option<u64> {
-        self.owners.lock().held.get(stream).map(|e| e.epoch)
+        self.owners.lock().entry(stream).map(|(e, _)| e)
     }
 
     /// The fork route (`POST /v1/streams/<A>/fork {"at": n, "to": B}`): its body, then

@@ -39,6 +39,9 @@ pub(crate) const CARRY_STEPS: [&str; 3] = [
 const REMOTE: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("remote");
 /// The packs `REMOTE` names, by the number a row gives (`encode_pack_name`).
 const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names");
+/// The compacted streams' snapshots, by stream (`node::encode_snapshot`, PCS2: its own magic
+/// and CRC-32C), 12 on; before, `<data_dir>/compact/<hex>.snap` (`node::load_snapshots`).
+const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 
 /// The format of a stream's summary and of the checkpoint; bumped on any change.
 /// 3: a stream's summary has its epoch floor (`Store::set_floor`: a deleted stream).
@@ -62,7 +65,11 @@ const PACK_NAMES: TableDefinition<u32, &[u8]> = TableDefinition::new("pack_names
 /// carried from its file once (`Db::carry`). The checkpoint is written as 11: a release before
 /// it would find neither file, start with no fence and the config's list, and must refuse the
 /// database instead. A summary of 11 is one of 9, and none is written.
-pub const VERSION: u8 = 11;
+/// 12: the database has the compacted streams' snapshots (`COMPACT`, which were
+/// `compact/<hex>.snap` files), each carried from its file once (`node::load_snapshots`). The
+/// checkpoint is written as 12: a release before it would find no file, start with the log's
+/// values alone, and must refuse the database instead. A summary of 12 is one of 9.
+pub const VERSION: u8 = 12;
 /// The format of a retired writer log's value; bumped on any change.
 /// 2: and the ranges it dropped below its floor (as a summary's at 7). Written as 1 where 1
 /// says it all (none), so the release before reads it.
@@ -738,6 +745,7 @@ impl Db {
         tx.open_table(REMOTE).map_err(err)?;
         tx.open_table(PACK_NAMES).map_err(err)?;
         tx.open_table(crate::owned::TABLE).map_err(err)?;
+        tx.open_table(COMPACT).map_err(err)?;
         tx.commit().map_err(err)?;
         let (table, fail_at, reads, fence) = Default::default();
         Ok(Shared {
@@ -909,6 +917,41 @@ impl Db {
             tx.open_table(META)?.insert(PLACEMENT, b)?;
             Ok(())
         })
+    }
+
+    /// A compacted stream's snapshot (`node::encode_snapshot`), if one was written.
+    pub fn snapshot(&self, stream: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let tx = self.redb().begin_read()?;
+        let got = tx.open_table(COMPACT)?.get(stream)?;
+        Ok(got.map(|v| v.value().to_vec()))
+    }
+
+    /// `set_snapshots` of `stream`'s snapshot `b`, which `file` (a `compact/<hex>.snap` of a
+    /// node before 12) held, then the file removed (`carry`).
+    pub fn carry_snapshot(
+        &self,
+        file: &std::path::Path,
+        stream: &str,
+        b: &[u8],
+    ) -> anyhow::Result<()> {
+        self.carry(file, |tx| {
+            tx.open_table(COMPACT)?.insert(stream, b)?;
+            Ok(())
+        })
+    }
+
+    /// Writes the compacted streams' snapshots, in one commit, durably before it returns.
+    pub fn set_snapshots(&self, snaps: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
+        let tx = self.write()?;
+        {
+            let mut t = tx.open_table(COMPACT)?;
+            for (s, b) in snaps {
+                t.insert(s.as_str(), b.as_slice())?;
+            }
+        }
+        self.fault("snapshots:before_commit")
+            .map_err(anyhow::Error::msg)?;
+        Ok(self.durable(tx)?)
     }
 
     /// Summaries read by every handle of this database so far (tests).
@@ -1564,9 +1607,9 @@ mod props {
             prop_assert_eq!(body[at - 1], 0, "the floor");
             let old = [&body[..at - 1], &body[at..]].concat();
             prop_assert_eq!(decode_stream(&seal(2, &old)), None);
-            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 11");
+            prop_assert_eq!(why(&seal(2, &old)), "format 2: this node reads 4 to 12");
             prop_assert_eq!(decode_stream(&seal(3, body)), None);
-            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 11");
+            prop_assert_eq!(why(&seal(3, body)), "format 3: this node reads 4 to 12");
             prop_assert_eq!(decode_stream(&encode_stream(&s)), Some(s));
             // the checkpoint did not change between them (written as 11: as 4 is, and what is
             // doomed, none, which 4 does not hold)
@@ -1575,7 +1618,7 @@ mod props {
             prop_assert_eq!(decode_checkpoint(&seal(4, c)), Some(Checkpoint::default()));
             prop_assert_eq!(decode_checkpoint(&seal(3, c)), None);
             if !(4..=VERSION).contains(&other) {
-                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 11"));
+                prop_assert_eq!(why(&seal(other, c)), format!("format {other}: this node reads 4 to 12"));
                 prop_assert_eq!(decode_stream(&seal(other, &old)), None);
                 prop_assert_eq!(decode_stream(&seal(other, body)), None);
                 prop_assert_eq!(decode_checkpoint(&seal(other, c)), None);
@@ -1731,7 +1774,7 @@ mod props {
             tx.commit().unwrap();
             *lock(&db.s().table) = None;
         };
-        let old = "format 2: this node reads 4 to 11";
+        let old = "format 2: this node reads 4 to 12";
         // one in the middle of the table hides none after it from a walk of every stream (a
         // node's inventory, retention's cut): those are visited, then it is refused, named
         let sum = |bytes| StreamSum {

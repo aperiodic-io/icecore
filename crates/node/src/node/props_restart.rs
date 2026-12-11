@@ -90,6 +90,53 @@ fn a_write_of_the_streams_database_after_a_failed_one_fences_the_node() {
     assert!(fatal.load(Acquire), "and fences the node");
 }
 
+/// Why: a node fenced by its checkpoint on a full disk (a failed commit of its streams
+/// database) has no roll of its log to seal, so it may start again while the disk is
+/// still full, writing into space its files have. It does not stay up: the first write that
+/// needs room (the log's roll into a new segment) fences it again, and that write is not
+/// acknowledged (diskfull.feature's second path; a node fenced at its roll does not start).
+#[test]
+fn a_node_fenced_by_its_checkpoint_on_a_full_disk_is_fenced_again_at_its_first_roll() {
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    let d = tempfile::tempdir().unwrap();
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    // (a batch of 3 KiB: an 8 KiB segment rolls at the third)
+    let b = |seq| Batch::encode(&log, seq, &[(seq, &[7u8; 3 << 10][..])]).unwrap();
+    rt().block_on(async {
+        let fail = Arc::new(AtomicBool::new(false));
+        let db = crate::summary::Db::open_failing(&d.path().join("streams.redb"), fail.clone());
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert!(node.append(1, b(0)).await.is_success());
+        fail.store(true, Release);
+        assert!(node.checkpoint().await.is_err());
+        assert!(node.is_fatal(), "fenced by its checkpoint");
+        node.shutdown().await;
+        drop((node, db));
+        // the disk still full: the log's next growth fails (`spare:full`), the rest has room
+        // (its segments' space reserved by `fallocate`, which the failpoint fails as a full
+        // disk does: `Spares::fault`)
+        let mut c = config(d.path());
+        (c.storage_failpoints.fail_at, c.fallocate_spares) = (Some("spare:full"), Some(true));
+        let node = Node::open(c).await.unwrap();
+        assert!(!node.is_fatal(), "started: no roll to seal");
+        let mut acked = 0;
+        for seq in 1..20 {
+            if !node.append(1, b(seq)).await.is_success() {
+                break;
+            }
+            acked += 1;
+        }
+        assert!(node.is_fatal(), "fenced again at its first roll");
+        assert!(acked < 19, "every append acknowledged on a full disk");
+        // what it acknowledged is held, and nothing past it
+        assert_eq!(node.store.totals().1, acked + 1);
+    });
+}
+
 /// Why: a node shut down for a restart in the process is still held by its listeners'
 /// tasks: `shutdown` frees its log's directory and its port whoever holds it (`stop`, then
 /// `Wal::close`), and it takes no write after.
@@ -111,7 +158,9 @@ fn a_node_shut_down_lets_its_log_and_port_go_while_it_is_still_held() {
         assert!(node.append(1, b(0)).await.is_success());
         assert!(Arc::strong_count(&node) > 1, "its listener holds it");
         node.shutdown().await;
-        let wal = open_wal(c.storage(), Duration::ZERO).await.unwrap();
+        let wal = open_wal(c.storage(), c.commit_delay(), Duration::ZERO)
+            .await
+            .unwrap();
         assert_eq!(wal.reader.next_lsn(), 1);
         assert!(!node.append(1, b(1)).await.is_success());
         let addr = c.listen_tcp.unwrap();
@@ -144,13 +193,21 @@ fn a_second_node_on_a_data_directory_waits_for_the_first_or_refuses() {
     rt().block_on(async {
         let node = Node::open(c.clone()).await.unwrap();
         assert!(node.append(1, b(0)).await.is_success());
-        let e = open_wal(c.storage(), Duration::ZERO).await.err().unwrap();
+        let e = open_wal(c.storage(), c.commit_delay(), Duration::ZERO)
+            .await
+            .err()
+            .unwrap();
         assert!(format!("{e:#}").contains("another node holds"), "{e:#}");
         // (and only that: a log that does not open for another reason says so)
         let other = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other.path().join("log")).unwrap();
         std::fs::write(other.path().join("log/MANIFEST"), b"not a manifest").unwrap();
-        let e = open_wal(config(other.path()).storage(), Duration::ZERO).await;
+        let e = open_wal(
+            config(other.path()).storage(),
+            Default::default(),
+            Duration::ZERO,
+        )
+        .await;
         let e = format!("{:#}", e.err().unwrap());
         assert!(
             e.contains("corrupt") && !e.contains("another node holds"),
@@ -166,7 +223,7 @@ fn a_second_node_on_a_data_directory_waits_for_the_first_or_refuses() {
         // on a loaded runner that took longer than the 10 s a node's start waits,
         // `WAL_PATIENCE`, "another node holds this data directory"; the test asks that the
         // next waits for it, not how soon it goes)
-        let wal = open_wal(c.storage(), Duration::from_secs(120))
+        let wal = open_wal(c.storage(), c.commit_delay(), Duration::from_secs(120))
             .await
             .unwrap();
         gone.await.unwrap();
@@ -441,43 +498,41 @@ fn a_restart_does_not_rebuild_dormant_streams_so_it_costs_the_same_for_more_of_t
 /// slow under load held the worker for as long, and a node of two workers held both
 /// answered nothing for seconds: CI saw a deleted tenant's key neither taken nor refused
 /// for 15 s, only rpc timeouts. A pass stalled on its disk holds a blocking thread: the
-/// node goes on meanwhile. (The disk: the snapshot's file is a FIFO nobody reads until
-/// the runtime says it went on, or for 5 s.)
+/// node goes on meanwhile. (The disk: a lock the snapshots' commit to the streams database
+/// waits for, held until the runtime says it went on, or for 5 s.)
 #[test]
 fn a_retention_pass_stalled_on_its_disk_holds_no_worker() {
     let d = tempfile::tempdir().unwrap();
-    let c = config(d.path());
-    let tmp = snapshot_path(&c.data_dir, POSITIONS).with_extension("tmp");
+    let mut c = config(d.path());
+    let disk = Arc::new(std::sync::Mutex::new(()));
+    c.hold_checkpoint = Some(disk.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
         let node = Node::open(c).await.unwrap();
-        std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&tmp)
-                .status()
-                .unwrap()
-                .success()
-        );
         let (went_on, ran) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let stood = ran.recv_timeout(Duration::from_secs(5)).is_err();
-            (stood, std::fs::read(&tmp).unwrap())
+        let (held, holding) = std::sync::mpsc::channel();
+        let stalled = std::thread::spawn(move || {
+            let _g = disk.lock().unwrap();
+            held.send(()).unwrap();
+            ran.recv_timeout(Duration::from_secs(5)).is_err()
         });
-        let pass = tokio::spawn(async move { node.apply_retention().await });
+        holding.recv().unwrap();
+        let pass = {
+            let node = node.clone();
+            tokio::spawn(async move { node.apply_retention().await })
+        };
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = went_on.send(());
-        // (it fails then: a FIFO takes no fsync)
-        let _ = pass.await.unwrap();
-        let (stood, written) = reader.join().unwrap();
-        assert!(!written.is_empty(), "the pass wrote its snapshot");
         assert!(
-            !stood,
+            !stalled.join().unwrap(),
             "the runtime stood while the pass waited on its disk"
         );
+        pass.await.unwrap().unwrap();
+        let written = node.store.db().snapshot(POSITIONS).unwrap();
+        assert!(written.is_some(), "the pass wrote its snapshot");
     });
 }
 
@@ -493,7 +548,7 @@ fn a_checkpoint_stalled_on_its_disk_holds_no_worker() {
     let d = tempfile::tempdir().unwrap();
     let mut c = config(d.path());
     let disk = Arc::new(std::sync::Mutex::new(()));
-    c.storage_failpoints.hold_checkpoint = Some(disk.clone());
+    c.hold_checkpoint = Some(disk.clone());
     let log = LogId {
         stream: "s".into(),
         writer: "w".into(),

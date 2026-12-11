@@ -71,6 +71,21 @@ Feature: A node stays within its memory, whatever is asked of it
     And 3 seconds pass
     Then no node was killed or exited, every node answers, and no node's memory passed 256 MiB
 
+  @enterprise
+  Scenario: Readers that open feeds through a node that does not store the stream and stop reading
+    Expected: a relayed feed (`relay_feed`) takes room on its reader's connection before it
+    reads a frame from the stream's node, as a local feed does, so a connection that takes
+    nothing costs what it may queue (`CONN_OUT_BYTES`, 64 MiB). (Before: each feed held the
+    frames its own connection to the stream's node read ahead, outside that room: four, and
+    one more on its way.)
+    Given a 3-node cluster of nodes limited to 384 MiB of memory each, with 8 MiB segments and:
+      | tail_cache_bytes | 4194304                |
+      | streams          | {"big": {"copies": 1}} |
+    When 1 connection each append 100 batches of 1024 KiB to stream "big", 4 in flight
+    And 1 connection each open 256 live feeds of stream "big" from the start through a node that does not store it and stop reading
+    And 3 seconds pass
+    Then no node was killed or exited, every node answers, and no node's memory passed 256 MiB
+
   @community
   Scenario: Hostile frames and requests
     Expected: a frame over the limit is refused on its length; a first frame over what a hello

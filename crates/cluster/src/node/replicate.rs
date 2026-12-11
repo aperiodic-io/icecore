@@ -182,7 +182,7 @@ impl Node {
         };
         // (a node that started acknowledges nothing till it looked: Placement rule
         // `restart_looks`; Unknown, which the client sends again)
-        if !self.look().await {
+        if !self.look(false).await {
             let unknown = Ack {
                 status: AckStatus::Unknown,
                 ..reject

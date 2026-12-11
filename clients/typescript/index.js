@@ -6,6 +6,17 @@
 /** The service refused a request, or answered with an error: its status, what it said, and
  *  its machine-readable `code` (e.g. "forbidden", "conflict"; undefined from a door that
  *  sends none). */
+let lastEpoch = 0n;
+
+/** A writer's epoch: the clock in nanoseconds (its milliseconds), above every one this process
+ *  took before, whatever the clock read. Two made within a millisecond, or on a clock that went
+ *  back, are never the same (two writers never share a writer and an epoch). */
+function epochNow() {
+  const now = BigInt(Date.now()) * 1_000_000n;
+  lastEpoch = now > lastEpoch ? now : lastEpoch + 1n;
+  return lastEpoch;
+}
+
 export class IcecoreError extends Error {
   constructor(status, message, code) {
     super(message);
@@ -291,13 +302,15 @@ export class Icecore {
   }
 
   /** One request, sent again while `again(status)` says its answer allows it (status 0: no
-   *  answer at all). The answer's JSON, or the error its status is. */
-  async #ask(method, at, body, again, headers = this.#headers) {
+   *  answer at all). The answer's JSON, or the error its status is. `deadline` (a signal): no
+   *  try waits past it, nor a wait between tries, and none starts after it: its reason then. */
+  async #ask(method, at, body, again, headers = this.#headers, deadline = undefined) {
     for (let tries = 0, closed = 0; ; tries++) {
       let status = 0;
       let said;
       try {
-        const signal = AbortSignal.timeout(this.#timeoutMs);
+        const each = AbortSignal.timeout(this.#timeoutMs);
+        const signal = deadline ? AbortSignal.any([each, deadline]) : each;
         const res = await this.#fetch(this.#url + at, { method, headers, body, signal });
         status = res.status;
         // (an answer of 200 that does not parse was cut on its way: no answer at all)
@@ -311,17 +324,18 @@ export class Icecore {
           tries--;
           continue;
         }
-        if (tries >= this.#retries || !again(0)) throw e;
+        if (tries >= this.#retries || !again(0) || deadline?.aborted) throw e;
       }
       if (status && (tries >= this.#retries || !again(status))) throw refusal(status, said);
-      await sleep(this.#backoffMs * 2 ** tries);
+      await sleep(this.#backoffMs * 2 ** tries, deadline);
+      deadline?.throwIfAborted();
     }
   }
 
   /** A request that changes nothing: sent again after any answer that is not the service's
    *  last word. */
-  #idempotent(method, at) {
-    return this.#ask(method, at, undefined, (status) => [0, 429, 502, 503].includes(status));
+  #idempotent(method, at, deadline) {
+    return this.#ask(method, at, undefined, (status) => [0, 429, 502, 503].includes(status), this.#headers, deadline);
   }
 
   /** Appends one event (a string is sent as UTF-8): where it is stored.
@@ -342,7 +356,7 @@ export class Icecore {
    *  one, so the log has no hole. One append at a time. `writer` and `epoch` name the log
    *  (a random name and now, in nanoseconds): two writers of one name and epoch are the same
    *  log, and must send the same events at the same times. */
-  writer(stream, { writer = `sdk-${crypto.randomUUID().slice(0, 18)}`, epoch = BigInt(Date.now()) * 1_000_000n } = {}) {
+  writer(stream, { writer = `sdk-${crypto.randomUUID().slice(0, 18)}`, epoch = epochNow() } = {}) {
     const at = `${path(stream)}/events`;
     const encoder = new Encoder();
     let [seq, pending, queue, closed] = [0, null, Promise.resolve(), false];
@@ -574,10 +588,11 @@ export class Icecore {
 
   /** The events after `cursor` ('' is the stream's start), whole, and the position after
    *  them. No events: the stream ends here, for now. `fromTimeUs` (in place of `cursor`):
-   *  from the first event the service stored at or after that time, microseconds since 1970. */
-  async read(stream, { cursor = '', fromTimeUs, maxBytes } = {}) {
+   *  from the first event the service stored at or after that time, microseconds since 1970.
+   *  `signal`: its tries, sent again after no answer, are given up on when it aborts. */
+  async read(stream, { cursor = '', fromTimeUs, maxBytes, signal } = {}) {
     const q = new URLSearchParams({ cursor, ...at(fromTimeUs), ...(maxBytes !== undefined && { max_bytes: maxBytes }) });
-    return page(await this.#idempotent('GET', `${path(stream)}/events?${q}`));
+    return page(await this.#idempotent('GET', `${path(stream)}/events?${q}`, signal));
   }
 
   /** Follows the stream from `cursor`: each page of events as it is stored, until `signal`
@@ -692,9 +707,18 @@ export class Icecore {
        *  `waitMs`; none after that. */
       next: async ({ waitMs = 30_000 } = {}) => {
         cursor ??= (await this.#idempotent('GET', at)).cursor;
-        let page = await this.read(stream, { cursor });
+        // (one deadline for the wait, its first read retried only while it allows: a zero
+        // wait's one look is not bounded by it, as the Python SDK's `Mailbox.next`)
+        const signal = waitMs > 0 ? AbortSignal.timeout(waitMs) : undefined;
+        let page;
+        try {
+          page = await this.read(stream, { cursor, signal });
+        } catch (e) {
+          if (signal?.aborted) return [];
+          throw e;
+        }
         if (page.events.length === 0 && waitMs > 0) {
-          for await (const p of this.tail(stream, { cursor, signal: AbortSignal.timeout(waitMs) })) {
+          for await (const p of this.tail(stream, { cursor, signal })) {
             page = p;
             break;
           }

@@ -1443,6 +1443,21 @@ impl<T: Tenancy> ConsensusOf<T> {
         .flatten()
     }
 
+    /// Whether this node's part stopped for good (`leader`): its log or vote failed on disk
+    /// (`state.redb`: redb latches the failure, and the library retries nothing), or the node
+    /// shuts down. The node goes on serving its streams; `/health` and
+    /// `icecore_control_stopped` say it.
+    pub fn stopped(&self) -> bool {
+        use openraft::async_runtime::watch::WatchReceiver;
+        self.raft.metrics().borrow_watched().running_state.is_err()
+    }
+
+    /// Stops this node's part, as a failed write of its log or vote does (tests).
+    #[cfg(all(test, feature = "enterprise"))]
+    pub(crate) async fn stop(&self) {
+        self.raft.shutdown().await.unwrap();
+    }
+
     /// The term this node leads the log in, if it does (`leader` is this node, from the same
     /// reading of the library's metrics).
     pub fn led_term(&self) -> Option<u64> {

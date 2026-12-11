@@ -41,6 +41,15 @@ Feature: Agents call an agent over A2A, and its tasks are streams
     And the A2A Python SDK cancels the task as tenant "client"
     Then the A2A Python SDK reads the task canceled as tenant "client"
 
+  Scenario: Another tenant's cancel of a task says nothing of it, before or after it ends
+    A task's id is its message's digest, which another tenant may guess: its cancel is refused
+    as one of a task that does not exist, whatever the task's state.
+    Given a 3-node cluster with 1 MiB segments
+    And the service's gateway where tenants "acme" and "bolt" hold tokens for "acme/" and "bolt/"
+    When the A2A Python SDK sends message "m-other" to agent "acme/a2a/echo" as tenant "acme"
+    And the worker of agent "acme/a2a/echo" takes its task and marks it working as tenant "acme"
+    Then tenant "bolt"'s cancel of the task is refused as one of no task, before and after the worker completes it as tenant "acme"
+
   Scenario: A request over the bound is refused as an A2A request, before its body is sent
     Given a 3-node cluster with 1 MiB segments
     And the service's gateway where tenant "acme" holds a token for "acme/"

@@ -5,15 +5,8 @@ use super::*;
 impl Http {
     /// Puts out the writer idle longest (one that no request holds): its stream's next
     /// append starts a new arena. False: there is none to put out.
-    /// Limitation: looks at every writer; an order by last use if sessions churn at a limit.
-    fn put_out(writers: &mut HashMap<String, Arc<tokio::sync::Mutex<Writer>>>) -> bool {
-        let idle = |(name, w): (&String, &Arc<tokio::sync::Mutex<Writer>>)| {
-            Some((w.try_lock().ok()?.used, name.clone()))
-        };
-        let Some((_, name)) = writers.iter().filter_map(idle).min() else {
-            return false;
-        };
-        writers.remove(&name).is_some()
+    fn put_out(writers: &mut crate::lru::Lru<String, Arc<tokio::sync::Mutex<Writer>>>) -> bool {
+        writers.put_out(|w| w.try_lock().is_ok()).is_some()
     }
 
     /// Holds the writers to `writers_bytes` together: while they hold more, the one idle

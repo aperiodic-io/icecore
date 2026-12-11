@@ -514,9 +514,26 @@ async fn event_time_read(w: &mut Mesh, stream: String, limit: u32) {
 }
 
 #[when(
-    regex = r#"^(\d+) connections? each open (\d+) live feeds of stream "([\w/-]+)" from (the start|now) and stop reading$"#
+    regex = r#"^(\d+) connections? each open (\d+) live feeds of stream "([\w/-]+)" from (the start|now)( through a node that does not store it)? and stop reading$"#
 )]
-async fn stalled_feeds(w: &mut Mesh, conns: usize, feeds: usize, stream: String, from: String) {
+async fn stalled_feeds(
+    w: &mut Mesh,
+    conns: usize,
+    feeds: usize,
+    stream: String,
+    from: String,
+    relayed: String,
+) {
+    // (a node that does not store it relays each feed from one that does: `relay_feed`)
+    let at = match relayed.is_empty() {
+        true => 0,
+        false => {
+            let on = w.client().nodes_of(&stream, 0).await.unwrap();
+            (0..w.n)
+                .find(|i| on.iter().all(|o| o.0 != *i))
+                .expect("a node without it")
+        }
+    };
     // (from now: from the cursor at the stream's end)
     let cursor = match from.as_str() {
         "now" => w.client().end(0, &stream).await.unwrap(),
@@ -525,7 +542,7 @@ async fn stalled_feeds(w: &mut Mesh, conns: usize, feeds: usize, stream: String,
     let sub = Subscribe { stream, cursor };
     let body = Bytes::from(serde_json::to_vec(&sub).unwrap());
     for _ in 0..conns {
-        let c = conn(w, 0).await;
+        let c = conn(w, at).await;
         let mut rxs = vec![];
         for _ in 0..feeds {
             // a buffer of one frame, never read: the node's pushes back up into its own queues
@@ -616,13 +633,34 @@ async fn dedup_ids_at_most(w: &mut Mesh, i: usize, most: u64) {
     );
 }
 
-#[then(regex = r"^node (\d+)'s metrics say the cap dropped dedup ids of the current second$")]
-async fn dedup_capped_second(w: &mut Mesh, i: usize) {
-    let n = super::metric(w, i, "icecore_dedup_capped_ids_total{dropped=\"second\"}").await;
-    assert!(
-        n > 0,
-        "icecore_dedup_capped_ids_total{{dropped=\"second\"}} {n}"
-    );
+#[then(
+    regex = r"^node (\d+)'s metrics say the cap dropped dedup ids of (the current second|a stream's window)$"
+)]
+async fn dedup_capped(w: &mut Mesh, i: usize, of: String) {
+    let label = match of.as_str() {
+        "the current second" => "second",
+        _ => "window",
+    };
+    let series = format!("icecore_dedup_capped_ids_total{{dropped=\"{label}\"}}");
+    let n = super::metric(w, i, &series).await;
+    assert!(n > 0, "{series} {n}");
+}
+
+#[when(
+    regex = r#"^stream "([\w/-]+)" gets (\d+) batches of (\d+) events with dedup ids of their own, a second apart$"#
+)]
+async fn dedup_burst(w: &mut Mesh, stream: String, batches: u64, events: u64) {
+    let c = conn(w, 0).await;
+    for j in 0..batches {
+        let keys: Vec<[u8; 16]> = (0..events)
+            .map(|e| ((j as u128) << 64 | e as u128).to_le_bytes())
+            .collect();
+        let evs: Vec<(u64, &[u8], &[u8])> = keys.iter().map(|k| (j, &k[..], &b"x"[..])).collect();
+        let b = Batch::encode_keyed(&log_of(&stream, "w"), j * events, &evs).unwrap();
+        let (ok, _) = pipeline(&c, 1, 1, 1, |_| b.clone()).await;
+        assert_eq!(ok, 1, "the batch is acknowledged");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 #[when(regex = r#"^stream "([\w/-]+)" gets (\d+) keys with values of (\d+) bytes$"#)]

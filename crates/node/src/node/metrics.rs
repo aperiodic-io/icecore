@@ -458,6 +458,7 @@ impl LocalNode {
             .split(' ')
             .nth(1)
             .unwrap_or("");
+        let unready = self.ext().and_then(|x| x.unready());
         let (code, body) = match path {
             "/metrics" => {
                 // (the walk holds its place to its end: a scrape cut short at
@@ -472,6 +473,7 @@ impl LocalNode {
             }
             // (`/live`: what a node answers while it recovers too, where `/health` does not)
             "/health" | "/live" if self.is_fatal() => (UNAVAILABLE, "storage fenced\n".into()),
+            "/health" if let Some(why) = unready => (UNAVAILABLE, format!("{why}\n")),
             "/health" | "/live" => ("200 OK", "ok\n".into()),
             _ => ("404 Not Found", String::new()),
         };

@@ -1,4 +1,4 @@
-# Icecore mesh POC: architecture and guarantees
+# Architecture and guarantees
 
 ## The idea in one paragraph
 
@@ -45,8 +45,8 @@ on arrival play no part in read order.
 | `node/` | Append = local WAL (`mod.rs`) ‖ replicate to one peer per other domain (`replicate.rs`, over the peer pool in `peer.rs`). **Early completion** at `copies`. Replicate is accepted only from authenticated peers and does not fan out further. Anti-entropy repair follows each peer's log from a cursor (`Control::Inventory`) and compares only the frontiers of the logs it wrote since. |
 | `summary.rs` | Dormant streams' summaries and the store's checkpoint on disk (`<data_dir>/streams.redb`, see "Dormant streams"). |
 | `rpc.rs` | Multiplexed request/response over one byte stream. The writer task coalesces frames. |
-| `transport.rs` | TCP. |
-| `client.rs` | `Writer` owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
+| `transport.rs` | TCP, and TLS ("TLS"). |
+| `client.rs` | The writer owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
 Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
 (multi-node over real TCP sockets). Run them with `cargo test`.
@@ -291,7 +291,7 @@ INFO icecore_mesh::node: recovered log node=2 batches=24056415
 | Path | While the node recovers | Once it serves | Storage fenced |
 |---|---|---|---|
 | `/live` | 200, `recovering: index replay: 12058624 of 24056415 records` | 200, `ok` | 503 |
-| `/health` | 503, the same body | 200, `ok` | 503 |
+| `/health` | 503, the same body | 200, `ok` (503, `control plane stopped`, once the node's part of the control plane stopped: `icecore_control_stopped`) | 503 |
 | `/metrics` | 503, the same body | the metrics | the metrics |
 
 `/health` keeps its meaning: 200 only from a node that serves. On Kubernetes
@@ -663,8 +663,8 @@ label values (`label`): a quote or a newline in a group's name stays inside its 
 A connection carries at most 1024 live feeds (`MAX_FEEDS_PER_CONN`): a feed is a task that walks
 the node's log for as long as the connection lives, and the next one is refused.
 
-Not built: tokens issued, expired or revoked without a restart (they are static config), quotas,
-and TLS; the token crosses the network in the clear, as the shared one did.
+Not built here: tokens issued, expired or revoked without a restart (they are static config).
+Quotas and TLS are described below (a tenant's quota; "TLS").
 
 Tests: `node::props_tokens` (the scope rule as a property; every request kind's need; who a
 connection is, with and without a peers' token; each way in, inside and outside a scope) and
@@ -1109,8 +1109,9 @@ the nodes and not on all. A stream is on `target_copies` nodes (3), or as many a
 - **Any node still answers for any stream.** A node that does not hold the stream passes the
   request to one that does, the first in the stream's order that answers, and returns its
   answer: appends, reads by cursor or by time, the end of a stream, a compacted stream's
-  values, a delete, and a live feed of the stream (carried over a connection of its own, and
-  ended when the client goes). A request that a peer passed on is never passed on again. An
+  values, a delete, and a live feed of the stream (carried over one link a client connection
+  and node, `relay_link`, within the client connection's `CONN_OUT_BYTES`, and ended when the
+  client goes: docs/MEMORY.md). A request that a peer passed on is never passed on again. An
   append through such a node costs one more hop; `icecore_forwarded_total` counts them.
 - **The nodes' own streams are on every node** (`__positions`, `__floors`): a reader's
   position is committed on any node, durable on a majority of the copies it makes at once and
@@ -2160,15 +2161,6 @@ answer says a peer protocol below the oldest it takes (3; it speaks 4), naming i
 control plane's log and the gateway across versions (the previous release has neither), and
 a rollback with streams out of RAM at scale.
 
-## Session packs (retired)
-
-The `PCPK` packs store (icecore-node's `packs.rs`, `NodeConfig::packs`, a class that said
-`pack`) is gone (the design notes, U6, decision O3): a class's streams leave the
-nodes' disks for the object store as tiered streams ("The off-site archive, and a restore",
-"Tiered streams"). A config that still names `packs`, or a class that says `pack`, is refused at
-the start by name, and a stream's summary that says a log of it is packed (`LogSum::packed`,
-summary version 5) is refused wherever it is read: nothing reads that store's objects.
-
 ## A reader's cursor across writer starts
 
 A cursor names, per writer log it has read, the sequence it reads next, and every start of a
@@ -2340,7 +2332,7 @@ drops below it, and a read from the start begins there. A delete
 of a tier stream adopts the stream's scope from the store and takes its logs' epochs before it
 picks the floor, and is refused ("try again") while the store does not answer. A stream not
 tiered is mirrored: its retention and deletes go on whether the store answers or not. A node
-is refused `packs` (the retired packs store, by name: "Session packs (retired)"), a tier class
+is refused `packs` (the retired packs store, by name), a tier class
 without `object_store`, and the node's own `retention_ms` beside a tier class. `Class::tier` keeps its JSON name `pack`;
 `Class::remote_retention_ms` takes the control snapshot to format 7.
 
@@ -2673,13 +2665,6 @@ Rejected, with why.
 | Removing the spares that were segments before a rewrite | The pool empties and the next rolls zero-fill their segments with every append behind them; a scrub in place costs two truncations a file |
 | Not marking a log copied forward out of order (`ooo`), for a tighter doom | Reads go by it: a copy is later in the log than batches after it in sequence |
 
-## A/B collectors: removed
-
-A standby collector that sent its events' 8-byte dedup hashes alone (a shadow, frame kind 15)
-and in full only what the active collector missed was unusable and was removed in peer
-protocol 4. A node refuses a frame of kind 15 with an error that names it (`Kind::HashOnly`), and
-takes the connection's next frame as ever. Both collectors write in full; dedup drops the copies.
-
 ## Guarantees (and what is traded away)
 
 What the mesh provides:
@@ -2722,8 +2707,9 @@ What Iggy's VSR provides and the mesh deliberately does not:
   the source controls. Late events are possible, and a reader has to know when it is
   "complete enough". The `coverage`/frontier fields exist for that, but
   finalized watermarks are not implemented.
-* **Linearizable consumer offsets and consumer groups.** Not implemented. The plan
-  keeps a small consensus control plane for these, off the data path.
+* **Linearizable consumer offsets.** A consumer group's position is stored on the stream's
+  nodes (`crates/cluster/tests/positions.rs`); it is not a consensus value. The Raft control
+  plane holds membership, placement and cuts, off the data path.
 * **Reads that never go backwards across nodes.** A read from one node covers what
   that node has. After repair, all nodes agree. A reader that needs a particular
   receipt has to pass the ids it requires (planned; frontiers are already available).
@@ -2735,7 +2721,7 @@ What Iggy's VSR provides and the mesh deliberately does not:
   hides them only after. A read that must never see bytes that end up replaced would have to
   wait for the append's acknowledgement (read committed: not built, `MC_contested_committed`).
 
-## Not implemented (POC limits)
+## Not implemented
 
 * Storage is one segment log per node (`crates/storage`): segments, index files, a
   manifest, recovery, the node cap and each stream's own retention (the segment cleaner
@@ -2746,10 +2732,11 @@ What Iggy's VSR provides and the mesh deliberately does not:
   read from it while the cluster runs.
 * Placement ("A stream's nodes", "Changing the list of nodes"): a stream is on 3 nodes chosen
   by a hash, one per failure domain, and moves when an operator changes the list. There is no
-  controller that changes it by itself (a dead node is not replaced), no rebalancing by load
-  or size, and no rack/zone awareness beyond labels.
-* Security: tokens are static config and cross the network in the clear (no TLS). A scoped
-  token is confined to stream prefixes ("Tenants: scoped tokens"); there is no per-writer
-  authorization within a stream, and no quota.
+  controller that moves streams by load or size, and no rack/zone awareness beyond labels.
+  A node that stays unreachable is replaced by the control plane's leader when `replace_after_ms`
+  is set ("Replacing a node that stays unreachable").
+* Security: tokens are static config; TLS is opt-in ("TLS"). A scoped token is confined to
+  stream prefixes ("Tenants: scoped tokens"); there is no per-writer authorization within a
+  stream. A tenant's quota is its class's `stored_bytes`; a config's token has none.
 * A live feed of several streams (`Kind::SubscribeMany`) starts at now and has no position to resume from; a feed of one stream from a cursor (`Kind::Subscribe`) has both resume and failover ("A live feed from a cursor"). Repair pulls the full inventory after a restart
   (cursor 0), not Merkle ranges.

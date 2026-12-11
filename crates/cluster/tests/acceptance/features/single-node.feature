@@ -50,14 +50,14 @@ Feature: A single node keeps the promises a cluster keeps
     Then a cursor reads every batch of stream "session-1" from every node
 
   @storage
-  Scenario: A node whose disk fills up exits, does not start while full, and comes back whole
+  Scenario: A node whose disk fills up exits, does not stay up while full, and comes back whole
     Given a filesystem that can fill up
     And a 1-node cluster with 1 MiB segments
     When a writer appends 20 batches of 4000 bytes with 1 copy
     And node 0's disk fills up
     And the writer appends up to 300 more batches, while they are acknowledged
     Then node 0 exits with status 70 within 30 seconds
-    And node 0 refuses to start, saying "No space left on device"
+    And node 0 does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room
     When node 0's disk has room again
     And node 0 is started
     And the writer appends 20 more batches
@@ -76,7 +76,7 @@ Feature: A single node keeps the promises a cluster keeps
     And node 0's disk fills up
     And the writer appends up to 300 more batches, while they are acknowledged
     Then node 0 exits with status 70 within 30 seconds
-    And node 0 refuses to start, saying "No space left on device"
+    And node 0 does not stay up while its disk is full: it refuses to start, or exits with status 70 at its first write that needs room
     When node 0's disk has room again
     And node 0 is started
     And the writer appends 20 more batches

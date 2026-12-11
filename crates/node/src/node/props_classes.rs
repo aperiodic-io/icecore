@@ -187,7 +187,7 @@ async fn a_node_fenced_while_its_retention_pass_runs_drops_no_segment() {
     let mut c = config(&d, &[]);
     c.retention_ms = Some(1);
     let disk = Arc::new(std::sync::Mutex::new(()));
-    c.storage_failpoints.hold_checkpoint = Some(disk.clone());
+    c.hold_checkpoint = Some(disk.clone());
     let node = Node::open(c).await.unwrap();
     for seq in 0..40 {
         write(&node, "s", seq, 2000).await;

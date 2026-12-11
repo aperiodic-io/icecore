@@ -167,8 +167,9 @@ export class Icecore {
   journal(stream: string): Promise<Journal>;
   /** The events after `cursor` ('' or none: the start). No events: the stream ends here.
    *  `fromTimeUs` (in place of `cursor`): from the first event stored at or after that time,
-   *  microseconds since 1970. */
-  read(stream: string, options?: { cursor?: string; fromTimeUs?: number; maxBytes?: number }): Promise<Page>;
+   *  microseconds since 1970. `signal`: its tries, sent again after no answer, are given up
+   *  on when it aborts. */
+  read(stream: string, options?: { cursor?: string; fromTimeUs?: number; maxBytes?: number; signal?: AbortSignal }): Promise<Page>;
   /** Follows the stream; connects again from its last position when the connection drops.
    *  Throws a refusal, and what trying again cannot change (no such host, a certificate it
    *  does not trust, an answer that does not parse). */

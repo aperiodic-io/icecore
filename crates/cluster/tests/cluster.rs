@@ -1207,8 +1207,11 @@ mod props_majority {
             !batches.contains(&y) && !events.iter().any(|e| &e[..] == b"58966|506414e9|conflict"),
             "a reader of node 2 reads the contested Y while X is acknowledged: {events:?}"
         );
-        // the partition heals: node 1 is back, and repair runs
+        // the partition heals: node 1 is back, and repair runs (once node 2's mark of node 1
+        // as down lapses: the read above, on a list node 2 had not yet heard agree, dialed it,
+        // and a dial that failed marks the peer down for 250 ms)
         let n1 = start(&c, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         for _ in 0..3 {
             for n in [&n0, &n1, &n2] {
                 let _ = pass(n).await;
@@ -5337,6 +5340,173 @@ mod props_move {
     /// "nothing more" is not the passing node's: a reader that counted it would count one
     /// node's answer twice (one still on the list before a move passes to one not yet
     /// repaired). Passed on, an answer with nothing past the cursor is an error.
+    /// Why (Placement rule `config_agree`, `MC_move_join`): a node added with a config list
+    /// naming the cluster holds nothing yet, and the old nodes' config lists do not name it: it
+    /// would tell a reader of its own list "nothing more". A node on its config's list says
+    /// nothing more of a read unless its list's nodes it hears go by the very same list, a
+    /// majority of them, itself among them: the joiner, which hears the old nodes go by another,
+    /// refuses; the old nodes, which agree, answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_whose_config_list_its_peers_do_not_go_by_says_nothing_more() {
+        let mut c = cluster(4, &DOMAINS[..4]);
+        for cfg in &mut c.cfgs[..3] {
+            cfg.peers.retain(|p| p.id != 3);
+        }
+        let mut nodes = vec![];
+        for i in 0..3 {
+            nodes.push(start(&c, i).await);
+        }
+        let stream = (0..)
+            .map(|k| format!("session-{k}"))
+            .find(|s| placed(s, &[0, 1, 2, 3]).contains(&3))
+            .unwrap();
+        let mc = client(&c).await;
+        mc.append(0, &batch(&stream, 0), 2).await.unwrap();
+        let joiner = start(&c, 3).await;
+        let read = || {
+            let r = Control::ReadCursor {
+                stream: stream.clone(),
+                cursor: vec![("w".to_string(), 1, 1)],
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            Bytes::from(serde_json::to_vec(&r).unwrap())
+        };
+        pass(&joiner).await;
+        let e = mc.call(3, Kind::Control, read()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("says nothing more"), "{e:#}");
+        assert_eq!(joiner.placement().0, 0, "still on its config's list");
+        for (i, n) in nodes.iter().enumerate() {
+            pass(n).await;
+            let f = mc.call(i, Kind::Control, read()).await.unwrap();
+            assert!(f.kind == Kind::Batches && f.body.is_empty(), "node {i}");
+        }
+    }
+
+    /// Why (the Go client's `TestACommittedPositionResumesOnAnotherNode`): a node whose repair
+    /// pass found both its peers down marks them down for 250 ms. A peer back within that time
+    /// goes by the same list: the read with nothing more asks it all the same, and is answered
+    /// "nothing more", not refused for a list no peer it skipped disagrees with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_back_within_its_down_mark_is_asked_by_a_read_and_agrees() {
+        // (what node 2 logs, on this thread: its pass that hears no peer says so once)
+        #[derive(Clone, Default)]
+        struct Log(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let w = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || w.clone())
+            .finish();
+        let _sub = tracing::subscriber::set_default(sub);
+        let said = || String::from_utf8_lossy(&log.0.lock()).into_owned();
+        let alone = "config's list of 3 nodes and hears none of the others";
+        // (a node of one says nothing: there are no others to hear)
+        let one = cluster(1, &DOMAINS[..1]);
+        pass(&*start(&one, 0).await).await;
+        assert!(!said().contains("hears none of the others"), "{}", said());
+        let c = cluster(3, &DOMAINS[..3]);
+        let (n1, n2) = (start(&c, 1).await, start(&c, 2).await);
+        pass(&n2).await; // (node 1 heard: nothing said)
+        assert!(!said().contains(alone), "{}", said());
+        n1.shutdown().await;
+        drop(n1);
+        pass(&n2).await; // (nodes 0 and 1 down: both marked down)
+        pass(&n2).await;
+        let said = said();
+        assert_eq!(said.matches(alone).count(), 1, "{said}");
+        let _n0 = start(&c, 0).await;
+        let mc = client(&c).await;
+        let read = Control::ReadCursor {
+            stream: "session-0".into(),
+            cursor: vec![("w".to_string(), 1, 1)],
+            max_bytes: 1 << 20,
+            times: false,
+        };
+        let f = mc
+            .call(
+                2,
+                Kind::Control,
+                Bytes::from(serde_json::to_vec(&read).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert!(f.kind == Kind::Batches && f.body.is_empty());
+    }
+
+    /// Why (Placement rule `config_agree`, its `agreed`; an earlier change's review): a cluster never given
+    /// a list goes by its config's, version 0. A node of it that heard a majority of that list
+    /// go by it is no joiner (a joiner never does): with its peer down it answers a read with
+    /// nothing more, as before an earlier change, where it once refused every such read. Till it heard them,
+    /// it refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_heard_its_config_list_agree_answers_with_its_peer_down() {
+        let c = cluster(2, &DOMAINS[..2]);
+        let n0 = start(&c, 0).await;
+        let mc = client(&c).await;
+        let read = || {
+            let r = Control::ReadCursor {
+                stream: "session-0".into(),
+                cursor: vec![("w".to_string(), 1, 1)],
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            Bytes::from(serde_json::to_vec(&r).unwrap())
+        };
+        pass(&n0).await; // (node 1 not started: node 0 never heard its list agree)
+        let e = mc.call(0, Kind::Control, read()).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("a majority of that list"),
+            "{e:#}"
+        );
+        let n1 = start(&c, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // (node 1's down mark lapses)
+        pass(&n0).await; // (it hears node 1 go by its list)
+        n1.shutdown().await;
+        drop(n1);
+        pass(&n0).await; // (node 1 down now)
+        let f = mc.call(0, Kind::Control, read()).await.unwrap();
+        assert!(f.kind == Kind::Batches && f.body.is_empty(), "{:?}", f.kind);
+    }
+
+    /// Why (Placement rule `config_agree`; an earlier change's CI): reads that come together to a node that
+    /// has not yet heard its config's list agree are each answered. One asks the peers, the
+    /// others wait for its answer and go by it; none is refused for coming while it asked (the
+    /// gateway's tails, each a read: a refused one freed its slot).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_that_come_together_before_the_list_is_heard_are_each_answered() {
+        let c = cluster(2, &DOMAINS[..2]);
+        let (_n0, _n1) = (start(&c, 0).await, start(&c, 1).await);
+        // (a client each: one connection's requests are answered one after another)
+        let mut mcs = vec![];
+        for _ in 0..16 {
+            mcs.push(client(&c).await);
+        }
+        let read = || {
+            let r = Control::ReadCursor {
+                stream: "session-0".into(),
+                cursor: vec![("w".to_string(), 1, 1)],
+                max_bytes: 1 << 20,
+                times: false,
+            };
+            Bytes::from(serde_json::to_vec(&r).unwrap())
+        };
+        let reads = mcs.iter().map(|mc| mc.call(0, Kind::Control, read()));
+        for r in futures::future::join_all(reads).await {
+            let f = r.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(f.kind == Kind::Batches && f.body.is_empty(), "{:?}", f.kind);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_read_passed_on_says_nothing_more_for_the_node_that_passed_it() {
         let c = cluster(5, &DOMAINS);
@@ -8575,6 +8745,15 @@ mod props_extents_class {
     /// refused there, and one of the arena the node holds is taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_append_to_an_arena_the_node_has_trimmed_is_refused_where_it_lands() {
+        // (the nodes' log, shown with a failure only: an append of the second arena timed out
+        // on every node for 14 s on CI, an earlier change; RUST_LOG for more)
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("icecore_cluster=debug")),
+            )
+            .with_test_writer()
+            .try_init();
         const HOUR: u64 = 3_600_000;
         let c = class_cluster(3, HOUR);
         let nodes = start_all(&c).await;

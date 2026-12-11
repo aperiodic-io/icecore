@@ -264,15 +264,17 @@ fn stamp(stats: &WalStats) -> u64 {
 }
 
 impl Wal {
-    /// Opens (and recovers) the segment log and starts the writer thread.
+    /// Opens (and recovers) the segment log and starts the writer thread, with no commit
+    /// delay.
     pub fn open(cfg: Config) -> Result<Wal> {
+        Self::open_with(cfg, Delay::default())
+    }
+
+    /// `open`, its group commits under `delay`.
+    pub fn open_with(cfg: Config, delay: Delay) -> Result<Wal> {
         let caching = cfg.flush_delay_ms > 0;
         let room = (cfg.segment_size.saturating_sub(icecore_storage::SEG_HEADER)) as usize;
         let room = room.min(MAX_GROUP_BYTES);
-        let delay = Delay {
-            wait: std::time::Duration::from_micros(cfg.commit_delay_us),
-            siblings: cfg.commit_siblings,
-        };
         let log = icecore_storage::Log::open(cfg)?;
         let reader = log.reader();
         let (tx, rx) = mpsc::channel::<Req>();
@@ -767,12 +769,15 @@ fn flush_res(
     }
 }
 
-/// The commit delay (`Config::commit_delay_us`, PostgreSQL's `commit_delay` and
-/// `commit_siblings`).
-#[derive(Clone, Copy)]
-struct Delay {
-    wait: std::time::Duration,
-    siblings: usize,
+/// The commit delay (`NodeConfig::commit_delay_us`, PostgreSQL's `commit_delay` and
+/// `commit_siblings`): once a group commit held at least `siblings` batches, the next waits up
+/// to `wait` (and no longer than that group's write and fsync took) before its own, until as
+/// many have queued, so they share its fsync. None (the default): no wait. Acks still follow
+/// the group's fsync.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Delay {
+    pub wait: std::time::Duration,
+    pub siblings: usize,
 }
 
 impl Delay {
@@ -1707,10 +1712,11 @@ mod model {
     ) -> (Wal, Arc<std::sync::Mutex<()>>) {
         let mut c = Config::new(dir);
         // (small segments: tests that run at once each make one, and 1 GiB each filled a disk)
-        (c.segment_size, c.commit_delay_us, c.commit_siblings) = (4 << 20, us, siblings);
+        c.segment_size = 4 << 20;
         let sync = Arc::new(std::sync::Mutex::new(()));
         c.failpoints.hold_data_sync = Some(sync.clone());
-        (Wal::open(c).unwrap(), sync)
+        let wait = std::time::Duration::from_micros(us);
+        (Wal::open_with(c, Delay { wait, siblings }).unwrap(), sync)
     }
 
     fn at(seq: u64) -> Batch {
@@ -1906,11 +1912,14 @@ mod model {
             c.flush_delay_ms = 60_000;
             c.flush_bytes = 4 << 10;
         }
-        if delay {
-            // every group after a first waits for more to join: acks still follow its fsync
-            (c.commit_delay_us, c.commit_siblings) = (2_000, 1);
-        }
-        let wal = Wal::open(c).unwrap();
+        // every group after a first waits for more to join: acks still follow its fsync
+        let wait = std::time::Duration::from_micros(2_000);
+        let delay = if delay {
+            Delay { wait, siblings: 1 }
+        } else {
+            Delay::default()
+        };
+        let wal = Wal::open_with(c, delay).unwrap();
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),

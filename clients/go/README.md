@@ -8,6 +8,8 @@ takes no pull requests: please open issues there.
 go get github.com/aperiodic-io/icecore/clients/go
 ```
 
+(Go 1.25 or later: the module's `go.mod` says so.)
+
 A release of the module is a tag of that repository named for its directory:
 `clients/go/vX.Y.Z` (`go get github.com/aperiodic-io/icecore/clients/go@vX.Y.Z`).
 
@@ -39,7 +41,7 @@ the nodes, and their feeds are merged (in order per stream, in no order across s
 
 | You want | Use | It |
 |---|---|---|
-| Live events of many streams, as they are stored | `cl.Follow(ctx, streams)`, then `Next` | waits on the node (pushed); has no position: one opened again starts from now |
+| Live events of many streams, as they are stored | `cl.Follow(ctx, streams)`, then `Next` | waits on the node (pushed); has no position: one opened again starts from now. It has a part on each of its streams' preferred nodes and ends when any of them goes, so a node's restart ends every `Follow`: for nothing missed across one, use `Tail` |
 | Every event of one stream once, from a position, as it is stored | `cl.Tail(ctx, stream, cursor)`, then `Next` | waits on the node (pushed); keeps its position (`Cursor`): one opened again from it, on any node, gives the rest |
 | Every event once, at your own pace, with a group's commits and a dedup window | `cl.Consumer`, then `Poll` | answers at once, with nothing when caught up: poll again, or wait on a `Tail` |
 
