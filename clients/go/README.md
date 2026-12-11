@@ -32,18 +32,27 @@ err = c.Commit(ctx)
 
 Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 `cl.Latest(ctx, stream)` to read the newest value of every key. `cl.Follow` is a live feed of
-any number of streams.
+any number of streams: each stream is fed from its preferred node, so subscribers spread over
+the nodes, and their feeds are merged (in order per stream, in no order across streams).
+
+### Which read
+
+| You want | Use | It |
+|---|---|---|
+| Live events of many streams, as they are stored | `cl.Follow(ctx, streams)`, then `Next` | waits on the node (pushed); has no position: one opened again starts from now |
+| Every event of one stream once, from a position, as it is stored | `cl.Tail(ctx, stream, cursor)`, then `Next` | waits on the node (pushed); keeps its position (`Cursor`): one opened again from it, on any node, gives the rest |
+| Every event once, at your own pace, with a group's commits and a dedup window | `cl.Consumer`, then `Poll` | answers at once, with nothing when caught up: poll again, or wait on a `Tail` |
 
 `Close` ends the client: requests in flight fail, an append still being retried ends with its
-outcome unknown, and a request after it fails with `ErrClosed`. A `Follow` has a connection of
-its own: close it with its own `Close`.
+outcome unknown, and a request after it fails with `ErrClosed`. A `Follow` and a `Tail` have
+connections of their own: close each with its own `Close`.
 
 ## Batching without linger
 
-While 8 of a producer's appends are unanswered (`CoalesceAt`), a `Flush` does not send its
+While any of a producer's appends is unanswered (`CoalesceAt`), a `Flush` does not send its
 events as a batch of their own: they join one batch held, up to the batch limits (4,096 events,
-1 MiB), which goes as soon as fewer are unanswered. A burst of `Send` then `Flush` with no linger
-goes as a few large batches, not one per message; a `Flush` below 8 goes at once. A batch, once
+1 MiB), which goes as soon as none is unanswered. A burst of `Send` then `Flush` with no linger
+goes as a few large batches, not one per message; a `Flush` with none unanswered goes at once. A batch, once
 sent, never changes: a retry carries its very bytes. Each `Flush` keeps its own outcome, told oldest
 first as below: those that joined a batch are told after its first, acked with it or refused with
 it. `InFlight` and `Reap` count them as before; `MaxInFlight` counts the batches.

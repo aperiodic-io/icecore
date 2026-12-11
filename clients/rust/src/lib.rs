@@ -174,8 +174,10 @@ pub const MAX_IN_FLIGHT_BYTES: usize = 8 * MAX_BATCH_BYTES;
 /// Appends a producer may have unanswered before `flush` stops sending each batch at once:
 /// past it, what `flush` is given joins one batch held until fewer are (or until it is full),
 /// so a burst without linger goes as a few large batches, not thousands of tiny ones that
-/// saturate the node. Below it a `flush` sends at once.
-pub const COALESCE_AT: usize = 8;
+/// saturate the node. With none unanswered a `flush` sends at once. One, not 8: at 8 a burst's
+/// first 8 flushes went as batches of one and steady state at rate × ack time / 8 events a
+/// batch; 1 matched or beat 8 on every perf-gate row, low-load latency included.
+pub const COALESCE_AT: usize = 1;
 
 /// A dedup id as it travels: itself, up to `proto::MAX_KEY` bytes (an empty id stays empty:
 /// never deduplicated), and a longer one its 16-byte xxh3.
@@ -1180,8 +1182,11 @@ struct Held {
     events: Vec<(u64, Vec<u8>, Vec<u8>)>,
     bytes: usize,
     codec: Option<BatchCodec>,
-    go: tokio::sync::oneshot::Sender<Bytes>,
+    go: tokio::sync::oneshot::Sender<(Bytes, Option<mesh::Started>)>,
     sealed: Arc<std::sync::OnceLock<Bytes>>,
+    /// Where `launch` queues it, on its node's open connection, in its place among the batches
+    /// sent straight (`MeshClient::try_start_append`): the client, the nodes in turn, the copies.
+    start: Option<(Arc<MeshClient>, Arc<[usize]>, u8)>,
 }
 
 impl Gate {
@@ -1199,9 +1204,16 @@ impl Gate {
             Some(c) => Batch::encode_with(c, &h.log, h.first, &evs),
             None => Batch::encode_keyed(&h.log, h.first, &evs),
         };
-        if let Ok(b) = b {
+        if let Ok(b) = b
+            && !h.go.is_closed()
+        {
             let _ = h.sealed.set(b.clone());
-            if h.go.send(b).is_ok() {
+            let start = h.start.as_ref();
+            // (a test's answers stand in for the nodes: nothing is sent)
+            #[cfg(test)]
+            let start = start.filter(|_| self.answer.is_none());
+            let first = start.and_then(|(mc, to, n)| mc.try_start_append(to, &b, *n));
+            if h.go.send((b, first)).is_ok() {
                 self.busy += 1;
             }
         }
@@ -1686,7 +1698,7 @@ impl Producer {
             self.riders += 1;
         } else {
             g.launch();
-            let (go, bytes) = tokio::sync::oneshot::channel::<Bytes>();
+            let (go, bytes) = tokio::sync::oneshot::channel();
             let sealed = Arc::<std::sync::OnceLock<Bytes>>::default();
             g.held = Some(Held {
                 log: self.log.clone(),
@@ -1696,6 +1708,7 @@ impl Producer {
                 codec: self.compress,
                 go,
                 sealed: sealed.clone(),
+                start: Some((self.client.mc.clone(), self.tries.clone(), self.copies)),
             });
             drop(g);
             // (not sent: a task that panicked, its outcome unknown; not reached, `launch` encodes
@@ -1759,8 +1772,18 @@ impl Producer {
             }
         };
         self.home = Some(to);
+        // its first attempt queued in its node's next frame now, from here, as a held batch's is
+        // where `launch` lets it go: a writer's batches leave in sequence whatever thread runs
+        // their tasks (`model_send_order`)
+        // (a test's answers stand in for the nodes: nothing is sent)
+        #[cfg(test)]
+        if self.gate.lock().expect("the gate").answer.is_some() {
+            self.gate.lock().expect("the gate").busy += 1;
+            return self.attempt(to, async move { Ok((b, None)) });
+        }
+        let first = mc.start_append(&self.tries, &b, self.copies).await;
         self.gate.lock().expect("the gate").busy += 1;
-        self.attempt(to, async move { Ok(b) })
+        self.attempt(to, async move { Ok((b, first)) })
     }
 
     /// An append task: `append_to`'s attempts of the bytes `b` gives, until a node settles it
@@ -1769,20 +1792,20 @@ impl Producer {
     fn attempt(
         &self,
         to: (usize, u32),
-        b: impl Future<Output = anyhow::Result<Bytes>> + Send + 'static,
+        b: impl Future<Output = anyhow::Result<(Bytes, Option<mesh::Started>)>> + Send + 'static,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (mc, copies, gate) = (self.client.mc.clone(), self.copies, self.gate.clone());
         let (gone, order) = (self.moved.clone(), self.tries.clone());
         #[cfg(test)]
         let answer = gate.lock().expect("the gate").answer.clone();
         tokio::spawn(async move {
-            let b = b.await?;
+            let (b, first) = b.await?;
             let r = async {
                 #[cfg(test)]
                 if let Some(a) = answer {
                     return a(b).await;
                 }
-                mc.append_to(&order, &b, copies).await.map(|r| {
+                mc.append_started(&order, &b, copies, first).await.map(|r| {
                     if moved(to, r.node, r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -2395,6 +2418,14 @@ impl Consumer {
                 if let Ok((_, Some((window_ms, cap)))) = &its {
                     let cap = (*cap).min(self.dedup_cap);
                     self.seen.get_or_insert_with(|| Seen::new(*window_ms, cap));
+                }
+                // rule `known` (crates/models/src/dedup_read.rs): no node said whether the stream
+                // keeps a window; read without it, a copy it would skip is delivered
+                if waits_for_window(its.is_ok(), self.seen.is_some(), self.dedup_cap) {
+                    anyhow::bail!(
+                        "a read of {} waits for a node that says its dedup window",
+                        self.stream
+                    );
                 }
                 let its = readers(its.map(|i| i.0), mc.node_count(), self.node);
                 (its, now + NODES_AGE)
@@ -3995,6 +4026,13 @@ mod props {
     }
 }
 
+/// Whether a consumer's read waits, rule `known` (crates/models/src/dedup_read.rs): it keeps a
+/// dedup window (`dedup_cap > 0`), knows none yet, and no node answered whether the stream keeps
+/// one. Read without it, a copy the window would skip is delivered.
+fn waits_for_window(answered: bool, knows: bool, dedup_cap: u64) -> bool {
+    !answered && !knows && dedup_cap > 0
+}
+
 #[cfg(test)]
 mod props_seen {
     use super::*;
@@ -5098,6 +5136,25 @@ mod model_window {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why (rule `known`, `MC_dedup_read_window_unknown`): a consumer that keeps a window and
+    /// knows none waits when no node says the stream's, rather than read past a copy it would
+    /// skip; one that keeps none (`dedup_cap` 0), or knows the window, or was answered, reads.
+    #[test]
+    fn a_read_waits_only_for_a_window_it_keeps_and_no_node_said() {
+        for answered in [false, true] {
+            for knows in [false, true] {
+                for cap in [0, 1, DEDUP_MAX_ENTRIES] {
+                    let want = !answered && !knows && cap != 0;
+                    assert_eq!(
+                        waits_for_window(answered, knows, cap),
+                        want,
+                        "{answered} {knows} {cap}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Why: one writer log's throughput is its window over the round trip. Eight batches held
     /// a log of single-event batches to 8 per round trip (the market-data benchmark's
     /// unbatched profile: 41.6 s p99), while eight full batches are the memory a producer may
@@ -5251,6 +5308,23 @@ mod model_coalesce {
         })
     }
 
+    /// Why: a burst after an idle while sent its first `COALESCE_AT` flushes as batches of one
+    /// each, and steady state at rate × ack time / `COALESCE_AT` events a batch (external
+    /// benchmark: about 5 at 20k msg/s a producer). From the first unanswered append, only a
+    /// burst's first flush goes alone: the rest join one batch, sent when it is answered.
+    #[tokio::test]
+    async fn a_burst_sends_its_first_flush_alone_and_the_rest_as_one_batch() {
+        let (mut p, sent) = timed(|_| Duration::from_millis(100));
+        for _ in 0..2 {
+            for _ in 0..50 {
+                p.send(0, b"", b"tick");
+                p.flush().await.unwrap();
+            }
+            p.sync().await.unwrap();
+        }
+        assert_eq!(counts(&sent), vec![1, 49, 1, 49]);
+    }
+
     /// The events of each batch sent, in the order sent.
     fn counts(sent: &Mutex<Vec<Bytes>>) -> Vec<u32> {
         let sent = sent.lock().unwrap();
@@ -5333,13 +5407,13 @@ mod model_coalesce {
             p.send(0, b"", b"x");
             p.flush().await.unwrap();
         }
-        // (a batch held and 149 riders behind it: the window's count is 9 batches)
+        // (a batch held and 149 riders behind it: the window's count is COALESCE_AT + 1 batches)
         for _ in 0..150 {
             p.send(0, b"", b"y");
             p.flush().await.unwrap();
         }
         assert_eq!((p.in_flight(), p.riders), (COALESCE_AT + 150, 149));
-        // (the 8 answered, the batch held sent, unanswered: below COALESCE_AT, a flush goes
+        // (the first answered, the batch held sent, unanswered: below COALESCE_AT, a flush goes
         // directly, past 158 in flight of which 149 riders, taking none of their outcomes)
         tokio::time::sleep(Duration::from_millis(600)).await;
         p.send(0, b"", b"z");
@@ -5363,7 +5437,7 @@ mod model_coalesce {
     }
 
     /// Why: the batch held goes when fewer than `COALESCE_AT` appends are unanswered, not
-    /// before: with 9 unanswered, one answer leaves 8, and it stays held.
+    /// before: with `COALESCE_AT` + 1 unanswered, one answer leaves `COALESCE_AT`, and it stays held.
     #[tokio::test]
     async fn the_batch_held_goes_below_coalesce_at_and_not_at_it() {
         let (mut p, sent) = timed(|i| match i {
@@ -5375,7 +5449,7 @@ mod model_coalesce {
             p.send(0, b"", b"x");
             p.flush().await.unwrap();
         }
-        // (two events of half a batch fill one held; a third sends it, 9 unanswered, and
+        // (two events of half a batch fill one held; a third sends it, one more unanswered, and
         // starts the next)
         for _ in 0..3 {
             p.send(0, b"", &vec![2; MAX_BATCH_BYTES / 2 - 14]);
@@ -5385,7 +5459,7 @@ mod model_coalesce {
         assert_eq!(
             sent.lock().unwrap().len(),
             COALESCE_AT + 1,
-            "the second held went at 8 unanswered"
+            "the second held went at COALESCE_AT unanswered"
         );
     }
 
@@ -5790,5 +5864,125 @@ mod model_cancel {
             "it asks a node"
         );
         assert_eq!((p.in_flight(), p.flying_bytes, p.flying.len()), (0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod model_send_order {
+    use super::*;
+    use crate::proto::{Ack, AckStatus, Frame, Member};
+    use tokio::io::AsyncWriteExt;
+
+    /// A node that acks every append after `delay`, and records the first sequence of each
+    /// batch in the order the batches came, frame by frame.
+    async fn recording(delay: std::time::Duration) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let got = Arc::new(parking_lot::Mutex::new(vec![]));
+        let g = got.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let g = g.clone();
+                tokio::spawn(async move {
+                    let (mut r, w) = c.into_split();
+                    let w = Arc::new(tokio::sync::Mutex::new(w));
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                crate::proto::PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                            ),
+                            Kind::Append | Kind::AppendMany => {
+                                let parts = match f.kind {
+                                    Kind::Append => vec![f.body.clone()],
+                                    _ => proto::decode_append_many(f.body.clone()).unwrap(),
+                                };
+                                let mut acks = vec![];
+                                for p in parts {
+                                    let (_, batch) = proto::decode_append(p).unwrap();
+                                    let seq = Batch::parse(batch.clone()).unwrap().id.first_seq;
+                                    g.lock().push(seq);
+                                    acks.push(Ack {
+                                        status: AckStatus::Ok,
+                                        copies: 1,
+                                        nodes: 1,
+                                        crc: proto::ack_crc(proto::batch_ident(&batch)),
+                                    });
+                                }
+                                let (w, id) = (w.clone(), f.req_id);
+                                // (answered later, off the reading: the window stays busy)
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    let mut b = bytes::BytesMut::new();
+                                    let body = match acks.len() {
+                                        1 => acks[0].encode(),
+                                        _ => proto::encode_acks(&acks),
+                                    };
+                                    Frame::new(Kind::Ack, id, body).encode_into(&mut b);
+                                    let _ = w.lock().await.write_all(&b).await;
+                                });
+                                continue;
+                            }
+                            _ => {
+                                let m = Member {
+                                    id: 0,
+                                    domain: String::new(),
+                                    addr: String::new(),
+                                };
+                                let r = ControlResp::Nodes {
+                                    nodes: vec![m],
+                                    dedup: None,
+                                };
+                                let body = serde_json::to_vec(&r).unwrap();
+                                Frame::new(Kind::ControlResp, f.req_id, body.into())
+                            }
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if w.lock().await.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, got)
+    }
+
+    /// Why: each batch's append was a task of its own, which joined its connection's frame when
+    /// it ran: on a runtime of several threads a writer's batches left out of sequence (25-34%
+    /// of them at 128 in flight), and every node then held its log out of order, which sends a
+    /// seek by time to its stream's end and a live feed back to the store. The reference: the
+    /// sequence order the producer gave them.
+    /// Answered at once, the window has room and each flush goes as it comes; answered after
+    /// 2 ms, batches are held while 8 are unanswered and let go as answers come.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_writers_batches_reach_the_node_in_sequence_order() {
+        for ms in [0, 2] {
+            in_order(std::time::Duration::from_millis(ms)).await;
+        }
+    }
+
+    async fn in_order(delay: std::time::Duration) {
+        let (addr, got) = recording(delay).await;
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        p.set_compression(false);
+        for i in 0..2000u64 {
+            p.send(i, b"", b"x");
+            p.flush().await.unwrap();
+        }
+        p.sync().await.unwrap();
+        let got = got.lock().clone();
+        let out: Vec<_> = got.windows(2).filter(|w| w[1] <= w[0]).collect();
+        assert!(
+            out.is_empty(),
+            "{} of {} batches behind an earlier one: {out:?}",
+            out.len(),
+            got.len()
+        );
+        assert!(got.len() > 1, "{got:?}");
     }
 }

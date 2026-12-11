@@ -121,8 +121,10 @@ impl Store {
         let ix = inner.intern(&b.id.log);
         match inner.overlap(&self.reader, ix, first, end) {
             Ok(Some((s, e))) if s == first && e.crc == b.ident() && e.count == b.count => {
-                return Reserve::Duplicate(match inner.pending.get(&(ix, first)) {
-                    Some(tx) => tx.subscribe(),
+                return Reserve::Duplicate(match inner.pending.get_mut(&(ix, first)) {
+                    Some(tx) => tx
+                        .get_or_insert_with(|| watch::channel(State::Pending).0)
+                        .subscribe(),
                     None => watch::channel(State::Durable).1,
                 });
             }
@@ -137,6 +139,13 @@ impl Store {
             }
             Ok(None) => {}
         }
+        // (TigerStyle R1: batch identity. Nothing overlaps the range, so nothing is held at its
+        // first sequence: a new reserve never takes the place of a batch, pending or durable)
+        assert!(
+            inner.logs[ix as usize].batches.get(&first).is_none(),
+            "{:?} seq {first} reserved over a batch it holds",
+            b.id.log
+        );
         inner.logs[ix as usize].batches.insert(
             first,
             Entry {
@@ -146,9 +155,7 @@ impl Store {
                 len: b.bytes.len() as u32,
             },
         );
-        inner
-            .pending
-            .insert((ix, first), watch::channel(State::Pending).0);
+        inner.pending.insert((ix, first), None);
         inner.join(ix);
         Reserve::New
     }
@@ -172,7 +179,7 @@ impl Store {
         e.lsn = lsn;
         e.len = b.bytes.len() as u32;
         let e = *e;
-        if let Some(tx) = inner.pending.remove(&(ix, first)) {
+        if let Some(Some(tx)) = inner.pending.remove(&(ix, first)) {
             tx.send_replace(State::Durable);
         }
         inner.index(&self.reader, lsn, ix, first, e, time);
@@ -245,7 +252,9 @@ impl Store {
             && let Some(tx) = inner.pending.remove(&(ix, id.first_seq))
         {
             inner.logs[ix as usize].batches.remove(&id.first_seq);
-            tx.send_replace(State::Failed);
+            if let Some(tx) = tx {
+                tx.send_replace(State::Failed);
+            }
             // (it may have been the lowest batch the log held below its floor: the gap below
             // what is left goes, as at a trim)
             inner.trim_below_held(&self.reader, ix);

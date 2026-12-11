@@ -534,3 +534,74 @@ proptest! {
         })?;
     }
 }
+
+/// Why: a writer that leaves a gap and writes on makes a feed of its stream hold what lands
+/// behind it, as other writers' batches wake it (docs/MEMORY.md finding 9). A feed holds at
+/// most `max_held_batches_per_feed` and past it ends, saying why, rather than grow; nothing
+/// of the gapped log is sent out of order before it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_feed_ends_past_its_held_batches_and_sends_none_out_of_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = NodeConfig::single(0, "a", dir.path().into(), "t".into());
+    (c.target_copies, c.max_held_batches_per_feed) = (1, 4);
+    let node = Node::open(c).await.unwrap();
+    let append = |w: &'static str, seq: u64| {
+        let node = node.clone();
+        async move {
+            let log = LogId {
+                stream: "s".into(),
+                writer: w.into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, seq, &[(seq, b"x")]).unwrap();
+            assert!(node.append(1, b).await.is_success());
+        }
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let (_changes, changes_rx) = mpsc::channel(16);
+    let feed = tokio::spawn(node.clone().many_feed(
+        change(&["s"], &[]),
+        Ident::Client,
+        tx.into(),
+        changes_rx,
+    ));
+    assert_eq!(answer(next(&mut rx).await).added, ["s"]);
+    append("w", 0).await;
+    let b = Batch::parse(next(&mut rx).await.body).unwrap();
+    assert_eq!((b.id.log.writer.as_str(), b.id.first_seq), ("w", 0));
+    // a gap at 1 in w: 2..=5 are held, up to the cap, as v's batches wake the feed
+    for seq in 2..=5 {
+        append("w", seq).await;
+        append("v", seq - 2).await;
+        let b = Batch::parse(next(&mut rx).await.body).unwrap();
+        assert_eq!((b.id.log.writer.as_str(), b.id.first_seq), ("v", seq - 2));
+    }
+    // one more held is past the cap: the feed ends, saying why, with nothing of w's sent
+    append("w", 6).await;
+    append("v", 4).await;
+    let f = next(&mut rx).await;
+    assert_eq!(f.kind, Kind::Error, "{:?}", f.body);
+    assert!(String::from_utf8_lossy(&f.body).contains("max_held_batches_per_feed"));
+    feed.await.unwrap();
+    // opened again while the gap stays: it holds afresh from none, so it ends again only after
+    // the cap's worth more behind the gap (no loop of opens), and the rest goes on meanwhile
+    let (tx, mut rx) = mpsc::channel(64);
+    let (_changes, changes_rx) = mpsc::channel(16);
+    let again = tokio::spawn(node.clone().many_feed(
+        change(&["s"], &[]),
+        Ident::Client,
+        tx.into(),
+        changes_rx,
+    ));
+    assert_eq!(answer(next(&mut rx).await).added, ["s"]);
+    for seq in 7..=10 {
+        append("w", seq).await;
+        append("v", seq - 2).await;
+        let f = next(&mut rx).await;
+        assert_eq!(f.kind, Kind::Push, "{:?}", f.body);
+        let b = Batch::parse(f.body).unwrap();
+        assert_eq!((b.id.log.writer.as_str(), b.id.first_seq), ("v", seq - 2));
+    }
+    drop(rx);
+    let _ = again.await;
+}

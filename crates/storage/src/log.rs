@@ -67,6 +67,8 @@ const IDX_VERSION_V2: u32 = 2;
 const IDX_HEADER: usize = 40;
 const IDX_ENTRY: usize = 52;
 const IDX_ENTRY_V2: usize = 40;
+/// A sealed segment's index goes to disk this much at a time, each synced (`write_index`).
+const IDX_CHUNK: usize = if cfg!(test) { 4 << 10 } else { 4 << 20 };
 
 /// The index version and entry size of a segment of `format`.
 fn idx_of(format: u8) -> (u32, usize) {
@@ -94,6 +96,7 @@ pub struct Config {
     /// saturates the disk and the log's fsyncs queue behind it; 64 MiB/s readies a 1 GiB spare
     /// in 16 s. A roll that finds no spare fills one at full speed (counted in `roll_stalls`);
     /// under write caching it reserves one by `fallocate` instead (`Spares::roll_reserves`).
+    /// A sealed segment's index is written at this pace too (`write_index`).
     pub prealloc_bytes_per_s: u64,
     /// A spare's space is reserved with `fallocate` (nothing written) rather than zero-filled,
     /// where the filesystem has it (else zero-filled). Either way it is taken before a roll
@@ -1086,6 +1089,36 @@ struct Manifest {
 }
 
 impl Manifest {
+    /// What every manifest this log writes holds (TigerStyle R1, paired): segment ids strictly
+    /// increasing, generations never decreasing (the open adopts a segment the manifest missed
+    /// of the generation before the next one: `Log::open`), both below the next ones, every
+    /// segment but the last sealed, and each sealed one ending where the next begins. Checked on
+    /// load, as damage the checksum missed (`open_manifest`), and asserted before each write
+    /// (`write_manifest`).
+    fn whole(&self) -> std::result::Result<(), String> {
+        for w in self.segs.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            if a.id >= b.id || a.generation > b.generation {
+                return Err(format!("segment {} listed after {}", b.id, a.id));
+            }
+            if !a.sealed || a.end_lsn != b.base_lsn {
+                return Err(format!(
+                    "segment {} does not end where {} begins",
+                    a.id, b.id
+                ));
+            }
+        }
+        if let Some(l) = self.segs.last() {
+            if l.id >= self.next_segment_id || l.generation >= self.next_generation {
+                return Err(format!("segment {} is not below the next one", l.id));
+            }
+            if l.sealed && l.end_lsn < l.base_lsn {
+                return Err(format!("segment {} ends before it begins", l.id));
+            }
+        }
+        Ok(())
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         for v in [self.next_generation, self.next_segment_id, self.first_lsn] {
@@ -1384,14 +1417,40 @@ fn idx_entry_of(h: &[u8]) -> usize {
     }
 }
 
-/// Writes a sealed segment's index file and opens it for reads.
-fn write_index(dir: &Path, seg: &Seg, ents: &[IdxEntry], fp: &Failpoints) -> Result<DiskIdx> {
+/// Writes a sealed segment's index file and opens it for reads. `IDX_CHUNK` at a time, each
+/// synced, at `rate` bytes/s (0: unpaced) until `hurry`: written whole, then fsynced, it was a
+/// burst of up to 104 bytes a record (50-70 MB for a 256 MiB segment of small records) that
+/// the log's fsyncs queued behind, a p99 spike at every roll. Nothing waits for it but the
+/// next roll, a close and `drop_until`, and those hurry it (`Log::join_sealer`).
+fn write_index(
+    dir: &Path,
+    seg: &Seg,
+    ents: &[IdxEntry],
+    fp: &Failpoints,
+    rate: u64,
+    hurry: &AtomicBool,
+) -> Result<DiskIdx> {
     let b = encode_index_as(seg.format, seg.id, seg.generation, seg.base_lsn, ents);
     let tmp = dir.join(format!("seg-{:016}.idx.tmp", seg.id));
     let mut f = File::create(&tmp)?;
-    f.write_all(&b)?;
-    if fp.fail_at == Some("seal:before_index_sync") {
-        return Err(std::io::Error::other("failpoint seal:before_index_sync").into());
+    let (start, mut done) = (crate::clock::now(), 0);
+    for c in b.chunks(IDX_CHUNK) {
+        f.write_all(c)?;
+        if fp.fail_at == Some("seal:before_index_sync") {
+            return Err(std::io::Error::other("failpoint seal:before_index_sync").into());
+        }
+        done += c.len();
+        if done == b.len() {
+            break;
+        }
+        f.sync_data()?;
+        let due = std::time::Duration::from_secs_f64(done as f64 / rate.max(1) as f64);
+        while rate > 0 && !hurry.load(Ordering::Acquire) {
+            match due.checked_sub(crate::clock::elapsed(start)) {
+                Some(wait) if !wait.is_zero() => std::thread::park_timeout(wait),
+                _ => break,
+            }
+        }
     }
     f.sync_all()?;
     fs::rename(&tmp, idx_path(dir, seg.id))?;
@@ -1408,11 +1467,16 @@ fn write_index(dir: &Path, seg: &Seg, ents: &[IdxEntry], fp: &Failpoints) -> Res
     })
 }
 
+/// `seal` at an open: unpaced, as the open waits for it.
+fn seal_now(dir: &Path, seg: &Seg) -> Result<()> {
+    seal(dir, seg, &Failpoints::default(), 0, &AtomicBool::new(true))
+}
+
 /// Seals `seg`: its index goes to disk and leaves RAM.
-fn seal(dir: &Path, seg: &Seg, fp: &Failpoints) -> Result<()> {
+fn seal(dir: &Path, seg: &Seg, fp: &Failpoints, rate: u64, hurry: &AtomicBool) -> Result<()> {
     let _held = fp.hold_index.as_ref().map(|h| h.lock());
     seg.sealed.store(true, Ordering::Release);
-    let d = write_index(dir, seg, &seg.entries.read().unwrap(), fp)?;
+    let d = write_index(dir, seg, &seg.entries.read().unwrap(), fp, rate, hurry)?;
     let _ = seg.disk.set(d);
     *seg.entries.write().unwrap() = Vec::new();
     Ok(())
@@ -1618,7 +1682,7 @@ pub struct Log {
     /// open's own seal of a successor's predecessor), until `scrub` cuts them.
     slack: std::collections::BTreeSet<u64>,
     /// The index write of the segment the last roll sealed (`Log::roll`), if it is out.
-    sealer: Option<std::thread::JoinHandle<()>>,
+    sealer: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
 }
 
 /// A deferred fsync taken out of the log (`Log::begin_flush`), so appends go on while it runs.
@@ -1799,7 +1863,7 @@ impl Log {
             }
             let a = b.get(..MF_SLOT).and_then(Manifest::decode);
             let c = b.get(MF_SLOT..2 * MF_SLOT).and_then(Manifest::decode);
-            match (a, c) {
+            let m = match (a, c) {
                 (Some(x), Some(y)) => Ok(if x.seq >= y.seq { x } else { y }),
                 (Some(x), None) | (None, Some(x)) => Ok(x),
                 (None, None) => {
@@ -1813,7 +1877,11 @@ impl Log {
                         "both manifest slots are invalid{or}"
                     )))
                 }
-            }
+            }?;
+            // (damage its checksum missed: refused as such, never asserted on)
+            m.whole()
+                .map_err(|why| Error::Corrupt(format!("MANIFEST: {why}")))?;
+            Ok(m)
         } else {
             let has_segments = fs::read_dir(dir)?
                 .flatten()
@@ -2080,7 +2148,7 @@ impl Log {
                         }
                         let seg = Seg::of(format, m.id, m.generation, m.base_lsn, file, None);
                         *seg.entries.write().unwrap() = s.entries;
-                        seal(&dir, &seg, &Failpoints::default())?;
+                        seal_now(&dir, &seg)?;
                         seg
                     }
                 };
@@ -2151,7 +2219,7 @@ impl Log {
                         mf.end_offset = ps.end;
                         mf.end_lsn = prev.end_lsn();
                         mf.max_time = ps.max_time;
-                        seal(&dir, &prev, &Failpoints::default())?;
+                        seal_now(&dir, &prev)?;
                         segs.push(prev);
                     }
                     manifest.segs.push(MfSeg {
@@ -2588,6 +2656,9 @@ impl Log {
     }
 
     fn write_manifest(&mut self, m: &mut Manifest) -> Result<()> {
+        if let Err(why) = m.whole() {
+            panic!("the log would write a manifest that is not whole: {why}");
+        }
         m.seq += 1;
         let bytes = m.encode()?;
         let f = OpenOptions::new()
@@ -2690,7 +2761,10 @@ impl Log {
     /// Waits for the index write a roll handed off (at most one is out; a disk that hangs
     /// holds the caller, `close` and `Drop` included). One that failed fences the log.
     fn join_sealer(&mut self) -> Result<()> {
-        if let Some(t) = self.sealer.take() {
+        if let Some((t, hurry)) = self.sealer.take() {
+            // (no wait for the index's pace: `write_index`)
+            hurry.store(true, Ordering::Release);
+            t.thread().unpark();
             let _ = t.join(); // (it catches its own panic)
         }
         self.refuse_if_failed()
@@ -2770,11 +2844,13 @@ impl Log {
                 // (SegmentRoll's steps 6 to 9): until it is, the segment is read from RAM,
                 // and a crash leaves no index or a partial one, which the open rebuilds
                 let (dir, fp) = (dir.clone(), self.cfg.failpoints.clone());
-                let shared = self.shared.clone();
+                let (shared, rate) = (self.shared.clone(), self.cfg.prealloc_bytes_per_s);
+                let hurry = Arc::new(AtomicBool::new(false));
+                let h = hurry.clone();
                 let t = std::thread::Builder::new().name("icecore-seal".into());
-                self.sealer = Some(t.spawn(on_this_disk(move || {
+                let t = t.spawn(on_this_disk(move || {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        seal(&dir, &p.seg, &fp)
+                        seal(&dir, &p.seg, &fp, rate, &h)
                     }));
                     let panicked = || Some("the index write panicked".to_string());
                     let failed = r.map_or_else(|_| panicked(), |r| r.err().map(|e| e.to_string()));
@@ -2783,7 +2859,8 @@ impl Log {
                     }
                     let _g = shared.indexed.0.lock().unwrap();
                     shared.indexed.1.notify_all();
-                }))?);
+                }))?;
+                self.sealer = Some((t, hurry));
                 // (the simulation's disk steps only with the host: the seal is done here)
                 #[cfg(feature = "sim")]
                 self.join_sealer()?;
@@ -2891,10 +2968,24 @@ impl Log {
         if let Err(e) = self.write_manifest(&mut m) {
             return self.fail(format!("manifest write during retention: {e}"));
         }
+        // (TigerStyle R1: what retention guarantees, asserted. The floor never goes back nor
+        // past the log's end, and the readers' segments lose exactly the manifest's dropped)
+        let (old, floor) = (self.first_lsn(), m.first_lsn);
+        assert!(
+            old <= floor && floor <= self.next_lsn(),
+            "retention moved the floor from {old} to {floor}"
+        );
         self.manifest = m;
-        let floor = self.manifest.first_lsn;
         self.shared.first_lsn.store(floor, Ordering::Release);
-        self.shared.segs.write().unwrap().drain(..drop_n);
+        let mut segs = self.shared.segs.write().unwrap();
+        segs.drain(..drop_n);
+        assert!(
+            segs.iter()
+                .map(|g| g.id)
+                .eq(self.manifest.segs.iter().map(|s| s.id)),
+            "the readers' segments are not the manifest's after retention"
+        );
+        drop(segs);
         self.failpoint("retain:after_manifest", true)?;
         Ok((
             floor,
@@ -4517,8 +4608,11 @@ mod props_empty_segment {
                 log.seal_active().unwrap();
             }
             log.wait_index().unwrap();
+            // (the manifest still whole: the segment before stretched over the one it lost)
             let mut m = log.manifest.clone();
-            let lost = m.segs.remove(1).id;
+            let lost = m.segs.remove(1);
+            m.segs[0].end_lsn = lost.end_lsn;
+            let lost = lost.id;
             log.write_manifest(&mut m).unwrap();
             drop(log);
             // (a header that does not read: what it holds is not known, and not swept)
@@ -4604,6 +4698,121 @@ mod props_empty_segment {
                 found(&log)?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod props_manifest {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A log of three sealed segments and its active one, and its manifest damaged by `d` (none
+    /// past 6).
+    fn damaged(dir: &Path, d: u8) -> (Log, Manifest) {
+        let mut cfg = Config::new(dir);
+        (cfg.segment_size, cfg.spares) = (16 << 10, 0);
+        let mut log = Log::open(cfg).unwrap();
+        for i in 0..3u64 {
+            let meta = Meta {
+                key: i.to_le_bytes().to_vec(),
+                ..Meta::default()
+            };
+            log.append(&[(meta, &[7u8; 100][..])]).unwrap();
+            log.seal_active().unwrap();
+        }
+        log.wait_index().unwrap();
+        let mut m = log.manifest.clone();
+        assert_eq!(m.whole(), Ok(()));
+        let n = m.segs.len() - 1;
+        match d {
+            0 => m.segs.swap(0, 1),
+            1 => m.segs[0].sealed = false,
+            2 => m.segs[0].end_lsn += 1,
+            3 => m.segs[1].generation = m.segs[0].generation - 1,
+            4 => m.next_segment_id = m.segs[n].id,
+            5 => m.next_generation = m.segs[n].generation,
+            6 => (m.segs[n].sealed, m.segs[n].end_lsn) = (true, m.segs[n].base_lsn - 1),
+            _ => {}
+        }
+        (log, m)
+    }
+
+    proptest! {
+        /// Why: the manifest says which segments hold the log, in order, without a hole (R1,
+        /// paired): a manifest whose checksum holds but which is not whole (out of order, a
+        /// hole, a segment not below the next ids, one ending before it begins) is damage,
+        /// refused on open as `Corrupt`, never asserted on: one bad file must not make a crash
+        /// loop.
+        #[test]
+        fn a_manifest_that_is_not_whole_is_refused_on_open(d in 0u8..7) {
+            let dir = tempfile::tempdir().unwrap();
+            let (log, mut m) = damaged(dir.path(), d);
+            prop_assert!(m.whole().is_err());
+            let cfg = log.cfg.clone();
+            drop(log);
+            m.seq += 1;
+            let f = OpenOptions::new().write(true).open(dir.path().join("MANIFEST")).unwrap();
+            f.write_all_at(&m.encode().unwrap(), (m.seq % 2) * MF_SLOT as u64).unwrap();
+            let r = Log::open(cfg);
+            prop_assert!(
+                matches!(&r, Err(Error::Corrupt(e)) if e.starts_with("MANIFEST: ")),
+                "{:?}", r.err()
+            );
+        }
+    }
+
+    /// Why: the check must never refuse a manifest the log itself writes. The open adopts a
+    /// segment a roll made that the manifest missed when its generation is at least the one
+    /// before the next (`Log::open`), the generation of the segment before it: the log opens,
+    /// writes the manifest that lists it, and opens again with every record.
+    #[test]
+    fn a_log_that_adopts_a_segment_of_the_generation_before_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, m) = damaged(dir.path(), 7);
+        let mut cfg = log.cfg.clone();
+        drop(log);
+        // (a roll's file the manifest missed: its header, the rest of it zeros)
+        let last = m.segs.last().unwrap();
+        let (id, g, base) = (m.next_segment_id, m.next_generation - 1, last.base_lsn);
+        assert_eq!(g, last.generation);
+        let mut b = seg_header(id, g, base);
+        b.resize(cfg.segment_size as usize, 0);
+        fs::write(seg_path(dir.path(), id), b).unwrap();
+        cfg.spares = 0;
+        let log = Log::open(cfg.clone()).unwrap();
+        assert!(
+            log.manifest.segs.iter().any(|s| s.id == id),
+            "{:?}",
+            log.manifest
+        );
+        assert_eq!(log.manifest.whole(), Ok(()));
+        drop(log);
+        let log = Log::open(cfg).unwrap();
+        let first = log.reader().read(0).unwrap().map(|r| r.meta.key);
+        assert_eq!(first, Some(0u64.to_le_bytes().to_vec()));
+    }
+
+    /// Why: a sealed segment with no record (an older build's, `props_empty_segment`) ends where
+    /// it begins, and is whole, as the last segment too: only one ending before it begins is not.
+    #[test]
+    fn a_sealed_last_segment_with_no_record_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_log, mut m) = damaged(dir.path(), 7);
+        let last = m.segs.last_mut().unwrap();
+        (last.sealed, last.end_lsn) = (true, last.base_lsn);
+        assert_eq!(m.whole(), Ok(()));
+        m.segs.last_mut().unwrap().end_lsn -= 1;
+        assert!(m.whole().is_err());
+    }
+
+    /// Why: what the log writes it made itself: a manifest that is not whole is a bug of
+    /// this code, and the log stops at it rather than make it durable.
+    #[test]
+    #[should_panic(expected = "a manifest that is not whole")]
+    fn the_log_never_writes_a_manifest_that_is_not_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, mut m) = damaged(dir.path(), 2);
+        let _ = log.write_manifest(&mut m);
     }
 }
 
@@ -4868,5 +5077,151 @@ mod props_bounds {
         assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
         let r = log.reader().by_key(base, b"key");
         assert!(matches!(r, Err(Error::Corrupt(_))), "by key: {r:?}");
+    }
+}
+
+#[cfg(test)]
+mod props_paced_index {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A log of 1 MiB segments whose spares (and indexes) are paced at `rate`, holding `n`
+    /// records of a byte each in 3 keys (`n` × 104 bytes of index), sealed; and the index it
+    /// is to write.
+    fn sealed(dir: &Path, rate: u64, n: usize) -> (Log, Vec<u8>) {
+        let mut log = Log::open(cfg(dir, rate)).unwrap();
+        for i in 0..n as u64 {
+            let meta = Meta {
+                key: format!("k{}", i % 3).into_bytes(),
+                first_seq: i,
+                ..Meta::default()
+            };
+            log.append(&[(meta, &[7u8][..])]).unwrap();
+        }
+        let g = &log.active.as_ref().unwrap().seg;
+        let want = encode_index(g.id, g.generation, g.base_lsn, &g.entries.read().unwrap());
+        assert!(log.seal_active().unwrap());
+        (log, want)
+    }
+
+    fn cfg(dir: &Path, rate: u64) -> Config {
+        let mut cfg = Config::new(dir);
+        (cfg.segment_size, cfg.spares, cfg.prealloc_bytes_per_s) = (1 << 20, 0, rate);
+        cfg
+    }
+
+    /// Why: a sealed segment's index was written whole and then fsynced at once, on the seal
+    /// thread right after the roll: 2 × 52 bytes a record, 28 MB for a 256 MiB segment of
+    /// 1 KB records, 50-70 MB of small ones, a burst the log's own fsyncs (and every node's
+    /// sharing the disk) queued behind; under write caching the p99 spiked at each roll.
+    /// It goes out at the spares' pace (`prealloc_bytes_per_s`), a chunk synced at a time.
+    #[test]
+    fn a_sealed_segment_s_index_is_written_at_the_spares_pace() {
+        let d = tempfile::tempdir().unwrap();
+        // 600 records: 62 KB of index, 15 chunks of 4 s each at 1 KiB/s
+        let (mut log, _) = sealed(d.path(), 1 << 10, 600);
+        let base = log.reader().sealed()[0].0;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let tmp = d.path().join("seg-0000000000000001.idx.tmp");
+        assert!(
+            !idx_path(d.path(), 1).exists(),
+            "the index was written in 0.5 s, not paced"
+        );
+        let part = fs::metadata(&tmp).unwrap().len();
+        assert!(
+            (IDX_CHUNK as u64..62_000).contains(&part),
+            "{part} bytes of the index out"
+        );
+        // a roll (or a close) that must wait for it hurries it: no wait for the pace (the
+        // chunk's included)
+        let t = crate::clock::now();
+        log.wait_index().unwrap();
+        assert!(crate::clock::elapsed(t) < std::time::Duration::from_secs(2));
+        assert!(idx_path(d.path(), 1).exists() && !tmp.exists());
+        assert_eq!(log.reader().by_key(base, b"k1").unwrap().len(), 200);
+    }
+
+    /// Why: unpaced (`prealloc_bytes_per_s` 0), the index is written at once, though nothing
+    /// hurries it: what reads the segment by its index waits for it (`Store::absorb`).
+    #[test]
+    fn an_unpaced_index_is_written_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let _log = sealed(d.path(), 0, 600);
+        let t = crate::clock::now();
+        while !idx_path(d.path(), 1).exists() {
+            assert!(crate::clock::elapsed(t) < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+        /// Why: an index written a chunk at a time (paced or not, hurried by a roll, a wait or
+        /// a close) is the index written whole: the next open trusts it as is (no rebuild from
+        /// the segment) and finds every record of every key in it.
+        #[test]
+        fn an_index_written_in_chunks_is_the_index_written_whole(
+            n in 1usize..400,
+            // (1 << 40: each chunk past its due time already)
+            rate in prop_oneof![Just(0u64), Just(1u64), Just(1u64 << 40), 1u64..1 << 20],
+            close in any::<bool>(),
+            lost in any::<bool>(),
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let (mut log, want) = sealed(d.path(), rate, n);
+            // (unpaced, or past its pace at each chunk: written whole though nothing hurries it)
+            if rate == 0 || rate >= 1 << 40 {
+                let t = crate::clock::now();
+                while !idx_path(d.path(), 1).exists() {
+                    prop_assert!(crate::clock::elapsed(t) < std::time::Duration::from_secs(5));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            if close {
+                drop(log);
+            } else {
+                log.wait_index().unwrap();
+                drop(log);
+            }
+            let b = fs::read(idx_path(d.path(), 1)).unwrap();
+            prop_assert!(b == want, "{} bytes written, {} encoded", b.len(), want.len());
+            // (an index lost: the open writes it again from the segment, as a seal does)
+            if lost {
+                fs::remove_file(idx_path(d.path(), 1)).unwrap();
+            }
+            let log = Log::open(cfg(d.path(), rate)).unwrap();
+            prop_assert_eq!(fs::read(idx_path(d.path(), 1)).unwrap(), want);
+            let base = log.reader().sealed()[0].0;
+            let want = |k: usize| (k..n).step_by(3).count();
+            for k in 0..3 {
+                let got = log.reader().by_key(base, format!("k{k}").as_bytes()).unwrap();
+                prop_assert_eq!(got.len(), want(k));
+            }
+        }
+
+        /// Why: a roll that crashed after its successor's header, before its manifest: the open
+        /// adopts the successor and seals the segment before it itself, its index written whole
+        /// (no pace at an open) and found by key.
+        #[test]
+        fn an_open_seals_the_segment_before_an_adopted_successor(n in 1usize..400) {
+            let d = tempfile::tempdir().unwrap();
+            let mut crash = cfg(d.path(), 1);
+            crash.failpoints.fail_at = Some("roll:after_header");
+            let mut log = Log::open(crash).unwrap();
+            for i in 0..n as u64 {
+                let meta = Meta { key: format!("k{}", i % 3).into_bytes(), first_seq: i, ..Meta::default() };
+                log.append(&[(meta, &[7u8][..])]).unwrap();
+            }
+            prop_assert!(log.seal_active().is_err());
+            drop(log);
+            prop_assert!(!idx_path(d.path(), 1).exists());
+            let log = Log::open(cfg(d.path(), 1)).unwrap();
+            prop_assert!(idx_path(d.path(), 1).exists());
+            let base = log.reader().sealed()[0].0;
+            for k in 0..3 {
+                let got = log.reader().by_key(base, format!("k{k}").as_bytes()).unwrap();
+                prop_assert_eq!(got.len(), (k..n).step_by(3).count());
+            }
+        }
     }
 }

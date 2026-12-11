@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 669a62fe3193e2f52e623a3729added7ad9f4095946b53d31b7fd1a5db13ea34 # shrinks to down = None, before = 0, after = 0 (an earlier change's CI: a delete of a stream no owner was promised took the fences' 0 for an epoch)
+cc 04c9e41e39ee1c382a26d621fac3aab59c6c8d04481fc5d66658b28d5780cf59 # shrinks to down = None, ops = [Send(0, [4, 19, 0]), Send(0, [8, 12]), Resume(251), Resume(116)]

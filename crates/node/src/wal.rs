@@ -1227,45 +1227,69 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn under_write_caching_a_submit_never_waits_for_a_roll() {
+    #[test]
+    fn under_write_caching_a_submit_never_waits_for_a_roll() {
         // Why: under write caching the caller is a network worker. A roll seals and syncs the
         // segment and, with no spare ready, zero-fills a whole new one: done on the worker under
-        // the log's lock, it stalls that worker and every other one that submits meanwhile.
+        // the log's lock, it stalls that worker and every other one that submits meanwhile. So
+        // the batch that rolls goes to the WAL thread, and those after it queue behind it. The
+        // thread is held before its group (`WalStats::commit`): a submit returns all the same,
+        // the roll not done by it, and so does the next one. (Not timed: a ratio of the
+        // submit's time to the write's failed on a loaded runner, 7 ms of 24.)
         let dir = tempfile::tempdir().unwrap();
         let mut c = Config::new(dir.path());
         c.segment_size = 64 << 20;
         c.spares = 0; // every roll zero-fills its segment: slow
         c.flush_delay_ms = 60_000;
         c.flush_bytes = 1 << 30;
-        let wal = Wal::open(c).unwrap();
+        let wal = std::sync::Arc::new(Wal::open(c).unwrap());
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),
             epoch: 1,
         };
         let p = vec![7u8; 4 << 20];
-        let mut rolled = false;
-        for seq in 0..20 {
-            let b = Batch::parse(Batch::encode(&log, seq, &[(1, &p[..])]).unwrap()).unwrap();
-            // (its identity taken as the node takes it, by the store's reserve before it
-            // submits: a hash of 4 MiB in a debug build is most of a roll's time)
-            b.ident();
-            let segments = wal.stats.segments.load(Ordering::Relaxed);
-            let t = crate::clock::now();
-            let rx = wal.submit(b).unwrap();
-            let submitted = crate::clock::elapsed(t);
-            assert_eq!(Wal::durable(rx).await.unwrap(), seq, "in submit order");
-            if wal.stats.segments.load(Ordering::Relaxed) > segments {
-                rolled = true;
-                let written = crate::clock::elapsed(t);
-                assert!(
-                    submitted * 4 < written,
-                    "the submit waited for the roll: {submitted:?} of {written:?}"
-                );
+        let batch = |seq| Batch::parse(Batch::encode(&log, seq, &[(1, &p[..])]).unwrap()).unwrap();
+        // a submit on a thread of its own, which must return while the WAL thread is held (one
+        // that waited for it would never return: a failure, not a hang)
+        let submit = |b: Batch| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let w = wal.clone();
+            std::thread::spawn(move || tx.send(w.submit(b).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a submit waited for the WAL thread")
+        };
+        let held = wal.stats.commit.lock();
+        let segments = wal.stats.segments.load(Ordering::Relaxed);
+        let mut pending = vec![];
+        let mut seq = 0;
+        // (written inline, till the one that rolls: it goes to the thread, and waits)
+        while pending.is_empty() {
+            let mut rx = submit(batch(seq));
+            match rx.try_recv() {
+                Ok(r) => assert_eq!(r.unwrap(), seq, "in submit order"),
+                Err(_) => pending.push((seq, rx)),
             }
+            assert_eq!(
+                wal.stats.segments.load(Ordering::Relaxed),
+                segments,
+                "the submit of {seq} rolled the segment itself"
+            );
+            assert!(seq < 20, "never rolled");
+            seq += 1;
         }
-        assert!(rolled, "never rolled");
+        // the next one queues behind it: it returns, and waits too
+        let mut rx = submit(batch(seq));
+        assert!(rx.try_recv().is_err(), "a batch went before the roll's");
+        pending.push((seq, rx));
+        drop(held);
+        for (seq, rx) in pending {
+            assert_eq!(rx.blocking_recv().unwrap().unwrap(), seq, "in submit order");
+        }
+        assert!(
+            wal.stats.segments.load(Ordering::Relaxed) > segments,
+            "never rolled"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

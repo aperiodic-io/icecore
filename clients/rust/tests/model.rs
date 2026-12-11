@@ -74,9 +74,9 @@ mod model {
                     c,
                 }),
                 // the Community node runs alone: a model of three nodes is skipped, saying so
-                Err(e) => match e.downcast_ref::<testkit::NeedsEnterprise>() {
+                Err(e) => match e.downcast_ref::<testkit::OneNodeOnly>() {
                     Some(refused) => {
-                        eprintln!("skipped (needs the Enterprise edition): {refused}");
+                        eprintln!("skipped (this binary runs one node): {refused}");
                         None
                     }
                     None => panic!("{e:?}"),

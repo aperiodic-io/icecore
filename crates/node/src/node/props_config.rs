@@ -298,16 +298,14 @@ fn a_config_that_still_names_the_packs_store_is_refused_by_name() {
     none["packs"] = serde_json::Value::Null;
     none["archive"] = serde_json::Value::Null;
     none["streams"] = serde_json::json!({ "s/*": { "retention_ms": 1000, "pack": false } });
-    for enterprise in [false, true] {
-        for ok in [&v, &none] {
-            let c = NodeConfig::parse(&serde_json::to_vec(ok).unwrap(), enterprise);
-            assert!(c.unwrap().object_store.is_none());
-        }
-        for (c, name) in [(&packs, "packs"), (&pack, "streams.s/*.pack")] {
-            let e = NodeConfig::parse(&serde_json::to_vec(c).unwrap(), enterprise);
-            let e = format!("{:#}", e.unwrap_err());
-            assert!(e.contains(name) && e.contains("object_store"), "{e}");
-        }
+    for ok in [&v, &none] {
+        let c = NodeConfig::parse(&serde_json::to_vec(ok).unwrap());
+        assert!(c.unwrap().object_store.is_none());
+    }
+    for (c, name) in [(&packs, "packs"), (&pack, "streams.s/*.pack")] {
+        let e = NodeConfig::parse(&serde_json::to_vec(c).unwrap());
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains(name) && e.contains("object_store"), "{e}");
     }
 }
 
@@ -349,15 +347,15 @@ proptest::proptest! {
         new["object_store"] = store.clone();
         both["archive"] = a;
         both["object_store"] = store.take();
-        let parse = |c: &serde_json::Value, e| NodeConfig::parse(&serde_json::to_vec(c).unwrap(), e);
+        let parse = |c: &serde_json::Value| NodeConfig::parse(&serde_json::to_vec(c).unwrap());
         for enterprise in [false, true] {
-            let (old, new) = (parse(&old, enterprise).unwrap(), parse(&new, enterprise).unwrap());
+            let (old, new) = (parse(&old).unwrap(), parse(&new).unwrap());
             proptest::prop_assert!(old.object_store.is_some());
             proptest::prop_assert_eq!(&old.object_store, &new.object_store);
             let (o, n) = (edition(&old, enterprise), edition(&new, enterprise));
             proptest::prop_assert_eq!(o.is_ok(), enterprise || (takeover.is_none() && dests.is_empty()));
             proptest::prop_assert_eq!(o.map_err(|e| e.to_string()), n.map_err(|e| e.to_string()));
-            let e = format!("{:#}", parse(&both, enterprise).unwrap_err());
+            let e = format!("{:#}", parse(&both).unwrap_err());
             proptest::prop_assert!(e.contains("archive") && e.contains("object_store"), "{}", e);
         }
     }

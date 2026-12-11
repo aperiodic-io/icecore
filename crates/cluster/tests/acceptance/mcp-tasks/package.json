@@ -1,0 +1,10 @@
+{
+  "name": "icecore-acceptance-mcp-tasks",
+  "private": true,
+  "type": "module",
+  "description": "The official MCP client and its Tasks extension, as features/mcp.feature drives them",
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/ext-tasks": "0.2.3"
+  }
+}

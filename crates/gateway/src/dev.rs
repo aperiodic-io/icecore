@@ -38,7 +38,7 @@ pub fn configs(
     let mut n = NodeConfig::single(0, "dev", dir.join("node"), node_token.into());
     n.listen_tcp = Some(node);
     // (Community's one copy whatever this build's features: a workspace build's are Enterprise's)
-    n.target_copies = copies_of(false);
+    n.target_copies = copies_of(1);
     // (not the default 1 GiB, zero-filled at the first start and again for the spare)
     n.segment_size = 64 << 20;
     let cors: &[&str] = if http.ip().is_loopback() { &["*"] } else { &[] };

@@ -52,6 +52,42 @@ fn read(stream: &str) -> Control {
     }
 }
 
+/// Why: a cursor read that finds nothing past its cursor asks the peers' lists first (Placement
+/// rule `restart_looks`): its "nothing more" counts toward a reader's end. One that finds
+/// batches answers with them and asks nobody. And what each read sends is counted, read after
+/// read, in its stream's `read_bytes` (`/metrics`), its encoding done off the runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_read_that_finds_nothing_looks_first_and_each_read_counts_what_it_sent() {
+    let d = tempfile::tempdir().unwrap();
+    let node = Node::open(config(d.path())).await.unwrap();
+    for seq in 0..2 {
+        assert_eq!(
+            append(&node, Ident::Client, batch("s", seq)).await,
+            AckStatus::Ok
+        );
+    }
+    let x = Fake::default().attach(&node);
+    let at = |next| Control::ReadCursor {
+        stream: "s".into(),
+        cursor: vec![("w".into(), 1, next)],
+        max_bytes: 1 << 10,
+        times: false,
+    };
+    let mut sent = 0;
+    for _ in 0..2 {
+        let f = control(&node, Ident::Client, &at(0)).await.unwrap();
+        // (both batches, each after its length)
+        let both = (0..2).map(|seq| 4 + batch("s", seq).len()).sum::<usize>();
+        assert_eq!(f.body.len(), both);
+        sent += f.body.len() as u64;
+    }
+    assert_eq!(x.looks.load(Ordering::Relaxed), 0, "it found batches");
+    assert_eq!(node.per_stream.lock()["*"].read_bytes, sent);
+    let f = control(&node, Ident::Client, &at(2)).await.unwrap();
+    assert!(f.body.is_empty());
+    assert_eq!(x.looks.load(Ordering::Relaxed), 1, "it found nothing");
+}
+
 /// Why: a tenant's key opens what its scope says at every request, as a token of its
 /// prefix does: reads under its prefix, and no write if the scope takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

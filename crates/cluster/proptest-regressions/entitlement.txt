@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0f257280fb97e6b7a790a6da032a71fdd2f46a6348f63c304d3231c2d90a665c # shrinks to p = Policy { customer: "a", expires_ms: 0, max_nodes: 0, max_tenants: 0 }
+cc 5adf8c78b24d7acd3416956f2521a9e89b92d4b4c24382a4ccc79b9817616452 # shrinks to p = Policy { customer: "a", expires_ms: 0, max_nodes: 0, max_tenants: 0 }, at = Index(0), flip = 1
+cc 3a0c3e16ec0f2bf0740c10cff6d4ad381a6da8d3d00019a2533a522c2c9caeb2 # shrinks to p = Policy { customer: "a", expires_ms: 0, max_nodes: 0, max_tenants: 0 }, now = 0, tenants = 0, from = 1, configured = 1, to = 1
+cc 4464f44aa098de89896dbb4517c13cd0379af511a14b055dce2cdd124fd15443 # shrinks to p = Policy { customer: "a", expires_ms: 0, max_nodes: 0, max_tenants: 0 }, seed = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

@@ -5,13 +5,15 @@ replayed from any point, and stored once, compactly. It runs on an event broker 
 fail over: every append is fsynced before it is acknowledged, retries are deduplicated, and a
 reader's cursor is valid on every node.
 
-This repository is Icecore's open core (Apache-2.0): the single-node Community server, its storage,
-the wire protocol, the HTTP gateway and the SDKs.
+This repository is Icecore's open core (Apache-2.0): the node and clusters of it (replication, repair,
+placement, hand-off and the control plane for the list of nodes), its storage, the wire protocol, the
+HTTP gateway and the SDKs. Multi-tenancy (tenants, keys, quotas, usage) is the Enterprise edition's.
 
 | Path | What |
 |---|---|
 | `crates/storage` | The segment log: group commit, indexes, recovery, retention |
-| `crates/node` | The node: streams, dedup, packs, and the Community binary (`icecore-node-community`) |
+| `crates/node` | The node: streams, dedup, packs, and the one-node binary (`icecore-node-community`) |
+| `crates/cluster` | The clustered node (`icecore-node`): replication, repair, placement, moves and the control plane. For a cluster run this binary |
 | `crates/wire` | The wire protocol, framing and transport |
 | `clients/codec` | The session codec: each event a zstd frame with its writer's previous event as its prefix |
 | `crates/gateway` | The HTTP gateway, for clients with no SDK |

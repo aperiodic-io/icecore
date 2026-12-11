@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4a88d3278018dc38bbb655747ca88fb83871b0b5b961ed544fefc3acd60215fb # shrinks to commands = [CreateTenant { id: "bolt" }, SetClass { tenant: "bolt", class: Class { retention_ms: None, extents: false, append_bytes_per_s: None, stored_bytes: None, streams: None, tier: false, remote_retention_ms: None, position_groups: Some(1) } }], now = 0
+cc bfa37f770bfbf7a1f3c8990546ca1e39d738234e71b50743b2dc78cad826e3ae # shrinks to commands = [CreateTenant { id: "bolt" }, SetClass { tenant: "bolt", class: Class { retention_ms: None, extents: false, append_bytes_per_s: None, stored_bytes: None, streams: None, tier: false, remote_retention_ms: None, position_groups: Some(1) } }], junk = [], cut = 0
+cc 607e756f6663cf52e9d81c92e510a91ef880f04de23f445dfad32673311d0fb5 # shrinks to ops = [Propose(CreateTenant { id: "c-3" }, 0), Propose(SetClass { tenant: "c-3", class: Class { retention_ms: None, extents: false, append_bytes_per_s: None, stored_bytes: None, streams: None, tier: false, remote_retention_ms: None, position_groups: Some(1) } }, 0), Commit, Commit]

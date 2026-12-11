@@ -21,7 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the icecore commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-691158cc75b39d817632a4ee6d745bfb7074f715";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/icecore:sha-ba97e82b98c20f42683f7ea3d25a8a7c6cbaae05";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;
@@ -159,33 +159,33 @@ fn free_port() -> Result<u16> {
     bail!("no free port in {LOW}..{}", LOW + SPAN)
 }
 
-/// A node of the Community edition, which runs alone, refused the cluster asked of it: what it
-/// said (`peers (2 given) needs the Enterprise edition: ...`). [`Cluster::new`] fails with it
+/// A node of the Community binary, which runs one node, refused the cluster asked of it: what it
+/// said (`peers (2 given): this binary runs one node; ...`). [`Cluster::new`] fails with it
 /// (`Error::downcast_ref`), and a test of what several nodes do skips, saying so.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeedsEnterprise(pub String);
+pub struct OneNodeOnly(pub String);
 
-impl std::fmt::Display for NeedsEnterprise {
+impl std::fmt::Display for OneNodeOnly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for NeedsEnterprise {}
+impl std::error::Error for OneNodeOnly {}
 
 /// The Community node's refusal of a cluster (`--nodes 3`, `peers (2 given)`) in a node's last
 /// lines, when the run asks for the Community node (`community`: `ICECORE_EDITION=community`,
-/// which only CI's sdk-community sets). Elsewhere it is an Enterprise binary that lost its
+/// which only CI's sdk-community sets). Elsewhere it is a cluster binary that lost its
 /// edition, and its other refusals (write caching, an archive) a single-node test's failure.
-fn needs_enterprise(logs: &str, community: bool) -> Option<NeedsEnterprise> {
+fn runs_one_node(logs: &str, community: bool) -> Option<OneNodeOnly> {
     let said = logs.lines().map(|l| {
         let l = l.trim();
         l.strip_prefix("Error: ").unwrap_or(l)
     });
     community.then_some(())?;
     said.filter(|l| l.starts_with("--nodes ") || l.starts_with("peers ("))
-        .find(|l| l.contains(" needs the Enterprise edition"))
-        .map(|l| NeedsEnterprise(l.to_string()))
+        .find(|l| l.contains(": this binary runs one node"))
+        .map(|l| OneNodeOnly(l.to_string()))
 }
 
 /// The run asks for the Community node: a test of what several nodes do skips.
@@ -327,7 +327,7 @@ impl Cluster {
                 .is_ok_and(|r| r == "false")
             {
                 let logs = logs(&self.names[i]);
-                if let Some(refused) = needs_enterprise(&logs, community()) {
+                if let Some(refused) = runs_one_node(&logs, community()) {
                     return Err(refused.into());
                 }
                 bail!("node {i} exited before it served; its last lines:\n{logs}");
@@ -513,23 +513,20 @@ mod props {
     /// refusals (write caching, an archive, `--tenant`) are a single-node test's failure.
     #[test]
     fn only_the_editions_refusal_reads_as_needing_enterprise() {
-        let peers = "2026 INFO recovered\nError: peers (2 given) needs the Enterprise edition: a Community node runs alone with one copy\n";
-        let said = "peers (2 given) needs the Enterprise edition: a Community node runs alone with one copy";
-        assert_eq!(
-            needs_enterprise(peers, true),
-            Some(NeedsEnterprise(said.into()))
-        );
-        let nodes = "Error: --nodes 3 needs the Enterprise edition: a Community node runs alone with one copy";
-        assert!(needs_enterprise(nodes, true).is_some());
-        assert_eq!(needs_enterprise(peers, false), None);
+        let peers = "2026 INFO recovered\nError: peers (2 given): this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs\n";
+        let said = "peers (2 given): this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs";
+        assert_eq!(runs_one_node(peers, true), Some(OneNodeOnly(said.into())));
+        let nodes = "Error: --nodes 3: this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs";
+        assert!(runs_one_node(nodes, true).is_some());
+        assert_eq!(runs_one_node(peers, false), None);
         for other in [
-            "Error: flush_delay_ms = 5 (write caching rests on replicas) needs the Enterprise edition: a Community node runs alone with one copy",
+            "Error: flush_delay_ms = 5 (write caching rests on replicas): this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs",
             "Error: archive needs the Enterprise edition: a Community node keeps no off-site archive yet",
             "Error: --tenant needs the Enterprise edition: a Community node runs alone with one copy",
             "Error: bind 127.0.0.1:7000: address in use",
             "",
         ] {
-            assert_eq!(needs_enterprise(other, true), None, "{other}");
+            assert_eq!(runs_one_node(other, true), None, "{other}");
         }
     }
 

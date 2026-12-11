@@ -21,6 +21,10 @@ pub(crate) struct Fake {
     pub relays: Arc<parking_lot::Mutex<Vec<Vec<SubscribeMany>>>>,
     /// A relay ends its part at its first change, saying this.
     pub relay_ends: Option<String>,
+    /// Appends are stored on this node (`store_local`), else acknowledged and dropped.
+    pub stores_on: parking_lot::Mutex<Option<std::sync::Weak<LocalNode>>>,
+    /// How often the node asked its peers' lists (`look`).
+    pub looks: std::sync::atomic::AtomicUsize,
 }
 
 impl Fake {
@@ -43,6 +47,10 @@ fn ok() -> Ack {
 }
 
 impl ext::Ext for Fake {
+    fn look(self: Arc<Self>) -> BoxFuture<'static, bool> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { true })
+    }
     fn domain(&self) -> String {
         "a".into()
     }
@@ -52,8 +60,19 @@ impl ext::Ext for Fake {
     fn majority(&self) -> u8 {
         1
     }
-    fn append(self: Arc<Self>, _: u8, _: Bytes) -> BoxFuture<'static, Ack> {
-        Box::pin(async { ok() })
+    fn append(self: Arc<Self>, _: u8, b: Bytes) -> BoxFuture<'static, Ack> {
+        Box::pin(async move {
+            let node = self
+                .stores_on
+                .lock()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(node) = node {
+                let stored = node.store_local(&Batch::parse(b).unwrap(), false).await;
+                assert!(matches!(stored, Ok(Local::Stored | Local::Duplicate)));
+            }
+            ok()
+        })
     }
     fn streams(
         self: Arc<Self>,

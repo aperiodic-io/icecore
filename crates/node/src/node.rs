@@ -67,12 +67,28 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-/// The edition that serves a request: Community, or Enterprise only, with what the request is
-/// for (what a Community node's refusal says).
+/// What serves a request: any node, one of a cluster (a node on its own refuses it: docs
+/// "Clustering in Core"), or a tenants' one (Enterprise), with what the request is for (what a
+/// refusal says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edition {
     Community,
+    Cluster(&'static str),
     Enterprise(&'static str),
+}
+
+/// What a binary that runs one node says of a cluster's setting or request.
+pub const ONE_NODE: &str =
+    "this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs";
+
+/// Why a node on its own refuses `what` of a cluster (`config::edition`, `edition_serves`).
+pub fn one_node(what: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{what}: {ONE_NODE}")
+}
+
+/// Why a node without tenants refuses `what` of the tenants' (Enterprise edition's).
+pub fn needs_enterprise(what: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{what} needs the Enterprise edition (tenants)")
 }
 
 /// Where a live feed joins each writer log (`Store::live_start`): its LSN, each log's next
@@ -103,9 +119,9 @@ enum Read {
 pub fn kind_edition(k: Kind) -> Edition {
     match k {
         Kind::Replicate | Kind::ReplicateMany | Kind::ReplicateTimed => {
-            Edition::Enterprise("a peer's replicate")
+            Edition::Cluster("a peer's replicate")
         }
-        Kind::Raft => Edition::Enterprise("a message of the control plane"),
+        Kind::Raft => Edition::Cluster("a message of the control plane"),
         Kind::Hello
         | Kind::Append
         | Kind::Ack
@@ -129,10 +145,10 @@ pub fn control_edition(c: &Control) -> Edition {
             Edition::Enterprise("the tenants' control plane")
         }
         Control::Repair | Control::Inventory { .. } | Control::Lacks { .. } => {
-            Edition::Enterprise("repair between nodes")
+            Edition::Cluster("repair between nodes")
         }
         Control::Placement | Control::Place { .. } => {
-            Edition::Enterprise("the cluster's placement")
+            Edition::Cluster("the cluster's placement")
         }
         Control::Admit { .. } => Edition::Enterprise("a tenant's rate across the cluster"),
         // (one node is a majority of 1: the design notes, decision 4)
@@ -511,7 +527,7 @@ pub struct LocalNode {
     /// Records the dedup window's rebuild at this start could not read (and skipped).
     pub dedup_rebuild_unread: u64,
     /// Compacted streams: key -> its newest event (see `Compacted`).
-    pub compact: parking_lot::Mutex<HashMap<String, Compacted>>,
+    pub compact: parking_lot::Mutex<HashMap<String, Compact>>,
     /// This node's writer log for consumer-position commits (a new epoch per boot).
     pub pos_log: LogId,
     pub pos_seq: AtomicU64,
@@ -574,8 +590,9 @@ pub struct LocalNode {
     pub retention_seconds: Histogram,
     /// The cluster this node is part of, if any (`Ext`): none, and the node is one node.
     pub ext: std::sync::OnceLock<std::sync::Weak<dyn ext::Ext>>,
-    /// Whether the node serves the Enterprise edition's requests (`edition_serves`).
-    pub enterprise: bool,
+    /// Whether the node serves a cluster's requests (`edition_serves`): false for the binary that
+    /// runs one node.
+    pub cluster: bool,
     /// The node's copies of its owned streams (`owned`), and how far it last found each held
     /// its log (`held_copy`). Limitation: an entry a stream owned since the node started; drop
     /// a stream's when it leaves RAM if many owned streams go idle.
@@ -955,6 +972,76 @@ type Contested = BTreeMap<u64, (u64, bool)>;
 /// batches to each node in its own order, and every node must pick the same value (crates/models/src/consumers.rs).
 pub type Compacted = BTreeMap<Vec<u8>, (Order, u64, Bytes)>;
 
+/// A compacted stream's map and the bytes of its keys and values, kept as it changes
+/// (`compacted_stream_bytes_max`): read through `Deref`, changed only by `apply` and
+/// `retain`, so the count never misses a change.
+#[derive(Default)]
+pub struct Compact {
+    map: Compacted,
+    bytes: u64,
+}
+
+impl Compact {
+    pub fn new(map: Compacted) -> Compact {
+        let bytes = map.iter().map(|(k, (.., p))| size(k, p)).sum();
+        Compact { map, bytes }
+    }
+
+    /// The bytes of its keys and newest values.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// What a client's batch would add to `bytes` if it were applied as it is written, each
+    /// put taking its key's place (0 if it does not grow the map). Limitation: an event older
+    /// than its key's (by read order) is counted as if it took the place, a few bytes high.
+    pub fn growth(&self, kvs: &[Keyed]) -> u64 {
+        let mut now: HashMap<&[u8], u64> = HashMap::new();
+        let mut grown = 0i64;
+        for (_, _, k, p) in kvs {
+            let was = now
+                .get(k.as_slice())
+                .copied()
+                .or_else(|| self.map.get(k).map(|(.., v)| size(k, v)))
+                .unwrap_or(0);
+            let is = size(k, p);
+            grown += is as i64 - was as i64;
+            now.insert(k, is);
+        }
+        grown.max(0) as u64
+    }
+
+    fn insert(&mut self, k: Vec<u8>, v: (Order, u64, Bytes)) {
+        let is = size(&k, &v.2);
+        if let Some((.., old)) = self.map.insert(k.clone(), v) {
+            self.bytes -= size(&k, &old);
+        }
+        self.bytes += is;
+    }
+
+    /// Empties it (a stream given up).
+    pub fn clear(&mut self) {
+        *self = Compact::default();
+    }
+
+    /// `BTreeMap::retain`, the bytes counted again.
+    pub fn retain(&mut self, f: impl FnMut(&Vec<u8>, &mut (Order, u64, Bytes)) -> bool) {
+        self.map.retain(f);
+        *self = Compact::new(std::mem::take(&mut self.map));
+    }
+}
+
+impl std::ops::Deref for Compact {
+    type Target = Compacted;
+    fn deref(&self) -> &Compacted {
+        &self.map
+    }
+}
+
+fn size(k: &[u8], v: &[u8]) -> u64 {
+    (k.len() + v.len()) as u64
+}
+
 const SNAP_MAGIC: &[u8; 4] = b"PCS2";
 
 /// A compacted stream's snapshot: magic, count, then (key len u16, key, time u64, writer len
@@ -1057,7 +1144,7 @@ pub fn digests(batch: &Batch) -> Vec<(usize, u64)> {
 }
 
 /// Applies a durable batch at `lsn` to a compacted stream's newest values (by read order).
-fn apply_compacted(m: &mut Compacted, batch: &Batch, lsn: u64) {
+fn apply_compacted(m: &mut Compact, batch: &Batch, lsn: u64) {
     let kvs = match batch.keyed() {
         Ok(kvs) => kvs,
         Err(e) => {
@@ -1483,6 +1570,10 @@ fn encode_floors(m: &BTreeMap<String, crate::store::Age>) -> Vec<u8> {
     b
 }
 
+#[cfg(test)]
+mod model_compacted_cap;
+#[cfg(test)]
+mod model_position_groups;
 #[cfg(test)]
 mod model_positions;
 #[cfg(test)]

@@ -309,9 +309,11 @@ struct Inner {
     streams: HashMap<String, StreamLog>,
     /// Durable batches in RAM by LSN: (log, len, first seq).
     order: BTreeMap<Lsn, (u32, u32, u64)>,
-    /// What waits on a batch not yet durable (a concurrent duplicate); dropped once it is
-    /// durable or failed, as a later duplicate needs no wait.
-    pending: HashMap<(u32, u64), watch::Sender<State>>,
+    /// The batches not yet durable, each with what waits on it (a concurrent duplicate), made
+    /// when the first one asks: a watch woken on every batch, though none waits on most, was
+    /// 4-7% of a node's CPU under single-record batches. Dropped once durable or failed, as a
+    /// later duplicate needs no wait.
+    pending: HashMap<(u32, u64), Option<watch::Sender<State>>>,
     /// Every LSN below this is durable and indexed (or trimmed). Subscriptions read only below
     /// it: batches are marked durable in any order, but a reader must never skip one.
     contiguous: Lsn,
@@ -1563,6 +1565,9 @@ mod tests;
 /// assumes (identity, overlap = conflict, durable-only visibility) and of frontier arithmetic.
 #[cfg(test)]
 mod props_rejoin;
+
+#[cfg(test)]
+mod props_ooo;
 
 #[cfg(test)]
 mod model;

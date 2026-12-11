@@ -152,6 +152,21 @@ impl LocalNode {
                     let (start, next, held) = &mut *live;
                     let (b, then) =
                         self.in_log_order(*start, next, held, log, first_seq, end_seq, bytes);
+                    // past `max_held_batches_per_feed` behind gaps: ended, not grown (finding
+                    // 9); its client opens it again from its cursor. Limitation: counted over
+                    // every held log, only when a batch was held
+                    let max = self.cfg.max_held_batches_per_feed;
+                    let count = || held.values().map(|h| h.len() as u64).sum::<u64>();
+                    if b.is_none() && count() > max {
+                        let why = format!(
+                            "a feed of {stream_name:?} holds more than max_held_batches_per_feed \
+                             ({max}) batches behind gaps in its writer logs; open it again"
+                        );
+                        tracing::warn!("{why}");
+                        let _ =
+                            (tx.send(Frame::new(Kind::Error, req_id, why.into()), &mut None)).await;
+                        return Read::Ended;
+                    }
                     (stream_name, b, then)
                 }
             };

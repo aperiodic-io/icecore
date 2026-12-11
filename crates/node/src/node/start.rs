@@ -118,22 +118,22 @@ impl LocalNode {
 
     /// One node on its own, of this build's edition.
     pub async fn open(cfg: NodeConfig) -> Result<Arc<LocalNode>> {
-        let enterprise = cfg!(feature = "enterprise");
-        Self::open_with(cfg, Arc::default(), enterprise).await
+        let cluster = cfg!(feature = "enterprise");
+        Self::open_with(cfg, Arc::default(), cluster).await
     }
 
-    /// The local node of `Node::open_with`: `enterprise`, whether this build takes the
-    /// Enterprise edition's config (`edition`).
+    /// The local node of `Node::open_with`: `cluster`, whether this binary takes a cluster's
+    /// config (`edition`).
     /// A directory a restore did not finish is refused, by either edition's node: it holds
     /// part of a backup (icecore-models `restore`, rules `refuse`, `refuse_enterprise`).
     pub async fn open_with(
         cfg: NodeConfig,
         rec: Arc<Recovery>,
-        enterprise: bool,
+        cluster: bool,
     ) -> Result<Arc<LocalNode>> {
-        edition(&cfg, enterprise)?;
+        edition(&cfg, cluster)?;
         crate::backup::unfinished(&cfg.data_dir)?;
-        Self::open_any(cfg, rec, enterprise).await
+        Self::open_any(cfg, rec, cluster).await
     }
 
     /// A Community node of a directory a restore may have marked, for the restore alone
@@ -146,7 +146,7 @@ impl LocalNode {
     async fn open_any(
         cfg: NodeConfig,
         rec: Arc<Recovery>,
-        enterprise: bool,
+        cluster: bool,
     ) -> Result<Arc<LocalNode>> {
         anyhow::ensure!(cfg.id < 32, "node id must be < 32");
         anyhow::ensure!(cfg.peers.len() <= 31, "too many peers");
@@ -315,7 +315,7 @@ impl LocalNode {
             .dedup_window_ms
             .map(|w| (now_s() * 1000).saturating_sub(w));
         // compacted streams: their snapshots, then whatever the log holds that is newer
-        let mut compact: HashMap<String, Compacted> = HashMap::new();
+        let mut compact: HashMap<String, Compact> = HashMap::new();
         let compacted = cfg
             .streams
             .iter()
@@ -328,7 +328,7 @@ impl LocalNode {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Compacted::new(),
                 Err(e) => return Err(e.into()),
             };
-            compact.insert(name.to_string(), m);
+            compact.insert(name.to_string(), Compact::new(m));
         }
         // the store: back to its checkpoint, then the log past it (dormant streams stay on disk)
         let db = crate::summary::Db::open(
@@ -336,11 +336,12 @@ impl LocalNode {
             cfg.summary_cache_bytes as usize,
         )
         .map_err(anyhow::Error::msg)?;
+        db.fence_with(wal.fatal.clone());
         // (a cluster's list of nodes, which streams.redb holds from 11 on: `edition`'s
         // placement.json, carried)
         anyhow::ensure!(
-            enterprise || db.placement()?.is_none(),
-            "{} holds a cluster's placement: opening it needs the Enterprise edition",
+            cluster || db.placement()?.is_none(),
+            "{} holds a cluster's placement: {ONE_NODE}",
             cfg.data_dir.join("streams.redb").display()
         );
         let rebuilt = db.checkpoint().map_err(anyhow::Error::msg)?.is_none();
@@ -577,7 +578,7 @@ impl LocalNode {
             connections: Default::default(),
             retention_seconds: Histogram::new(SECONDS),
             ext: Default::default(),
-            enterprise,
+            cluster,
             owned,
             held: Default::default(),
             committed: parking_lot::Mutex::new(committed),

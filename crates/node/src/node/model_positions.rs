@@ -52,7 +52,7 @@ proptest! {
             idx.swap(i, (o % (i as u64 + 1)) as usize);
             o /= i as u64 + 1;
         }
-        let mut m = Compacted::new();
+        let mut m = Compact::default();
         for (lsn, &i) in idx.iter().enumerate() {
             apply_compacted(&mut m, &batch(&recs[i]), lsn as u64);
         }
@@ -101,7 +101,7 @@ fn a_record_that_does_not_read_is_left_out_of_the_join() {
         Batch::parse(b).unwrap()
     };
     for good_first in [true, false] {
-        let mut m = Compacted::new();
+        let mut m = Compact::default();
         let (a, b) = if good_first {
             (batch(&good), bad(5))
         } else {
@@ -116,7 +116,7 @@ fn a_record_that_does_not_read_is_left_out_of_the_join() {
             "{good_first}"
         );
     }
-    let mut m = Compacted::new();
+    let mut m = Compact::default();
     apply_compacted(&mut m, &bad(5), 0);
     apply_compacted(&mut m, &bad(6), 1);
     let (_, _, kept) = m.get(&b"g\0s"[..]).unwrap();

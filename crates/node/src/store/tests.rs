@@ -4010,3 +4010,74 @@ mod model_fence {
         }
     }
 }
+
+/// Why: a log flagged out of order makes every seek by time scan its stream to the end
+/// (`Store::cursor_at`), and keeps `top` in its summary. Group commit marks a writer's batches
+/// durable in the order their tasks wake, not their sequence: 30-55% of a pipelined writer's
+/// batches were marked after a later one, every such log was flagged though its records were in
+/// order in the log. Only a batch later in the log than one after it in sequence is out of order.
+#[test]
+fn a_log_in_order_in_the_log_is_not_flagged_for_the_order_it_was_marked_durable() {
+    let ooo = |t: &T, writer: &str| {
+        let g = t.s.inner.lock();
+        let log = LogId {
+            stream: "s".into(),
+            writer: writer.into(),
+            epoch: 1,
+        };
+        g.logs.0[&g.ix[&log]].ooo
+    };
+    let log_it = |t: &mut T, b: &Batch| {
+        let m = Meta {
+            key: encode_log_key(&b.id.log),
+            first_seq: b.id.first_seq,
+            count: b.count,
+            tag: batch_ident(&b.bytes),
+            time_ms: 1,
+            accept_ms: 1,
+        };
+        t.log.append(&[(m, &b.bytes[..])]).unwrap()
+    };
+    let mut t = store();
+    // logged in sequence, marked durable the other way round: in order
+    let (a, c) = (b("w", 1, 0, &[(1, b"a")]), b("w", 1, 1, &[(1, b"c")]));
+    for x in [&a, &c] {
+        assert!(matches!(t.s.reserve(x), Reserve::New));
+    }
+    let (la, lc) = (log_it(&mut t, &a), log_it(&mut t, &c));
+    t.s.mark_durable(&c, lc);
+    t.s.mark_durable(&a, la);
+    assert!(
+        !ooo(&t, "w"),
+        "a log in order in the log, marked durable out of order"
+    );
+    // logged the other way round: out of order, whichever is marked first
+    for first_marked in [0, 1] {
+        let w = format!("v{first_marked}");
+        let (a, c) = (b(&w, 1, 0, &[(1, b"a")]), b(&w, 1, 1, &[(1, b"c")]));
+        for x in [&a, &c] {
+            assert!(matches!(t.s.reserve(x), Reserve::New));
+        }
+        let (lc, la) = (log_it(&mut t, &c), log_it(&mut t, &a));
+        let marks = [(&a, la), (&c, lc)];
+        for i in [first_marked, 1 - first_marked] {
+            t.s.mark_durable(marks[i].0, marks[i].1);
+        }
+        assert!(ooo(&t, &w), "seq 0 later in the log than seq 1, {w}");
+    }
+    // a batch after an absorbed one in sequence, logged after it: in order; one before it in
+    // sequence, logged after it (a late one): out of order
+    let (x0, x2) = (b("x", 1, 0, &[(1, b"0")]), b("x", 1, 2, &[(1, b"2")]));
+    let x1 = b("x", 1, 1, &[(1, b"1")]);
+    for x in [&x0, &x2] {
+        t.s.reserve(x);
+        let l = log_it(&mut t, x);
+        t.s.mark_durable(x, l);
+    }
+    t.s.absorb();
+    assert!(!ooo(&t, "x"));
+    t.s.reserve(&x1);
+    let l = log_it(&mut t, &x1);
+    t.s.mark_durable(&x1, l);
+    assert!(ooo(&t, "x"), "a late batch behind an absorbed one");
+}

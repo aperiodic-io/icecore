@@ -30,7 +30,7 @@ enum Cmd {
     },
     /// Write the config of a node and its `cluster.json`.
     Init {
-        /// A Community node runs alone: more is the Enterprise edition's, and refused.
+        /// This binary runs one node: more is `icecore-node`'s (Core), and refused.
         #[arg(long, default_value_t = 1)]
         nodes: u32,
         #[arg(long)]
@@ -96,8 +96,8 @@ enum Cmd {
         #[arg(long, hide = true)]
         tenant: Option<String>,
     },
-    /// The Enterprise edition's commands (`tenant`, `key`, `class`, `place`, `repair`, ...):
-    /// refused by name.
+    /// A cluster's commands (`place`, `repair`: `icecore-node`'s) and the tenants' (`tenant`, `key`,
+    /// `class`: the Enterprise edition's): refused by name.
     #[command(external_subcommand)]
     Enterprise(Vec<String>),
 }
@@ -186,7 +186,7 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
     match cmd {
         Cmd::Serve { config, .. } => {
             let bytes = std::fs::read(&config).context("read config")?;
-            let cfg = NodeConfig::parse(&bytes, false).context("read config")?;
+            let cfg = NodeConfig::parse(&bytes).context("read config")?;
             // SIGTERM: at once until the node serves, then a drain (`sigterm`)
             let deadline = std::time::Duration::from_millis(cfg.drain_timeout_ms);
             let node = LocalNode::start(cfg).await?;
@@ -222,7 +222,7 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
                 token.clone(),
             );
             // (the Community edition's copies, whatever this build's features)
-            cfg.target_copies = icecore_node::node::copies_of(false);
+            cfg.target_copies = icecore_node::node::copies_of(1);
             cfg.listen_tcp = Some(format!("127.0.0.1:{base_port}").parse()?);
             cfg.segment_size = segment_mb << 20;
             cfg.retention_bytes = retention_mb.map(|m| m << 20);
@@ -278,7 +278,7 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
             Ok(())
         }
         Cmd::Backup { config, to } => {
-            let cfg = NodeConfig::parse(&std::fs::read(&config)?, false).context("read config")?;
+            let cfg = NodeConfig::parse(&std::fs::read(&config)?).context("read config")?;
             icecore_node::node::edition(&cfg, false)?;
             backup::holds_a_log(&cfg.data_dir)?;
             let node = LocalNode::open_with(cfg, Default::default(), false).await?;
@@ -304,7 +304,7 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
         } => {
             icecore_node::node::edition_command(1, tenant.is_some(), false)?;
             let from = from.context("--from: the backup file")?;
-            let cfg = NodeConfig::parse(&std::fs::read(&config)?, false).context("read config")?;
+            let cfg = NodeConfig::parse(&std::fs::read(&config)?).context("read config")?;
             icecore_node::node::edition(&cfg, false)?;
             // (every chunk read before the node is written: a damaged file leaves it as it was)
             backup::verify(&from)?;
@@ -328,10 +328,14 @@ async fn run(cmd: Cmd, stop: Option<icecore_node::sigterm::Stop>) -> Result<()> 
         }
         Cmd::Enterprise(args) => {
             let name = args.first().map_or("", String::as_str);
-            anyhow::bail!(
-                "refused: `{name}` needs the Enterprise edition: a Community node runs alone with \
-                 one copy"
-            )
+            // (a cluster's command is `icecore-node`'s, Core; a tenant's is the Enterprise edition's)
+            let said = match name {
+                "place" | "repair" | "placement" => {
+                    icecore_node::node::one_node(format!("`{name}`"))
+                }
+                _ => icecore_node::node::needs_enterprise(format!("`{name}`")),
+            };
+            anyhow::bail!("refused: {said}")
         }
         Cmd::Scrub { cluster } => {
             let r = client_from(&cluster)?.control(0, &Control::Scrub).await?;

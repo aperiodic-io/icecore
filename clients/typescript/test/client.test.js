@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { test } from 'node:test';
 import { Deleted, Fenced, Forbidden, Icecore, IcecoreError, QuotaExceeded, RateLimited, Reclaim, SeqMismatch, Unauthorized, controlEvent, sse } from '../index.js';
@@ -365,6 +366,68 @@ test('a journal returns a recorded step and runs a new one once, recording it at
   assert.deepEqual(await second.step('e', tool('e')), { did: 'e' });
   assert.deepEqual(ran, ['a', 'b', 'c', 'd', 'e']);
   assert.equal(s.owned.at(-1)['icecore-expect-seq'], '7');
+});
+
+// Why: `maxBytes: 0` is a page budget the gateway clamps to one byte; omitted, it defaults to
+// 1 MiB. Both reads dropped a 0 as falsy (audit 2026-12-10, finding 4).
+test('maxBytes is sent when given, zero included, and left out when omitted', async (t) => {
+  const s = await fake();
+  t.after(() => s.close());
+  const urls = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (u, o) => (urls.push(String(u)), real(u, o));
+  const c = new Icecore({ url: s.url, key: 'good', backoffMs: 1 });
+  globalThis.fetch = real;
+  const o = await c.claim('acme/m');
+  const asked = async (go) => (urls.length = 0, await go(), new URL(urls.at(-1)).searchParams.get('max_bytes'));
+  assert.equal(await asked(() => c.read('acme/m', { maxBytes: 0 })), '0');
+  assert.equal(await asked(() => c.read('acme/m')), null);
+  assert.equal(await asked(() => o.read({ maxBytes: 0 })), '0');
+  assert.equal(await asked(() => o.read()), null);
+});
+
+// Why: a requester's deadline (and a mailbox's wait) is an abort signal on the tail, but the
+// tail's reconnect backoff slept on, so a reply that timed out in a backoff returned late
+// (audit 2026-12-10, finding 3). With the timer mocked and never ticked, the iterator must end
+// on the abort alone.
+test('a tail aborted in its reconnect backoff ends before the retry timer fires', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response('', { status: 503 });
+  const c = new Icecore({ url: 'http://door.invalid', key: 'good', backoffMs: 300_000 });
+  globalThis.fetch = real;
+  const stop = new AbortController();
+  const next = c.tail('acme/t', { signal: stop.signal }).next();
+  for (let i = 0; i < 20; i++) await new Promise((ok) => setImmediate(ok));
+  stop.abort();
+  assert.deepEqual(await next, { done: true, value: undefined });
+});
+
+// Why: an owned stream also holds events that are no journal's. `{"step":"ship"}` alone skipped
+// a tool call, and `{"step":[],...}` made opening throw (audit 2026-12-10, finding 2). The shape
+// is clients/fixtures/journal.json, shared with the Python SDK: a string step and a result that
+// is present, null included.
+test('only a well-formed journal entry is replayed', async (t) => {
+  const fixture = JSON.parse(readFileSync(new URL('../../fixtures/journal.json', import.meta.url)));
+  for (const c of fixture.cases) {
+    const [, client] = await door(t);
+    await client.append('acme/agent', c.event);
+    const ran = [];
+    const got = await (await client.journal('acme/agent')).step(fixture.id, async () => (ran.push(1), 'ran'));
+    if ('replays' in c) assert.deepEqual([got, ran], [c.replays, []], c.name);
+    else assert.deepEqual([got, ran], ['ran', [1]], c.name);
+  }
+});
+
+// Why: JSON drops an undefined result, so an entry written with one would not replay and its
+// tool would run again: an undefined result is recorded, and returned, as null.
+test('a step whose tool returns undefined is recorded as null', async (t) => {
+  const [, c] = await door(t);
+  const j = await c.journal('acme/agent');
+  assert.equal(await j.step('a', async () => undefined), null);
+  const ran = [];
+  assert.equal(await (await c.journal('acme/agent')).step('a', async () => (ran.push(1), 'again')), null);
+  assert.deepEqual(ran, []);
 });
 
 // Why: the zombie-agent problem. A replica a newer claim superseded may run a tool call, but

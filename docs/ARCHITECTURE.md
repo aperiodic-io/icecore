@@ -48,14 +48,14 @@ on arrival play no part in read order.
 | `transport.rs` | TCP. |
 | `client.rs` | `Writer` owns the sequence numbers. On a timeout, a transport error or an `Unknown` ack it retries the **same bytes** on the next node until a deadline. Failover sticks to the node that answered. |
 
-Tests are in `private:crates/{storage,wire,node,cluster}/src` (unit) and `private:crates/cluster/tests/cluster.rs`
+Tests are in `crates/{storage,wire,node,cluster}/src` (unit) and `crates/cluster/tests/cluster.rs`
 (multi-node over real TCP sockets). Run them with `cargo test`.
 
 ## What a node keeps in RAM
 
 A node retains tens of millions of small batches (a market-data deployment keeps ~74 GiB per node, and
 its producers flush one batch per writer log every 100 ms), so RAM per retained batch decides
-whether it fits its pod. `private:crates/cluster/tests/memory.rs` measures it and fails past a budget.
+whether it fits its pod. `crates/cluster/tests/memory.rs` measures it and fails past a budget.
 
 | Kept in RAM | Why |
 |---|---|
@@ -1174,7 +1174,7 @@ Limits.
 
 Tests: `placement::props` (one node per domain whatever the list's order; a node added moves
 no stream between the others; the spread over five nodes; the answers this version gives, which
-every version must), `props_placement` in `private:crates/cluster/tests/cluster.rs` (five nodes: a stream
+every version must), `props_placement` in `crates/cluster/tests/cluster.rs` (five nodes: a stream
 on its three and served through all five, with one of its nodes down and after it returns, a
 class's own copies, a replicate and a peer's append refused by a node that does not hold the
 stream, a delete and a tenant's commit through such a node, a feed carried and ended with its
@@ -1235,7 +1235,7 @@ Limits.
 
 Tests: `frames::props` (a config that would not confine a tenant is refused; a hello is a
 tenant exactly when it carries that tenant's token; a stream's first node), `props_gateway`
-in `private:crates/cluster/tests/gateway_frames.rs` (three nodes behind a gateway: appends acknowledged on two
+in `private:crates/tenancy/tests/gateway_frames.rs` (three nodes behind a gateway: appends acknowledged on two
 nodes and read back from each, a retry through a second gateway stored once, lists,
 positions, tails and deletes; every request outside the prefix, about no stream or of a
 node refused, by a token that reads and writes and one that only reads; a tenant over its
@@ -1405,7 +1405,7 @@ Tests: `http::props` (each refusal's status names its code, and a body keeps its
 beside it; any stream's path comes back as that stream and request, any path as a
 nameable stream or none; a position's token round-trips and any other string is a position
 of this stream or none; an event's body comes back from its JSON whatever its bytes; a
-query), `model` in `private:crates/cluster/tests/gateway_model.rs` (three nodes behind both doors: a session
+query), `model` in `private:crates/tenancy/tests/gateway_model.rs` (three nodes behind both doors: a session
 sent whole reads back whole in pages of any size, by a tail from the start and one that
 reconnects, and by the SDK, with a node down or not; stored under a tenth; a session the SDK
 encoded read over HTTP; every refusal and its status; lists, deletes and more sessions than
@@ -1471,7 +1471,7 @@ Tests: each SDK's `client` tests and a model test against an in-process door (40
 runs of random appends with 429, a 503 after storing and a reset after storing, reads,
 dropped tails and messages cut in half, against the list of what was stored);
 `cli::props` (an event stream cut anywhere gives the same messages) and the CLI's tests in
-`private:crates/cluster/tests/gateway_model.rs` (every command against three nodes, a tail's reconnects
+`private:crates/tenancy/tests/gateway_model.rs` (every command against three nodes, a tail's reconnects
 against a scripted door, TLS with a CA of its own); `features/clients.feature` (real
 processes: sessions appended by each client and read by another, tails across a gateway
 killed and restarted, a revoked key, and the quickstart run as printed).
@@ -1524,7 +1524,7 @@ Limits.
 
 Tests: `store::model_watch` (any order of writes, durable batches and trims of two streams:
 a feed registered before a read is woken whenever the read would give more; the entry goes
-with the last feed), `props_tail` in `private:crates/cluster/tests/cluster.rs` (a tail resumed on
+with the last feed), `props_tail` in `crates/cluster/tests/cluster.rs` (a tail resumed on
 another node misses and repeats nothing, gets nothing of another stream, and leaves nothing
 behind; refused outside a token's prefix and without a stream; carried by nodes that do not
 hold the stream), `CursorFeed` (`private:crates/models/src/livefeed.rs`) and `features/tail.feature` (real node
@@ -1579,7 +1579,7 @@ Limits.
 Tests: `store::model_list` (the list against the set of streams that hold a batch, through
 writes, deletes, absorbed segments, streams out of RAM and restarts, at every page size and
 prefix; a summary that does not read is an error), `node::props_list` (paging through any
-nodes' pages names every stream once, in order), `props_list` in `private:crates/cluster/tests/cluster.rs`
+nodes' pages names every stream once, in order), `props_list` in `crates/cluster/tests/cluster.rs`
 (five nodes: every node lists a tenant's streams, in pages, with two nodes down; refused with
 three down, outside the token's prefix and to a token that only writes; a deleted stream and
 a stream past its age limit are not named) and `features/list.feature` (real node processes).
@@ -1756,7 +1756,7 @@ Tests: `extents::props` (any session round-trips within its limits; any bytes ar
 refused; a recipe is accepted exactly when a decoder spelled out the slow way accepts it; a
 damaged event is refused; the thresholds), `extents::model` (two writer logs read from any
 position, with any trim, in any batches, with little memory, stopping and resuming, against
-the rule spelled out; with any events missing), `model` in `private:crates/cluster/tests/sdk_model.rs` (a
+the rule spelled out; with any events missing), `model` in `crates/cluster/tests/sdk_model.rs` (a
 3-node cluster with a node down or not), the fuzz targets in `private:crates/cluster/fuzz`,
 `Extents` (`private:crates/models/src/client.rs`), `ExtentsRead` (`private:crates/models/src/extents.rs`), and `features/extents.feature`
 (real node processes: a restart, retention cutting the stream, a failed append, one request
@@ -1811,10 +1811,10 @@ config for each rule turned off, and each fails), `node::extents::model_arenas` 
 arenas on a real store, trimmed at any age through absorbed segments, streams out of RAM and
 restarts: what is held starts where an arena starts, has no hole, and is exactly the
 reference's; with a cut at the limit the property fails), `props_extents_class` in
-`private:crates/cluster/tests/cluster.rs` (three nodes: a log gone idle closed and a new one taken, a
+`crates/cluster/tests/cluster.rs` (three nodes: a log gone idle closed and a new one taken, a
 log in use, one not seen, one past a gap and a stream outside the class not; a dedup id
 refused; the SDK's session cut by a pass as of a chosen time reads back as exactly the arena
-the limit falls in and on, passing over none), `model` in `private:crates/cluster/tests/gateway_model.rs`
+the limit falls in and on, passing over none), `model` in `private:crates/tenancy/tests/gateway_model.rs`
 (the HTTP door's event after its log was closed is stored by a new writer) and
 `features/extents.feature` (real processes: a session gone idle refused, its successor read
 whole once the first has expired).
@@ -1930,7 +1930,7 @@ Limits.
 
 Tests: `store::model_release` (a stream given up is gone by identity, feed, read and to the
 cleaner, in RAM, absorbed and out of RAM, through crashes; taken again whole; only as it was
-found), `props_move` in `private:crates/cluster/tests/cluster.rs` (three nodes grown to five, a node
+found), `props_move` in `crates/cluster/tests/cluster.rs` (three nodes grown to five, a node
 taken out, the vouching rule, the list across a restart, and a model test: appends, lists
 that reach some nodes, repairs and hand-offs in any order against `AckedDurable` and
 `Settled`), and `features/moves.feature` (real node processes: nodes added, a node killed on
@@ -2235,7 +2235,7 @@ from it.
 ## The off-site archive, and a restore
 
 The nodes of a cluster are in one place. The archive is what is left when the cluster is gone (the design notes, O3;
-`Archive` (`private:crates/models/src/archive.rs`) is the model, written first; `private:crates/cluster/src/archive.rs`).
+`Archive` (`private:crates/models/src/archive.rs`) is the model, written first; `crates/cluster/src/archive.rs`).
 
 ```json
 "object_store": {
@@ -2251,8 +2251,8 @@ destination, and `destinations` those a tenant can name, by `object_store`'s url
 (anything `object_store::parse_url_opts` takes; `file:///dir` for a mounted filesystem, which
 the node has sync each object and its directories before a PUT is answered), credentials in the
 options or the `AWS_*` variables. Every node of a cluster has the same. With no
-`object_store` nothing changes on any path. A Community node takes `object_store` and refuses
-`takeover_ms` and `destinations` by name: they are a cluster's.
+`object_store` nothing changes on any path. The one-node binary (`icecore-node-community`) takes `object_store` and refuses
+`takeover_ms` and `destinations` by name: they are a cluster's, and a cluster is `icecore-node`'s (Core).
 
 **Packs** (private:results/archive-packing.md, `private:crates/models/src/archive_pack.rs` is the model,
 written first; the archive's only objects). A pass puts one object a

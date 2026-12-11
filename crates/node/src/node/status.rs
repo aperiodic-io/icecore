@@ -80,6 +80,28 @@ impl LocalNode {
         self.commit_ranked(group, stream, cursor, 0).await
     }
 
+    /// Whether a commit under `group` leaves the tenant of `prefix` within `max` reader
+    /// groups (`Class::position_groups_max`, docs/MEMORY.md finding 11): the groups that hold a
+    /// position in a stream of the prefix, counted in this node's `__positions`, `group` among
+    /// them or fewer than `max`. Limitation: counted at every such commit, every position looked
+    /// at; and of what the node holds when it asks, so commits of new groups in flight together
+    /// (here or on another node) pass it together, as many over as are in flight.
+    pub fn groups_room(&self, prefix: &str, group: &str, max: u64) -> Result<()> {
+        let g = self.compact.lock();
+        let held: HashSet<&str> = (g.get(POSITIONS).into_iter())
+            .flat_map(|m| m.keys())
+            .filter_map(|k| std::str::from_utf8(k).ok()?.split_once('\0'))
+            .filter(|(_, s)| s.starts_with(prefix))
+            .map(|(g, _)| g)
+            .collect();
+        anyhow::ensure!(
+            held.contains(group) || (held.len() as u64) < max,
+            "the tenant holds {} of {max} reader groups: commit under one of them",
+            held.len()
+        );
+        Ok(())
+    }
+
     /// `commit_position` at the reader's `generation`: every node keeps the join of a group's
     /// commits of its highest generation (`join_positions`, the Resume model's rule A), so a
     /// commit behind the group's, a late or retried one, moves nothing, and a rewind (the next

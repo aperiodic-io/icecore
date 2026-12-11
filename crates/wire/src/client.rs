@@ -30,6 +30,9 @@ struct Link {
     srtt_us: std::sync::atomic::AtomicU64,
     /// Appends waiting for its next frame, and how many frames are unanswered (`append`).
     waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
+    /// Held from taking a frame's appends off `waiting` until the frame is on the connection's
+    /// way out: frames leave in the order their appends waited, whichever sender takes them.
+    sending: tokio::sync::Mutex<()>,
 }
 
 /// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
@@ -47,6 +50,7 @@ impl Link {
             down_until: Default::default(),
             srtt_us: Default::default(),
             waiting: Default::default(),
+            sending: Default::default(),
         })
     }
 
@@ -100,9 +104,22 @@ impl Link {
         window: usize,
         timeout: Duration,
     ) -> Result<Frame> {
+        self.queue(c, body, window, timeout).await
+    }
+
+    /// `append`, its batch in the next frame to the node from now, behind what waits already
+    /// (not when the answer is first polled): appends queued in an order leave in it.
+    fn queue(
+        self: &Arc<Self>,
+        c: &Arc<RpcClient>,
+        body: Bytes,
+        window: usize,
+        timeout: Duration,
+    ) -> futures::future::BoxFuture<'static, Result<Frame>> {
         if window == 0 {
             let t = crate::rpc::deadline(timeout, body.len());
-            return self.timed(c, Kind::Append, body, t).await;
+            let (link, c) = (self.clone(), c.clone());
+            return Box::pin(async move { link.timed(&c, Kind::Append, body, t).await });
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let start = {
@@ -116,13 +133,14 @@ impl Link {
             let (link, c) = (self.clone(), c.clone());
             tokio::spawn(async move { link.send_waiting(c, timeout).await });
         }
-        rx.await.context("the frame to the node was dropped")?
+        Box::pin(async move { rx.await.context("the frame to the node was dropped")? })
     }
 
     /// Sends the node what waits for it, a frame at a time, until nothing does: a frame of one
     /// as an `Append`.
     async fn send_waiting(&self, c: Arc<RpcClient>, timeout: Duration) {
         loop {
+            let order = self.sending.lock().await;
             let group: Vec<Waiting> = {
                 let mut g = self.waiting.lock();
                 if g.0.is_empty() {
@@ -151,7 +169,7 @@ impl Link {
                 }
             };
             let t = crate::rpc::deadline(timeout, body.len());
-            let answer = self.timed(&c, kind, body, t).await;
+            let answer = self.timed_in_order(&c, kind, body, t, order).await;
             // ack i is append i's, and an answer that is not one ack each fails them all (the
             // model's `ack_per_batch`): each is then retried on its own (`MeshClient::append`)
             let acks = match (kind, answer) {
@@ -186,6 +204,13 @@ impl Link {
     async fn ask(&self, c: &Arc<RpcClient>, kind: Kind, body: Bytes, t: Duration) -> Result<Frame> {
         let heard = c.heard();
         let r = c.raw(kind, body, t).await;
+        self.after(c, heard, &r);
+        r
+    }
+
+    /// A request on `c` failed with nothing heard on it since `heard` (or it closed): the node
+    /// is down for a while, and its connection let go.
+    fn after(&self, c: &Arc<RpcClient>, heard: u64, r: &Result<Frame>) {
         if r.is_err() && (c.is_closed() || c.heard() == heard) {
             let mut g = self.conn.lock();
             if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
@@ -193,7 +218,6 @@ impl Link {
                 *self.down_until.lock() = Some(crate::clock::now() + DOWN);
             }
         }
-        r
     }
 
     /// How long an append of `bytes` waits for this node before it is sent to the next one
@@ -216,6 +240,31 @@ impl Link {
     ) -> Result<Frame> {
         let sent = crate::clock::now();
         let r = self.ask(c, kind, body, t).await;
+        if r.is_ok() {
+            self.answered_in(crate::clock::now() - sent);
+        }
+        r
+    }
+
+    /// `timed`, its frame on the connection's way out before `order` (`sending`) is let go.
+    async fn timed_in_order(
+        &self,
+        c: &Arc<RpcClient>,
+        kind: Kind,
+        body: Bytes,
+        t: Duration,
+        order: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Frame> {
+        let (sent, heard) = (crate::clock::now(), c.heard());
+        let queued = tokio::time::timeout(t, c.enqueue(kind, body)).await;
+        drop(order);
+        let r = async {
+            let (id, rx) = queued.map_err(|_| anyhow::anyhow!("rpc timeout after {t:?}"))??;
+            let left = t.saturating_sub(crate::clock::now() - sent);
+            c.wait(id, rx, left, t).await
+        };
+        let r = r.await;
+        self.after(c, heard, &r);
         if r.is_ok() {
             self.answered_in(crate::clock::now() - sent);
         }
@@ -261,6 +310,23 @@ async fn attempt(
     let c = link.conn(&token, timeout, true).await?;
     let r = link.append(&c, body, window, timeout).await;
     Ok(r.and_then(RpcClient::answer))
+}
+
+/// An append's first attempt, sent (`MeshClient::start_append`): its node, and its answer.
+pub struct Started {
+    node: usize,
+    answer: tokio::task::JoinHandle<Attempt>,
+}
+
+/// What an attempt at one node gives: its answer, or why none came.
+type Attempt = std::result::Result<Result<Frame>, anyhow::Error>;
+
+/// An attempt in flight at node `i`, as `append_started` waits for them.
+async fn fly(
+    i: usize,
+    a: tokio::task::JoinHandle<Attempt>,
+) -> (usize, std::result::Result<Attempt, tokio::task::JoinError>) {
+    (i, a.await)
 }
 
 pub struct MeshClient {
@@ -507,6 +573,61 @@ impl MeshClient {
     /// twin at a node that does not hold the stream is passed on to the slow ones it was sent
     /// for), and failed over to the client's other nodes once none of `nodes` is in flight.
     pub async fn append_to(&self, nodes: &[usize], batch: &Bytes, copies: u8) -> Result<Receipt> {
+        self.append_started(nodes, batch, copies, None).await
+    }
+
+    /// `append_to`'s first attempt, at `nodes[0]`, queued in that node's next frame before this
+    /// returns (`Link::queue`): a writer that starts its batches in sequence sends them in it,
+    /// whatever runs the tasks that wait for them. `append_started` goes on from it. None: the
+    /// node is marked down, or no connection to it opened (`append_started` tries the next).
+    pub async fn start_append(
+        &self,
+        nodes: &[usize],
+        batch: &Bytes,
+        copies: u8,
+    ) -> Option<Started> {
+        let &i = nodes.first()?;
+        let link = self.links.read().get(i)?.clone();
+        if link.passed_over() {
+            return None;
+        }
+        let c = link.conn(&self.token, self.rpc_timeout, true).await.ok()?;
+        Some(self.started(i, &link, &c, batch, copies))
+    }
+
+    /// `start_append` on the connection its node has open, without waiting: None if there is
+    /// none (`append_started` sends it then). A batch let go where nothing may wait (a held one,
+    /// `Producer`'s `launch`) is queued so, in its place.
+    pub fn try_start_append(&self, nodes: &[usize], batch: &Bytes, copies: u8) -> Option<Started> {
+        let &i = nodes.first()?;
+        let link = self.links.read().get(i)?.clone();
+        let c = (!link.passed_over()).then(|| link.conn.lock().clone())??;
+        (!c.is_closed()).then(|| self.started(i, &link, &c, batch, copies))
+    }
+
+    fn started(
+        &self,
+        i: usize,
+        link: &Arc<Link>,
+        c: &Arc<RpcClient>,
+        batch: &Bytes,
+        copies: u8,
+    ) -> Started {
+        let body = encode_append(copies, batch);
+        let answer = link.queue(c, body, self.append_window, self.rpc_timeout);
+        let answer =
+            tokio::spawn(async move { Attempt::Ok(answer.await.and_then(RpcClient::answer)) });
+        Started { node: i, answer }
+    }
+
+    /// `append_to`, its first attempt `first` (`start_append`) already sent.
+    pub async fn append_started(
+        &self,
+        nodes: &[usize],
+        batch: &Bytes,
+        copies: u8,
+        first: Option<Started>,
+    ) -> Result<Receipt> {
         let n = self.node_count();
         let rest = (0..n).filter(|i| !nodes.contains(i));
         let order: Vec<usize> = nodes.iter().copied().chain(rest).collect();
@@ -526,6 +647,14 @@ impl MeshClient {
         // the attempts in flight, each at its node, and when the newest one is hedged
         let (mut flying, mut busy) = (futures::stream::FuturesUnordered::new(), vec![]);
         let mut hedge = None;
+        // (sent already: in flight at its node, hedged as any first attempt)
+        if let Some(Started { node, answer }) = first {
+            let link = self.links.read()[node].clone();
+            hedge = Some(crate::clock::now() + link.hedge(self.hedge_after, body.len()));
+            (attempts, next) = (1, 1);
+            flying.push(fly(node, answer));
+            busy.push(node);
+        }
         loop {
             let now = crate::clock::now();
             let stop = refused.is_some() || old.is_some();
@@ -553,8 +682,7 @@ impl MeshClient {
                     hedge = Some(now + link.hedge(self.hedge_after, body.len()));
                     let (token, t, w) = (self.token.clone(), self.rpc_timeout, self.append_window);
                     let a = attempt(link, token, t, body.clone(), w);
-                    let a = tokio::spawn(a);
-                    flying.push(async move { (i, a.await) });
+                    flying.push(fly(i, tokio::spawn(a)));
                     busy.push(i);
                     break;
                 }
@@ -2149,6 +2277,134 @@ mod model_append_many {
             assert!(Ack::decode(ack.body).unwrap().is_success());
             assert_eq!(seen.lock().len(), 1);
         });
+    }
+
+    /// A node that answers a hello and nothing else: the appends it was sent (each frame's, in
+    /// order), and a switch that closes its connections.
+    async fn silent() -> (Addr, Seen, Arc<AtomicBool>) {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let (seen, close): (Seen, _) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+        let (frames, closing) = (seen.clone(), close.clone());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (frames, closing) = (frames.clone(), closing.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    loop {
+                        let f = tokio::select! {
+                            f = crate::rpc::read_frame(&mut c, &mut buf) => f,
+                            () = async {
+                                while !closing.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            } => return,
+                        };
+                        let Ok(Some(f)) = f else { return };
+                        match f.kind {
+                            Kind::Hello => {
+                                let mut out = bytes::BytesMut::new();
+                                let p = Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes());
+                                Frame::new(Kind::Ack, f.req_id, p).encode_into(&mut out);
+                                c.write_all(&out).await.unwrap();
+                            }
+                            Kind::Append => frames.lock().push((f.kind, vec![f.body])),
+                            _ => frames
+                                .lock()
+                                .push((f.kind, decode_append_many(f.body).unwrap())),
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen, close)
+    }
+
+    /// The batches a node was sent, in order.
+    fn sent(seen: &Seen) -> Vec<Bytes> {
+        (seen.lock().iter())
+            .flat_map(|(_, parts)| parts.iter().map(|p| decode_append(p.clone()).unwrap().1))
+            .collect()
+    }
+
+    async fn until(why: &str, what: impl Fn() -> bool) {
+        let wait = async {
+            while !what() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect(why);
+    }
+
+    /// Why: a writer's batches leave in the order it starts them only if each is queued by then
+    /// (`start_append`), whatever runs the tasks that wait for them; and a batch let go where
+    /// nothing may wait (`try_start_append`, a held one) is queued in its place, or not at all:
+    /// never on a node passed over or a connection that closed, where it would wait for nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_started_append_is_queued_in_its_place_before_anything_waits_for_it() {
+        let (addr, seen, close) = silent().await;
+        let client = MeshClient::new(vec![addr], String::new()).unwrap();
+        let (a, b, c) = (batch(1), batch(2), batch(3));
+        assert!(
+            client.try_start_append(&[0], &a, 1).is_none(),
+            "no connection yet"
+        );
+        let first = client.start_append(&[0], &a, 1).await.expect("queued");
+        until("the first sent", || sent(&seen) == [a.clone()]).await;
+        let then = client
+            .try_start_append(&[0], &b, 1)
+            .expect("queued on the open connection");
+        until("the second sent", || sent(&seen) == [a.clone(), b.clone()]).await;
+        let link = client.links.read()[0].clone();
+        *link.down_until.lock() = Some(crate::clock::now() + Duration::from_secs(60));
+        assert!(
+            client.try_start_append(&[0], &c, 1).is_none(),
+            "a node passed over"
+        );
+        *link.down_until.lock() = None;
+        let conn = link.conn.lock().clone().expect("its connection");
+        close.store(true, Ordering::Relaxed);
+        until("closed", || conn.is_closed()).await;
+        // (as the link holds it until a request on it fails)
+        (*link.conn.lock(), *link.down_until.lock()) = (Some(conn), None);
+        assert!(
+            client.try_start_append(&[0], &c, 1).is_none(),
+            "a closed connection"
+        );
+        assert_eq!(sent(&seen), [a, b]);
+        drop((first, then));
+    }
+
+    /// Why: an attempt already sent (`start_append`) is hedged as any first attempt: sent to the
+    /// next of its nodes only once its node has not answered within the hedge delay, not at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_started_append_is_sent_to_the_next_node_only_after_the_hedge_delay() {
+        let (quiet, _, _) = silent().await;
+        let open = Arc::new(AtomicBool::new(true));
+        let (answers, seen, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
+        let mut client = MeshClient::new(vec![quiet, answers], String::new()).unwrap();
+        Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_millis(300);
+        let b = batch(7);
+        let first = client
+            .start_append(&[0, 1], &b, 1)
+            .await
+            .expect("queued at node 0");
+        let t = crate::clock::now();
+        let r = client
+            .append_started(&[0, 1], &b, 1, Some(first))
+            .await
+            .unwrap();
+        assert_eq!(r.node, 1);
+        assert!(
+            crate::clock::now() - t >= Duration::from_millis(250),
+            "hedged at once"
+        );
+        assert_eq!(sent(&seen), [b]);
     }
 
     fn batch(i: usize) -> Bytes {

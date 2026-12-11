@@ -40,6 +40,56 @@ fn a_config_without_a_dedup_window_stores_a_keyed_duplicate() {
     });
 }
 
+/// Why: ack means durable covers the node's database as well as its log. redb latches a failed
+/// fsync (every later commit and read of the file fails), so a node that went on would
+/// acknowledge writes it can never checkpoint, drop no segment again, and fail its dormant
+/// streams' reads. A failed commit of streams.redb fences the node as a failed fsync of its log
+/// does: nothing is acknowledged after, and it exits (70) to restart and recover from its log.
+#[test]
+fn a_failed_commit_of_the_streams_database_fences_the_node() {
+    let d = tempfile::tempdir().unwrap();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = crate::summary::Db::open_failing(&d.path().join("streams.redb"), fail.clone());
+    let log = LogId {
+        stream: "s".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let b = |seq| Batch::encode(&log, seq, &[(seq, &b"x"[..])]).unwrap();
+    rt().block_on(async {
+        let node = Node::open(config(d.path())).await.unwrap();
+        assert!(node.append(1, b(0)).await.is_success());
+        fail.store(true, std::sync::atomic::Ordering::Release);
+        assert!(node.checkpoint().await.is_err(), "the commit's fsync fails");
+        assert!(node.is_fatal(), "the node is fenced");
+        assert!(
+            !node.append(1, b(1)).await.is_success(),
+            "nothing acknowledged after"
+        );
+    });
+    drop(db);
+}
+
+/// Why: redb latches any failed I/O of the file, a read's too, and the next write of it then
+/// fails at its start: that fences the node as a failed commit does, whatever failed first.
+#[test]
+fn a_write_of_the_streams_database_after_a_failed_one_fences_the_node() {
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    let d = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let db = crate::summary::Db::open_failing(&d.path().join("streams.redb"), fail.clone());
+    fail.store(true, Release);
+    assert!(db.set_adopted().is_err(), "the fsync fails, and latches");
+    fail.store(false, Release);
+    let fatal = Arc::new(AtomicBool::new(false));
+    db.fence_with(fatal.clone());
+    assert!(
+        db.set_placement(b"[]").is_err(),
+        "the next write fails at its start"
+    );
+    assert!(fatal.load(Acquire), "and fences the node");
+}
+
 /// Why: a node shut down for a restart in the process is still held by its listeners'
 /// tasks: `shutdown` frees its log's directory and its port whoever holds it (`stop`, then
 /// `Wal::close`), and it takes no write after.

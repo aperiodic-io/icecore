@@ -530,6 +530,24 @@ class Journals(unittest.TestCase):
         self.assertEqual(ran, list("abcde"))
         self.assertEqual(s.owned[-1]["Icecore-Expect-Seq"], "7")
 
+    def test_only_a_well_formed_entry_is_replayed(self):
+        # Why: an owned stream also holds events that are no journal's. `{"step":"ship"}`
+        # alone skipped a tool call, and `{"step":[],...}` raised on opening (audit
+        # 2026-12-10, finding 2). The shape is clients/fixtures/journal.json, shared with
+        # the TypeScript SDK: a string step and a result that is present, null included.
+        with open(os.path.join(os.path.dirname(__file__), "../../fixtures/journal.json")) as f:
+            fixture = json.load(f)
+        for case in fixture["cases"]:
+            with self.subTest(case["name"]):
+                _, c = self.door()
+                c.append("acme/agent", case["event"])
+                ran = []
+                got = c.journal("acme/agent").step(fixture["id"], lambda: ran.append(1) or "ran")
+                if "replays" in case:
+                    self.assertEqual((got, ran), (case["replays"], []))
+                else:
+                    self.assertEqual((got, ran), ("ran", [1]))
+
     def test_a_zombie_replica_is_fenced_at_its_next_step_and_each_step_is_recorded_once(self):
         # Why: the zombie-agent problem. A replica a newer claim superseded may run a tool
         # call, but its result is refused (Fenced) and never recorded; the live replica runs

@@ -238,9 +238,9 @@ impl LocalNode {
         kind: &mut usize,
     ) -> Result<(Frame, Option<OwnedSemaphorePermit>)> {
         let id = f.req_id;
-        let enterprise = self.enterprise;
+        let cluster = self.cluster;
         if f.kind != Kind::Control {
-            edition_serves(f.kind, None, enterprise)?;
+            edition_serves(f.kind, None, cluster)?;
             // an ack: a line, whatever was sent
             return Ok((self.serve_write(f, ident).await?, None));
         }
@@ -263,7 +263,7 @@ impl LocalNode {
             (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
             _ => self.allow(ident, need(&c))?,
         }
-        edition_serves(Kind::Control, Some(&c), enterprise)?;
+        edition_serves(Kind::Control, Some(&c), cluster)?;
         // a stream this node does not hold: one of its nodes answers, and the answer takes
         // its room here as one built here would. An owner's fetch of an owner log asks what
         // this node holds, and is answered here (`serve_control`: another node's answer would
@@ -656,45 +656,56 @@ impl LocalNode {
             // (an owner log is read as far as its owner said, by one look: `owner_ends`)
             let end = self.owner_ends(stream);
             // (with when this node logged each, its record's time: 0 for a pack's)
-            let untimed = |bs: Vec<Bytes>| bs.into_iter().map(|b| (b, 0)).collect::<Vec<_>>();
-            let mut batches = match self.read_cursor_cold(stream, &cursor, max).await? {
-                Some((.., cold)) => untimed(cold),
-                None => {
-                    (self.store.read_logs_timed(stream, &cursor, max, None, &end))
-                        .map_err(anyhow::Error::msg)?
-                        .0
+            let cold = self.read_cursor_cold(stream, &cursor, max).await?;
+            // read, kept and encoded off the runtime: a reader far behind reads its backlog
+            // from absorbed segments, and copies it into its answer, a megabyte a time, on a
+            // thread of its own, not on the one that serves the live feeds and the appends
+            // (a reader catching up took 15% of a node's runtime thread)
+            let (store, s, times) = (self.store.clone(), stream.clone(), *times);
+            let (n, read, (kind, body)) = blocking(move || -> Result<_> {
+                let batches = match cold {
+                    Some((.., cold)) => cold.into_iter().map(|b| (b, 0)).collect(),
+                    None => {
+                        let read = store.read_logs_timed(&s, &cursor, max, None, &end);
+                        read.map_err(anyhow::Error::msg)?.0
+                    }
+                };
+                // (the reader's cursor is its own, moved by what it is sent: one held back is
+                // asked for again until it is read)
+                let (mut out, mut ts) = (BytesMut::new(), vec![]);
+                for (b, t) in batches.iter().filter(|(b, _)| Self::is_readable(b, &end)) {
+                    out.put_u32_le(b.len() as u32);
+                    out.put_slice(b);
+                    ts.push(*t);
                 }
-            };
-            let mut out = BytesMut::new();
-            // (the reader's cursor is its own, moved by what it is sent: one held back is
-            // asked for again until it is read)
-            batches.retain(|(b, _)| Self::is_readable(b, &end));
+                let read = out.len();
+                // (a reader that asked: when this node took each, its dedup window's time)
+                Ok(match times {
+                    true => (
+                        ts.len(),
+                        read,
+                        (Kind::TimedBatches, encode_timed_batches(&ts, &out)),
+                    ),
+                    false => (ts.len(), read, (Kind::Batches, out.freeze())),
+                })
+            })
+            .await??;
             // a node new to the stream may lack what its earlier nodes acknowledged: its
             // "nothing more" counts toward no reader's end (Placement rule `gained_unheard`:
             // crates/models/src/mesh_b.rs, MC_move_end_heard)
             // (and one that started looks first, `restart_looks`)
-            if batches.is_empty()
+            if n == 0
                 && let Some(x) = self.ext()
             {
                 x.look().await;
             }
             ensure!(
-                !batches.is_empty() || !self.ext().is_some_and(|x| x.unsettled(stream)),
+                n > 0 || !self.ext().is_some_and(|x| x.unsettled(stream)),
                 "this node says nothing more of stream {stream:?}: it is new to it since it last \
                  settled, or has heard no peer since it started"
             );
-            for (b, _) in &batches {
-                out.put_u32_le(b.len() as u32);
-                out.put_slice(b);
-            }
-            self.count(stream, |c| c.read_bytes += out.len() as u64);
-            // (a reader that asked: when this node took each, its dedup window's time)
-            if *times {
-                let ts: Vec<u64> = batches.iter().map(|x| x.1).collect();
-                let body = encode_timed_batches(&ts, &out);
-                return Ok(Frame::new(Kind::TimedBatches, id, body));
-            }
-            return Ok(Frame::new(Kind::Batches, id, out.freeze()));
+            self.count(stream, |c| c.read_bytes += read as u64);
+            return Ok(Frame::new(kind, id, body));
         }
         let read = match &c {
             Control::Read { stream, .. } => Some(stream.clone()),
@@ -870,6 +881,13 @@ impl LocalNode {
                     };
                     names_its_writers(&stream, &cursor, &has)?;
                 }
+                // a tenant's reader groups, at most its class's (`Class::position_groups_max`)
+                if let Ident::Key(k) = &ident
+                    && let Some(s) = self.ext().and_then(|x| x.scope(k))
+                    && let Some(max) = s.class.position_groups_max
+                {
+                    self.groups_room(&s.prefix, &group, max)?;
+                }
                 self.commit_ranked(
                     &group,
                     &stream,
@@ -926,6 +944,20 @@ impl LocalNode {
                     };
                     o.3 < end(&log)
                 };
+                // an answer past one frame is never read (its client refuses the frame): said
+                // so, before it is built
+                let json = |m: &Compact| {
+                    (m.iter().filter(|(_, (o, _, _))| readable(o)))
+                        .map(|(k, (o, _, p))| latest_bytes(k, p, &o.1))
+                        .sum::<u64>()
+                };
+                let big = (self.compact.lock().get(&stream)).map_or(0, json);
+                anyhow::ensure!(
+                    big <= MAX_FRAME_BYTES as u64,
+                    "the newest values of {stream:?} are too large for Latest (about {big} \
+                     bytes of answer, past a frame's {MAX_FRAME_BYTES}): read the stream from a \
+                     consumer"
+                );
                 let (entries, order) =
                     (self.compact.lock().get(&stream)).map_or_else(Default::default, |m| {
                         m.iter()
@@ -942,6 +974,13 @@ impl LocalNode {
             }
         })
     }
+}
+
+/// At least the JSON one entry of a `Latest` answer takes, and not much more: up to 4 bytes a
+/// key or value byte (`255,`), an order's three numbers and the entry's brackets (96), and its
+/// writer's name.
+pub(super) fn latest_bytes(k: &[u8], p: &[u8], writer: &str) -> u64 {
+    4 * (k.len() + p.len()) as u64 + 96 + writer.len() as u64
 }
 
 /// Whether a read's answer holds no batch (`Kind::Batches` empty, or `Kind::TimedBatches` of

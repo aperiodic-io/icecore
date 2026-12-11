@@ -2,9 +2,9 @@
 
 An audit of every structure and allocation in a node whose size depends on what clients, peers,
 files on disk or the operator's config give it: what bounds it, and what happens at the bound.
-It was made by reading the code (`crates/node/src`, `private:crates/cluster/src`, `crates/storage/src`), not the docs, and
+It was made by reading the code (`crates/node/src`, `crates/cluster/src`, `crates/storage/src`), not the docs, and
 each row that says "unbounded" or "weak" was then driven by a scenario of the memory suite
-(`private:crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
+(`crates/cluster/tests/acceptance/features/memory.feature`, "The suite" below), which runs real
 `icecore-node` processes under a cgroup limit.
 
 How to read the last column:
@@ -48,7 +48,7 @@ How to read the last column:
 | Live feeds | `MAX_FEEDS_PER_CONN` (1,024) a connection | the constant | **refused** (`Kind::Error`) |
 | A live feed's read ahead (`many_feed`: a `tail` of ~1 MiB plus a batch; `cursor_feed`: a chunk) | before: every feed held one, whether its connection was read or not (1 GiB a connection). Now: read only once the connection has room for it | `CONN_OUT_BYTES` a connection | **waits** (finding 3) |
 | A live feed's `next` (the sequence due per log) | the logs of its streams (there is no feed of every stream: refused since `PEER_PROTOCOL` 6) | nothing | **weak**: per member, its stream's logs |
-| A live feed's `held` (batches that landed before their predecessor) | batches past a gap in a writer log, until the gap is filled. Before: the batches, whole, in every feed of the stream. Now: their sequences (16 B each); the batches are read from the log as they are sent | nothing | **weak**: 16 B a batch past a gap, per feed (finding 9) |
+| A live feed's `held` (batches that landed before their predecessor) | batches past a gap in a writer log, until the gap is filled. Before: the batches, whole, in every feed of the stream. Now: their sequences (16 B each); the batches are read from the log as they are sent | `max_held_batches_per_feed` (65,536) | **bounded**: 16 B a batch past a gap, per feed of several streams, up to the cap; past it the feed ends (finding 9) |
 | A live feed's task after its connection closed | feeds of streams that get no more batches: the task ends when it next has something to send | nothing | **unbounded** in closed connections' idle feeds (a task and its `next` each). an earlier change ends them with the connection (`feeding`) |
 | An append's remaining copies after its ack (`append_timed`'s task) | appends acknowledged at `copies` while a peer is slow, each held for its peer deadline (`rpc_timeout_ms` and its bytes at 4 MB/s, `rpc::deadline`) | `inflight_bytes` (`Node::tail`). Before: time, not bytes, so a batch's bytes held grew as its size squared | **waits**: with no room, an append is acknowledged once its copies end, as without the early ack |
 | A peer's link (`RpcClient`: 4,096 frames queued, `pending`) | replicates in flight to it | the requests in flight | waits |
@@ -61,13 +61,13 @@ How to read the last column:
 | Structure | Grows with | Bound | At the bound |
 |---|---|---|---|
 | Dedup ids (`dedup::Streams`) | ids per stream within the window, and streams with any (~200 B a stream with one id) | `dedup_max_entries` per stream (8,000,000: ~224 MB for one stream); `dedup_max_total_entries` across them (the memory plan's eighth of the limit, or 32,000,000 without one); `dedup_window_ms` (unset by default: dedup off, no ids) | the stream's window shortens (oldest quarter dropped); past the total, every stream's (`Streams::capped`), and once only the current second's are left the largest streams' indexes go whole, down to three quarters of the total: the total holds after every batch, and dedup ids are best effort within that second (`icecore_dedup_capped_ids_total{dropped="second"}`, a warning a minute). Before: the current second's were kept whatever the total, and a release node took 3.5 to 4.9 million ids past a total of 1.2 million (features/memory.feature, "Dedup ids on many streams"). One stream's own cap is still soft within a second, under the total. Before: **unbounded** across streams (streams × ids within the window): 4,000 streams of 2,000 ids took a node past 256 MiB |
-| Compacted streams (`Node::compact`): every key's newest value, in RAM | keys × value size of each stream the config names `compacted` | nothing (a class cannot be compacted: only named streams) | **unbounded** in keys: an operator's choice per stream. A value pins the batch it came in (up to 32 MiB decompressed). The snapshot is encoded whole, in RAM, every retention pass (twice the map, transient). `Control::Latest` answers with all of it in one frame (finding 10) |
-| Reader positions (`__positions`, a compacted stream) | (group, stream) pairs; each at most `MAX_POSITION_BYTES` (1 MiB) | a stream's age limit expires its positions; none without one | **unbounded** in groups: a token that may only read can commit under any group name (finding 11) |
+| Compacted streams (`Node::compact`): every key's newest value, in RAM | keys × value size of each stream the config names `compacted` | `compacted_stream_bytes_max` (64 MiB) | **bounded** in keys and values: an operator's choice per node, for each compacted stream (finding 10). A value pins the batch it came in (up to 32 MiB decompressed). The snapshot is encoded whole, in RAM, every retention pass (twice the map, transient). `Control::Latest` answers with all of it in one frame, or past one frame says to read the stream from a consumer (finding 10) |
+| Reader positions (`__positions`, a compacted stream) | (group, stream) pairs; each at most `MAX_POSITION_BYTES` (1 MiB) | a stream's age limit expires its positions; none without one | **unbounded** in groups for the cluster's tokens; for a tenant's keys, at most its class's `position_groups_max` when set, up to those in flight on other nodes (finding 11) |
 | Metrics (`trimmed`, `forced`, `traffic`) | the config's stream keys and tokens | the config | bounded |
 | `/metrics` text | positions on streams no class covers | nothing | one series per group and stream |
 | Repair as the follower | a page of frontiers, then `FetchLog` 4 MiB (plus a batch) at a time | the page | what it stores is the first table's rows |
 | The Core uploader (`object_store`, `tier::Uploader`): the logs appended to since its last pass (`Dirty`: ~100 B a log, its name and two numbers), the streams deleted since (one name each), the packs compaction put again until `compact_grace_ms` passes (a path each). What the store holds of each log, its chunks and its packs, is the `REMOTE` table in `streams.redb`, not a map in RAM (O5) | logs appended to within a pass's interval (`interval_ms`, 5 s), and while the store does not answer, every log appended to since it last did | nothing | **unbounded** while the store is away (a log once, however many batches): as the archive's own `dirty`. A pass holds its pending packs (`PACK_BYTES`, 8 MiB a scope), and a compaction or a look at everything holds the indexes of the packs it judges, transient: the packs of the logs it marked, or every pack of the store at the look (hourly, and at the first pass after a start) |
-| The Enterprise archive (`object_store` in a cluster, `archive::Dest`, U5): per destination the heartbeats seen (a node each), the parts of the control plane's state last put, per log looked at since the start where nothing below is unaccounted for (`since`, ~100 B a log), the dedup ids of streams with a window (`Ids`, the row above's bound), the scopes of nodes gone at the last look (a name each), the packs compaction put again until `compact_grace_ms` (a path each), and the tier logs another node puts that `REMOTE` does not reach yet (`tier`, a log each). What the store holds of each log, its chunks and packs, is `REMOTE` and `PACK_NAMES`, as the row above: no map of every chunk or pack index between passes (O5; before U5 `Pass::logs` and `Pass::packs` held every chunk of the destination) | logs this node looked at since it started (`since`); logs appended to within a pass and unconfirmed (`tier`) | nothing (`since`: the node's logs) | `since` grows with the node's logs; a look at everything holds every pack's index of the destination, transient (hourly, at a start and at each takeover); a pass its pending packs (`PACK_BYTES`) and the indexes of the packs a tomb marked, transient. 50k quiet streams: `private:crates/cluster/src/node/tests.rs`, `model_archive::model_tiered::quiet_streams` (release, one node, 50k streams, a batch each a round: 443 packs a round in 1.6-2.1 s, RSS 106 MB to 284 MB over 3 rounds, the node's own stores growing with 33 MB of chunks; a quiet pass then puts 0 packs and RSS moves 4 KiB) |
+| The Enterprise archive (`object_store` in a cluster, `archive::Dest`, U5): per destination the heartbeats seen (a node each), the parts of the control plane's state last put, per log looked at since the start where nothing below is unaccounted for (`since`, ~100 B a log), the dedup ids of streams with a window (`Ids`, the row above's bound), the scopes of nodes gone at the last look (a name each), the packs compaction put again until `compact_grace_ms` (a path each), and the tier logs another node puts that `REMOTE` does not reach yet (`tier`, a log each). What the store holds of each log, its chunks and packs, is `REMOTE` and `PACK_NAMES`, as the row above: no map of every chunk or pack index between passes (O5; before U5 `Pass::logs` and `Pass::packs` held every chunk of the destination) | logs this node looked at since it started (`since`); logs appended to within a pass and unconfirmed (`tier`) | nothing (`since`: the node's logs) | `since` grows with the node's logs; a look at everything holds every pack's index of the destination, transient (hourly, at a start and at each takeover); a pass its pending packs (`PACK_BYTES`) and the indexes of the packs a tomb marked, transient. 50k quiet streams: `crates/cluster/src/node/tests.rs`, `model_archive::model_tiered::quiet_streams` (release, one node, 50k streams, a batch each a round: 443 packs a round in 1.6-2.1 s, RSS 106 MB to 284 MB over 3 rounds, the node's own stores growing with 33 MB of chunks; a quiet pass then puts 0 packs and RSS moves 4 KiB) |
 
 ### Storage (`crates/storage`, `summary.rs`)
 
@@ -161,9 +161,26 @@ Each was reproduced by a scenario before it was fixed; "The suite" has the numbe
    writers append through (`features/writer-logs.feature`).
 9. **A gap in a writer log** made every live feed of its stream hold what followed, whole:
    8 writers that wrote 240 MB behind gaps and 4 feeds took a node to 987 MiB. *Fixed*: a feed
-   holds the sequences and reads the batches from the log as it sends them.
+   holds the sequences and reads the batches from the log as it sends them. *Bounded*: a feed
+   of several streams holds at most `max_held_batches_per_feed` (default 65,536, 1 MiB of
+   sequences); past it the feed ends, saying why, and the node logs it (a feed of one stream
+   reads each log in sequence from the store and holds none).
 10. **A compacted stream's keys** are all in RAM, by design; its snapshot and `Latest` double it.
-11. **Reader groups** are unbounded for streams without an age limit.
+    *Bounded* by `compacted_stream_bytes_max` (default 64 MiB of keys and values: about
+    140 MiB a stream at its peak, the map with about 100 B more a key and the snapshot's 64 MiB
+    beside it in a pass): a client's put that would grow the map past it is refused (`Rejected`,
+    logged); a put that does not grow it, a retry, a peer's copy and repair never are, so a map
+    already past it still serves and only shrinks or holds. `Latest` past one frame (about
+    4 MiB of keys and values, JSON) says to read the stream from a consumer, before it builds an
+    answer (`features/compacted-cap.feature`). A value pins the batch it came in, which the cap
+    does not count.
+11. **Reader groups** are unbounded for streams without an age limit. *Bounded for tenants*
+    (Enterprise, `tenants`): a tenant's class may set `position_groups_max`, the reader groups its
+    keys commit under across its streams; a node refuses a commit of a tenant's key that would
+    start one more, saying so, and its groups commit on. Each node counts its own positions,
+    so commits of new groups in flight together on different nodes can pass the quota by as
+    many as are in flight. None by default (no limit), as a tenant's other quotas; the cluster's
+    own tokens are not held to it (`features/control.feature`).
 12. **A damaged index entry** can ask `Reader::read` for 4 GiB.
 
 13. **A first frame could be any frame.** Before its hello a connection could send (and the
@@ -224,7 +241,7 @@ the node survives, and listed in the pull request with what a fix would be.
 
 ## The suite
 
-`private:crates/cluster/tests/acceptance/features/memory.feature` (steps in `tests/acceptance/memory.rs`).
+`crates/cluster/tests/acceptance/features/memory.feature` (steps in `tests/acceptance/memory.rs`).
 Each scenario starts real `icecore-node` processes in a memory cgroup of their own (v2
 `memory.max`, or v1 `memory.limit_in_bytes`; no swap), so a node that outgrows its limit is
 killed by the kernel, and ends with one check: no node was killed or exited, every node still
@@ -234,7 +251,8 @@ counts the page cache too, the bound is the process's own memory.
 
 - Every pull request runs the scenarios not tagged `@stress` (about 30 s; without root there is no
   cgroup, and they check the peak alone).
-- `nightly.yml` runs all of them as root, release build, with `ICECORE_MEMORY_CGROUP=require`.
+- `nightly.yml`, dispatched by hand, runs all of them as root, release build, with
+  `ICECORE_MEMORY_CGROUP=require`.
 
 Run on a 4-vCPU, 15 GiB VM (Linux 6.18, cgroup v1 memory controller, release build), limit
 enforced in every row. "Before" is the same scenario (or the smaller one named) on the node

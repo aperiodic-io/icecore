@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/storage", "crates/wire", "crates/node", "crates/gateway", "clients/codec", "clients/rust"]
+members = ["crates/storage", "crates/wire", "crates/cluster", "crates/node", "crates/gateway", "clients/codec", "clients/rust"]
 exclude = ["fuzz"]
 
 # Every member opts in (`[lints] workspace = true`). `unsafe_code` is denied here, and forbidden

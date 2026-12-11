@@ -59,7 +59,13 @@ function refusal(status, said) {
   if (said.len !== undefined) e.len = said.len;
   return e;
 }
-const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** Sleeps `ms`, or until `signal` aborts. */
+const sleep = (ms, signal) =>
+  new Promise((ok) => {
+    const done = () => (clearTimeout(timer), signal?.removeEventListener('abort', done), ok());
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 /** The connections a request goes on, past its retries, that the service closed in the pool
  *  (Node's `fetch` keeps a few per host: more than that is a service closing every one). */
 const CLOSED = 32;
@@ -489,7 +495,7 @@ export class Icecore {
        *  with its `seq`, and the sequence number the next event takes: the log as the gateway's
        *  owner holds it, up to what is acknowledged, no superseded owner's events. */
       read: async ({ from = 0, maxBytes } = {}) => {
-        const q = new URLSearchParams({ from, ...(maxBytes && { max_bytes: maxBytes }) });
+        const q = new URLSearchParams({ from, ...(maxBytes !== undefined && { max_bytes: maxBytes }) });
         const headers = { ...this.#headers, 'icecore-owner-epoch': String(epoch) };
         const p = await this.#ask('GET', `${at}?${q}`, undefined, (status) => [0, 429, 502, 503].includes(status), headers);
         return { events: p.events.map(event), next_seq: p.next_seq };
@@ -527,7 +533,9 @@ export class Icecore {
           } catch {
             continue; // (not a journal's entry)
           }
-          if (entry?.step !== undefined && !recorded.has(entry.step)) recorded.set(entry.step, entry.result);
+          // (an entry: a string step and a result that is present, null too:
+          // clients/fixtures/journal.json)
+          if (typeof entry?.step === 'string' && 'result' in entry && !recorded.has(entry.step)) recorded.set(entry.step, entry.result);
         }
         owner.nextSeq = page.next_seq;
         if (!page.events.length || from >= page.next_seq) return;
@@ -536,7 +544,8 @@ export class Icecore {
     await replay();
     const step = async (id, fn) => {
       if (recorded.has(id)) return recorded.get(id);
-      const result = await fn();
+      // (JSON drops an undefined result, and an entry without one is not replayed: null)
+      const result = (await fn()) ?? null;
       const body = JSON.stringify({ step: id, result });
       try {
         await owner.append(body, { expectSeq: owner.nextSeq });
@@ -567,7 +576,7 @@ export class Icecore {
    *  them. No events: the stream ends here, for now. `fromTimeUs` (in place of `cursor`):
    *  from the first event the service stored at or after that time, microseconds since 1970. */
   async read(stream, { cursor = '', fromTimeUs, maxBytes } = {}) {
-    const q = new URLSearchParams({ cursor, ...at(fromTimeUs), ...(maxBytes && { max_bytes: maxBytes }) });
+    const q = new URLSearchParams({ cursor, ...at(fromTimeUs), ...(maxBytes !== undefined && { max_bytes: maxBytes }) });
     return page(await this.#idempotent('GET', `${path(stream)}/events?${q}`));
   }
 
@@ -617,7 +626,7 @@ export class Icecore {
         clearTimeout(timer);
         idle.abort();
       }
-      if (!signal?.aborted) await sleep(this.#backoffMs * 2 ** Math.min(tries, 6));
+      if (!signal?.aborted) await sleep(this.#backoffMs * 2 ** Math.min(tries, 6), signal);
     }
   }
 

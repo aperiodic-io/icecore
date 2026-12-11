@@ -137,6 +137,12 @@ pub struct Class {
     /// sets none is the format before it (`control::VERSION`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_retention_ms: Option<u64>,
+    /// The reader groups the tenant may commit positions under, across its streams: a node
+    /// takes no commit of its key that would start one more (`LocalNode::groups_room`). Left
+    /// out of the bytes when None, so a state that sets none is the format before it
+    /// (`control::VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_groups_max: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

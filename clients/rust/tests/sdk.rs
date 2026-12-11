@@ -4,7 +4,7 @@
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use icecore_client::testkit::{Cluster, NeedsEnterprise, Options};
+use icecore_client::testkit::{Cluster, OneNodeOnly, Options};
 use icecore_client::{Client, Event, Start};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -40,12 +40,12 @@ async fn any_cluster() -> Cluster {
 
 /// A test of what several nodes do, on the Community node: skipped, in a line CI's Community
 /// job counts (libtest has no skip; `--nocapture` shows it).
-fn skipped(refused: &NeedsEnterprise) {
-    eprintln!("skipped (needs the Enterprise edition): {refused}");
+fn skipped(refused: &OneNodeOnly) {
+    eprintln!("skipped (this binary runs one node): {refused}");
 }
 
 /// `cluster_of`, or the Community node's refusal of it; any other failure fails the test.
-async fn try_cluster(n: usize, up: &[u32]) -> Result<Cluster, NeedsEnterprise> {
+async fn try_cluster(n: usize, up: &[u32]) -> Result<Cluster, OneNodeOnly> {
     let mut o = Options::nodes(n)
         .up(&up.iter().map(|&i| i as usize).collect::<Vec<_>>())
         .set("rpc_timeout_ms", json!(300))
@@ -60,7 +60,7 @@ async fn try_cluster(n: usize, up: &[u32]) -> Result<Cluster, NeedsEnterprise> {
         .unwrap()
     {
         Ok(c) => Ok(c),
-        Err(e) => match e.downcast_ref::<NeedsEnterprise>() {
+        Err(e) => match e.downcast_ref::<OneNodeOnly>() {
             Some(refused) => Err(refused.clone()),
             None => panic!("{e:?}"),
         },

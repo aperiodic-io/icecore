@@ -22,8 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
-	"net"
 	"sort"
 
 	"github.com/klauspost/compress/zstd"
@@ -38,7 +36,9 @@ const (
 	kindControlResp = 6
 	kindError       = 7
 	kindBatches     = 8
-	kindPush        = 10
+	// a live feed of one stream from a cursor (`Kind::Subscribe`, the node's `cursor_feed`)
+	kindSubscribe = 9
+	kindPush      = 10
 	// a live feed of a set of streams: its first frame opens it, later ones on its req_id
 	// change the set
 	kindSubscribeMany = 12
@@ -76,24 +76,15 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-// writeFrame writes a frame of body to w: its header, then body as it is (one writev on a
-// connection), not a copy of up to 1 MiB behind 13 bytes.
-func writeFrame(w io.Writer, kind byte, reqID uint64, body []byte) error {
-	hdr := make([]byte, 13)
-	binary.LittleEndian.PutUint32(hdr, uint32(9+len(body)))
-	hdr[4] = kind
-	binary.LittleEndian.PutUint64(hdr[5:], reqID)
-	bufs := net.Buffers{hdr, body}
-	_, err := bufs.WriteTo(w)
-	return err
+// appendHeader appends a frame's 13-byte header: u32 length | u8 kind | u64 req_id.
+func appendHeader(b []byte, kind byte, reqID uint64, bodyLen int) []byte {
+	b = binary.LittleEndian.AppendUint32(b, uint32(9+bodyLen))
+	b = append(b, kind)
+	return binary.LittleEndian.AppendUint64(b, reqID)
 }
 
 func encodeFrame(kind byte, reqID uint64, body []byte) []byte {
-	b := make([]byte, 13, 13+len(body))
-	binary.LittleEndian.PutUint32(b, uint32(9+len(body)))
-	b[4] = kind
-	binary.LittleEndian.PutUint64(b[5:], reqID)
-	return append(b, body...)
+	return append(appendHeader(make([]byte, 0, 13+len(body)), kind, reqID, len(body)), body...)
 }
 
 // encodeAppend is an Append body: u8 copies | batch.
@@ -466,6 +457,14 @@ func decodeTimedBatches(b []byte) ([]uint64, []byte, error) {
 }
 
 // subscribeMany is a change of a feed of several streams' set: removes first.
+// subscribe opens a feed of one stream from a cursor (icecore's `proto::Subscribe`).
+// `from_start` false: what a node before protocol 6 asks for beside a cursor.
+type subscribe struct {
+	Stream    string      `json:"stream"`
+	Cursor    *wireCursor `json:"cursor"`
+	FromStart bool        `json:"from_start"`
+}
+
 type subscribeMany struct {
 	Add    []string `json:"add,omitempty"`
 	Remove []string `json:"remove,omitempty"`

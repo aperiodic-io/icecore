@@ -41,7 +41,10 @@ async fn a_node_on_its_own_serves_as_the_community_edition_whatever_the_build() 
     let node = LocalNode::start(community(d.path())).await.unwrap();
     let f = Frame::new(Kind::Replicate, 1, Bytes::new());
     let e = node.handle(f, Ident::Client).await.unwrap_err().to_string();
-    assert!(e.contains("needs the Enterprise edition"), "{e}");
+    assert!(
+        e.contains("this binary runs one node; for a cluster run icecore-node (Core)"),
+        "{e}"
+    );
 }
 
 #[tokio::test]
@@ -1494,24 +1497,26 @@ async fn a_batch_a_node_never_held_below_what_retention_took_is_not_held() {
 }
 
 proptest::proptest! {
-    /// Why: a config that does not say how many copies takes its binary's edition's
-    /// default (three for Enterprise, one for Community), whatever the build's features:
-    /// a Community binary of a workspace build took three and refused to start. One that
-    /// says takes what it says, and the rest of the file reads as it would.
+    /// Why: a config that does not say how many copies takes one rule in both editions, the
+    /// lesser of three and the nodes it names (itself and its peers): a lone node could never
+    /// meet three, a cluster of two never five. One that says takes what it says, and the
+    /// rest of the file reads as it would.
     #[test]
-    fn a_config_without_copies_takes_its_binary_s_default(
-        enterprise: bool,
+    fn a_config_without_copies_takes_the_lesser_of_three_and_its_nodes(
+        peers in 0usize..=5,
         copies in proptest::option::of(1u8..=5),
     ) {
         let mut v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/x",
-            "token": "t", "listen_tcp": null, "peers": [], "segment_size": 4096});
+            "token": "t", "listen_tcp": null, "segment_size": 4096,
+            "peers": (1..=peers).map(|i| serde_json::json!({"id": i, "domain": "b",
+                "addr": format!("tcp://127.0.0.1:{}", 9000 + i)})).collect::<Vec<_>>()});
         if let Some(n) = copies {
             v["target_copies"] = n.into();
         }
-        let c = NodeConfig::parse(&serde_json::to_vec(&v).unwrap(), enterprise).unwrap();
-        let want = copies.unwrap_or(if enterprise { 3 } else { 1 });
+        let c = NodeConfig::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let want = copies.unwrap_or((peers + 1).min(3) as u8);
         proptest::prop_assert_eq!((c.target_copies, c.segment_size), (want, 4096));
-        let damaged = NodeConfig::parse(b"{not json", enterprise);
+        let damaged = NodeConfig::parse(b"{not json");
         proptest::prop_assert!(damaged.is_err());
     }
 }
@@ -1529,7 +1534,9 @@ fn a_community_command_line_refuses_more_nodes_and_a_tenant_s_restore() {
         if !enterprise {
             let said = format!("{:#} {:#}", more.unwrap_err(), tenant.unwrap_err());
             assert!(
-                said.contains("--nodes 3 needs the Enterprise edition"),
+                said.contains(
+                    "--nodes 3: this binary runs one node; for a cluster run icecore-node (Core)"
+                ),
                 "{said}"
             );
             assert!(
@@ -1582,18 +1589,6 @@ fn a_community_build_refuses_each_enterprise_setting_by_name() {
         ),
         ("control", Box::new(|c| c.control = true)),
         (
-            "tokens",
-            Box::new(|c| {
-                c.tokens.push(TokenConfig {
-                    token: "t".into(),
-                    prefixes: vec!["p/".into()],
-                    read: true,
-                    write: true,
-                    append_bytes_per_s: None,
-                })
-            }),
-        ),
-        (
             "object_store.destinations",
             Box::new(move |c| {
                 c.object_store =
@@ -1611,11 +1606,22 @@ fn a_community_build_refuses_each_enterprise_setting_by_name() {
         set(&mut c);
         let e = edition(&c, false).expect_err(name).to_string();
         assert!(
-            e.contains(name) && e.contains("needs the Enterprise edition"),
+            e.contains(name)
+                && e.contains("this binary runs one node; for a cluster run icecore-node (Core)"),
             "{e}"
         );
-        assert!(edition(&c, true).is_ok(), "{name}: Enterprise takes it");
+        assert!(edition(&c, true).is_ok(), "{name}: a cluster takes it");
     }
+    // static scoped tokens are Core's, one node's too (`peer_token` is asked at the start)
+    let mut c = base.clone();
+    c.tokens.push(TokenConfig {
+        token: "t".into(),
+        prefixes: vec!["p/".into()],
+        read: true,
+        write: true,
+        append_bytes_per_s: None,
+    });
+    assert!(edition(&c, false).is_ok());
 }
 
 #[test]
@@ -1628,7 +1634,8 @@ fn a_community_build_refuses_a_directory_with_enterprise_state() {
         std::fs::create_dir_all(c.data_dir.join(f)).unwrap();
         let e = edition(&c, false).unwrap_err().to_string();
         assert!(
-            e.contains(f) && e.contains("needs the Enterprise edition"),
+            e.contains(f)
+                && e.contains("this binary runs one node; for a cluster run icecore-node (Core)"),
             "{e}"
         );
         assert!(edition(&c, true).is_ok());
@@ -1649,7 +1656,8 @@ async fn a_community_node_refuses_a_directory_whose_streams_database_holds_a_pla
     let opened = LocalNode::open_with(c, Default::default(), false).await;
     let e = format!("{:#}", opened.err().unwrap());
     assert!(
-        e.contains("placement") && e.contains("needs the Enterprise edition"),
+        e.contains("placement")
+            && e.contains("this binary runs one node; for a cluster run icecore-node (Core)"),
         "{e}"
     );
 }
@@ -1680,10 +1688,12 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
     ];
     for c in refused.map(control) {
         let e = edition_serves(Kind::Control, Some(&c), false).unwrap_err();
-        assert!(
-            e.to_string().contains("needs the Enterprise edition"),
-            "{c:?}: {e}"
-        );
+        let say = if matches!(c, Control::Tenant { .. } | Control::Tenants) {
+            "needs the Enterprise edition"
+        } else {
+            "this binary runs one node; for a cluster run icecore-node (Core)"
+        };
+        assert!(e.to_string().contains(say), "{c:?}: {e}");
         assert!(edition_serves(Kind::Control, Some(&c), true).is_ok());
     }
     for c in served.map(control) {
@@ -1700,7 +1710,8 @@ fn a_community_node_answers_a_request_that_needs_the_enterprise_edition_by_sayin
     ] {
         let e = edition_serves(k, None, false).unwrap_err();
         assert!(
-            e.to_string().contains("needs the Enterprise edition"),
+            e.to_string()
+                .contains("this binary runs one node; for a cluster run icecore-node (Core)"),
             "{k:?}: {e}"
         );
         assert!(edition_serves(k, None, true).is_ok());
@@ -1735,7 +1746,7 @@ async fn a_community_node_refuses_before_it_writes_anything() {
     let mut c = community(d.path());
     c.target_copies = 3;
     let e = Node::open(c.clone()).await.err().unwrap().to_string();
-    assert!(e.contains("needs the Enterprise edition"), "{e}");
+    assert!(e.contains("this binary runs one node"), "{e}");
     assert!(!c.data_dir.exists());
     std::fs::create_dir_all(c.data_dir.join("control")).unwrap();
     c.target_copies = 1;
@@ -1758,8 +1769,8 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     let log = r#"{"stream":"s","writer":"w","epoch":0}"#;
     let (tenants, repair, placement) = (
         Enterprise("the tenants' control plane"),
-        Enterprise("repair between nodes"),
-        Enterprise("the cluster's placement"),
+        Cluster("repair between nodes"),
+        Cluster("the cluster's placement"),
     );
     let table = [
         (r#"{"op":"status"}"#.to_string(), Community),
@@ -1842,9 +1853,12 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
             Community => assert!(served.is_ok(), "{c:?}"),
             Enterprise(what) => assert_eq!(
                 served.unwrap_err().to_string(),
+                format!("{what} needs the Enterprise edition (tenants)")
+            ),
+            Cluster(what) => assert_eq!(
+                served.unwrap_err().to_string(),
                 format!(
-                    "{what} needs the Enterprise edition: a Community node runs alone with \
-                         one copy"
+                    "{what}: this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs"
                 )
             ),
         }
@@ -1852,7 +1866,7 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
     let kinds = [
         (Kind::Hello, Community),
         (Kind::Append, Community),
-        (Kind::Replicate, Enterprise("a peer's replicate")),
+        (Kind::Replicate, Cluster("a peer's replicate")),
         (Kind::Ack, Community),
         (Kind::Control, Community),
         (Kind::ControlResp, Community),
@@ -1860,10 +1874,10 @@ fn every_control_command_and_frame_kind_names_the_edition_it_needs() {
         (Kind::Batches, Community),
         (Kind::Subscribe, Community),
         (Kind::Push, Community),
-        (Kind::Raft, Enterprise("a message of the control plane")),
+        (Kind::Raft, Cluster("a message of the control plane")),
         (Kind::SubscribeMany, Community),
-        (Kind::ReplicateMany, Enterprise("a peer's replicate")),
-        (Kind::ReplicateTimed, Enterprise("a peer's replicate")),
+        (Kind::ReplicateMany, Cluster("a peer's replicate")),
+        (Kind::ReplicateTimed, Cluster("a peer's replicate")),
         (Kind::TimedBatches, Community),
     ];
     for (k, want) in kinds {

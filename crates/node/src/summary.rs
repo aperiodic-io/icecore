@@ -633,6 +633,8 @@ struct Shared {
     fail_at: Mutex<Option<&'static str>>,
     /// Summaries read (tests: what a restart costs).
     reads: std::sync::atomic::AtomicU64,
+    /// The node's fatal flag (its log's, `Wal::fatal`), which a failed write sets (`fence_with`).
+    fence: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// The summaries of dormant streams and the checkpoint.
@@ -737,12 +739,13 @@ impl Db {
         tx.open_table(PACK_NAMES).map_err(err)?;
         tx.open_table(crate::owned::TABLE).map_err(err)?;
         tx.commit().map_err(err)?;
-        let (table, fail_at, reads) = Default::default();
+        let (table, fail_at, reads, fence) = Default::default();
         Ok(Shared {
             db,
             table,
             fail_at,
             reads,
+            fence,
         })
     }
 
@@ -752,6 +755,46 @@ impl Db {
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .expect("an in-memory database opens");
         Db(Some(Arc::new(Db::shared(db).expect("its tables"))))
+    }
+
+    /// A database in RAM, kept as the one open at `path` (a node started there shares it,
+    /// `Registry`), whose fsyncs fail while `fail` is set, as a disk's would (tests).
+    #[cfg(test)]
+    pub(crate) fn open_failing(
+        path: &std::path::Path,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Db {
+        #[derive(Debug)]
+        struct Failing(
+            redb::backends::InMemoryBackend,
+            Arc<std::sync::atomic::AtomicBool>,
+        );
+        impl redb::StorageBackend for Failing {
+            fn len(&self) -> std::io::Result<u64> {
+                self.0.len()
+            }
+            fn read(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+                self.0.read(at, out)
+            }
+            fn set_len(&self, len: u64) -> std::io::Result<()> {
+                self.0.set_len(len)
+            }
+            fn sync_data(&self) -> std::io::Result<()> {
+                match self.1.load(std::sync::atomic::Ordering::Acquire) {
+                    true => Err(std::io::Error::from_raw_os_error(5)), // EIO
+                    false => self.0.sync_data(),
+                }
+            }
+            fn write(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
+                self.0.write(at, data)
+            }
+        }
+        let create = || {
+            let b = redb::backends::InMemoryBackend::new();
+            let db = redb::Database::builder().create_with_backend(Failing(b, fail));
+            Db::shared(db.map_err(err)?)
+        };
+        Db(Some(OPEN.open(path, create).unwrap()))
     }
 
     fn s(&self) -> &Shared {
@@ -780,6 +823,42 @@ impl Db {
         }
     }
 
+    /// A failed write fences the node with `fatal` (its log's flag): redb latches the failure
+    /// (every later commit and read of the file fails), and a commit whose fsync failed may
+    /// have lost what it wrote, as a log's may (Ack means durable). The node exits (70) and
+    /// recovers from its log at the next start.
+    pub fn fence_with(&self, fatal: Arc<std::sync::atomic::AtomicBool>) {
+        *lock(&self.s().fence) = Some(fatal);
+    }
+
+    fn fenced<T, E>(&self, r: std::result::Result<T, E>) -> std::result::Result<T, E> {
+        if r.is_err()
+            && let Some(f) = &*lock(&self.s().fence)
+        {
+            f.store(true, std::sync::atomic::Ordering::Release);
+        }
+        r
+    }
+
+    /// A write of the database (`write`); a storage failure fences the node (`fence_with`).
+    pub(crate) fn write(
+        &self,
+    ) -> std::result::Result<redb::WriteTransaction, redb::TransactionError> {
+        let r = write(self.redb());
+        match r {
+            Err(redb::TransactionError::Storage(_)) => self.fenced(r),
+            r => r,
+        }
+    }
+
+    /// `tx` committed, durably; a failure fences the node (`fence_with`).
+    pub(crate) fn durable(
+        &self,
+        tx: redb::WriteTransaction,
+    ) -> std::result::Result<(), redb::CommitError> {
+        self.fenced(tx.commit())
+    }
+
     /// The database itself (the owned streams' copies, `owned::Copies`, share it).
     pub(crate) fn redb(&self) -> &redb::Database {
         &self.s().db
@@ -795,10 +874,10 @@ impl Db {
         put: impl FnOnce(&redb::WriteTransaction) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let [before, after, removed] = CARRY_STEPS;
-        let tx = write(self.redb())?;
+        let tx = self.write()?;
         put(&tx)?;
         self.fault(before).map_err(anyhow::Error::msg)?;
-        tx.commit()?;
+        self.durable(tx)?;
         self.fault(after).map_err(anyhow::Error::msg)?;
         std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
         self.fault(removed).map_err(anyhow::Error::msg)?;
@@ -818,9 +897,9 @@ impl Db {
     /// Stores the list of nodes a cluster adopted, durably before it returns.
     pub fn set_placement(&self, b: &[u8]) -> anyhow::Result<()> {
         self.fault("placement:write").map_err(anyhow::Error::msg)?;
-        let tx = write(self.redb())?;
+        let tx = self.write()?;
         tx.open_table(META)?.insert(PLACEMENT, b)?;
-        Ok(tx.commit()?)
+        Ok(self.durable(tx)?)
     }
 
     /// `set_placement` of `b`, which `file` (a `placement.json` of a node before 11) held, then
@@ -1106,7 +1185,7 @@ impl Db {
         dropped: &[u32],
         rows: &[(crate::proto::LogId, u64, Option<Remote>)],
     ) -> Result<()> {
-        let tx = write(&self.s().db).map_err(err)?;
+        let tx = self.write().map_err(err)?;
         {
             let mut n = tx.open_table(PACK_NAMES).map_err(err)?;
             for id in dropped {
@@ -1128,7 +1207,7 @@ impl Db {
                 .map_err(err)?;
             }
         }
-        tx.commit().map_err(err)
+        self.durable(tx).map_err(err)
     }
 
     /// Whether a look at all the object store holds went through on this disk (`set_adopted`):
@@ -1147,12 +1226,12 @@ impl Db {
         if self.adopted()? {
             return Ok(());
         }
-        let tx = write(&self.s().db).map_err(err)?;
+        let tx = self.write().map_err(err)?;
         tx.open_table(META)
             .map_err(err)?
             .insert(ADOPTED, &[][..])
             .map_err(err)?;
-        tx.commit().map_err(err)
+        self.durable(tx).map_err(err)
     }
 
     /// A row's bytes and a pack name's as they are (a test's: of another format).
@@ -1177,7 +1256,7 @@ impl Db {
         retired: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
         self.fault("summary:before_commit")?;
-        let tx = write(&self.s().db).map_err(err)?;
+        let tx = self.write().map_err(err)?;
         {
             let mut t = tx.open_table(STREAMS).map_err(err)?;
             for (k, v) in streams {
@@ -1191,7 +1270,7 @@ impl Db {
             m.insert(CHECKPOINT, encode_checkpoint(c).as_slice())
                 .map_err(err)?;
         }
-        tx.commit().map_err(err)?;
+        self.durable(tx).map_err(err)?;
         *lock(&self.s().table) = None;
         self.fault("summary:after_commit")
     }

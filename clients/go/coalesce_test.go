@@ -3,6 +3,7 @@ package icecore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -51,6 +52,36 @@ func TestABurstWithoutLingerWhileTheWindowIsBusyGoesAsFewBatches(t *testing.T) {
 	}
 	if got := len(sent()); got > n/20 {
 		t.Fatalf("%d sends went as %d batches; want at most %d", n, got, n/20)
+	}
+}
+
+// Why: a burst after an idle while sent its first CoalesceAt Flushes as batches of one each, and
+// steady state at rate × ack time / CoalesceAt events a batch (external benchmark: about 5 at
+// 20k msg/s a producer). From the first unanswered append, only a burst's first Flush goes
+// alone: the rest join one batch, sent when it is answered.
+func TestABurstSendsItsFirstFlushAloneAndTheRestAsOneBatch(t *testing.T) {
+	p, sent := faked(t, func([]byte) error { time.Sleep(100 * time.Millisecond); return nil })
+	for burst := 0; burst < 2; burst++ {
+		for i := 0; i < 50; i++ {
+			p.Send(0, nil, []byte("tick"))
+			if err := p.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []int
+	for _, b := range sent() {
+		bt, err := parseBatch(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, len(bt.events))
+	}
+	if fmt.Sprint(got) != "[1 49 1 49]" {
+		t.Fatalf("two bursts of 50 went as batches of %v; want [1 49 1 49]", got)
 	}
 }
 

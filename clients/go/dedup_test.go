@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 )
@@ -248,5 +249,61 @@ func TestARebuildLetsNoIDGoByATimePastTheCursors(t *testing.T) {
 	s.hold = ^uint64(0)
 	if s.admit([]byte("x"), 1_500) {
 		t.Fatal("x's copy")
+	}
+}
+
+// Why (rule known, crates/models/src/dedup_read.rs; the Jepsen suite's dedup under a pause of
+// every node): a consumer that no node told its stream's window yet waits for one. Read without
+// it, it delivers both copies of an id the log holds twice. The node does not answer where the
+// stream is at first (as a frozen one does not), and serves both copies.
+func TestAConsumerNoNodeToldItsWindowWaitsRatherThanDeliverBothCopies(t *testing.T) {
+	body := binary.LittleEndian.AppendUint32(nil, 2)
+	body = binary.LittleEndian.AppendUint64(body, 1_000)
+	body = binary.LittleEndian.AppendUint64(body, 1_000)
+	for _, w := range []string{"a", "b"} {
+		b, err := encodeBatch(logID{"s", w, 1}, 0, []pending{{time: 1, key: []byte("x"), payload: []byte(w)}}, Uncompressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(b)))
+		body = append(body, b...)
+	}
+	asked, served := 0, false
+	addr, _ := frameServer(t, func(_ byte, req []byte) (byte, []byte, bool) {
+		var c struct {
+			Op string `json:"op"`
+		}
+		_ = json.Unmarshal(req, &c)
+		switch c.Op {
+		case "nodes":
+			if asked++; asked == 1 {
+				return kindError, []byte("not now"), true
+			}
+			return kindControlResp, []byte(`{"op":"nodes","nodes":[{"id":0,"domain":"","addr":""}],"dedup":[60000,100]}`), true
+		case "read_cursor":
+			if served {
+				return kindTimedBatches, binary.LittleEndian.AppendUint32(nil, 0), true
+			}
+			served = true
+			return kindTimedBatches, body, true
+		}
+		return kindError, []byte("unexpected " + c.Op), true
+	})
+	cl, err := Connect([]string{addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c := cl.ConsumerAt("s", Cursor{})
+	n := 0
+	for range 3 {
+		evs, err := c.Poll(context.Background(), 1<<20)
+		if err != nil && !strings.Contains(err.Error(), "waits") {
+			t.Fatal(err)
+		}
+		n += len(evs)
+	}
+	if n != 1 {
+		t.Fatalf("%d events delivered", n)
 	}
 }

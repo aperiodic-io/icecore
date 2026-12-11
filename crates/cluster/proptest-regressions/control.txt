@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3c38049c4b032b4c2aa5d1fb9c4e99f97285f974c2c1bd423faa18ae3f0fffe5 # shrinks to commands = [DeleteTenant { id: "acme" }], now = 0
+cc 6796bde5907026745cb9bd5aaafc16ae2f997b8f83ae02b066259ae789a14e0d # shrinks to commands = [CreateTenant { id: "bolt" }, DeleteTenant { id: "bolt" }, CreateTenant { id: "bolt" }], now = 0
+cc e2f73bd031d2ba44a6aa8a993f58753dd441c4fcda52a564a5a7f5a87064f0ad # shrinks to commands = [CreateTenant { id: "acme" }, IssueKey { tenant: "acme", key: "k2", digest: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], read: false, write: false, expires_ms: None }, IssueKey { tenant: "acme", key: "k2", digest: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], read: false, write: false, expires_ms: None }], now = 0
+cc 06a6ff441840638a57b2224880bca89008c9692d772d38e698f0918e3cb4cbc0 # shrinks to ops = [Propose(CreateTenant { id: "acme" }, 0), Propose(StreamDeleted { stream: "acme/s" }, 0), Commit, Commit]
+cc 6cc547943ce85cdb0f3ecfe5daf58b329ec28a89ce8745c28555d380d44251f9 # shrinks to commands = [CreateTenant { id: "acme" }, SetClass { tenant: "acme", class: Class { retention_ms: None, extents: true, append_bytes_per_s: None, stored_bytes: None, streams: None, pack: false } }], junk = [], cut = 0
+cc c12ece30ea8ecc084aee2689d32cc4ca44b6b854f0b5893e60f85d85d7d511a2 # shrinks to ops = [Propose(CreateTenant { id: "c-3" }, 0), Commit, Propose(SetClass { tenant: "c-3", class: Class { retention_ms: None, extents: true, append_bytes_per_s: None, stored_bytes: None, streams: None, pack: false } }, 0), Commit]
+cc d69eb720c92dfced9787881e8169af9c0aa67ec24bf6f2be662de493bd2f5454 # shrinks to commands = [CreateTenant { id: "acme" }, SetClass { tenant: "acme", class: Class { retention_ms: Some(1), extents: false, append_bytes_per_s: Some(1), stored_bytes: Some(1), streams: None, tier: false, remote_retention_ms: Some(1) } }], junk = [], cut = 0

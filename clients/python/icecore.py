@@ -391,13 +391,15 @@ class Icecore:
                 setattr(e, field, body[field])
         return e
 
-    def _ask(self, method: str, path: str, body: bytes | None, again, headers=None) -> dict:
+    def _ask(self, method: str, path: str, body: bytes | None, again, headers=None, timeout=None) -> dict:
         """One request, sent again while `again(status)` says its answer allows it (status 0:
-        no answer at all). The answer's JSON, or the error its status is."""
+        no answer at all). The answer's JSON, or the error its status is. `timeout`: seconds
+        each try waits, in place of the client's, on a connection of its own."""
         for tries in range(self._retries + 1):
             last = tries == self._retries
             try:
-                conn, res = self._send(method, path, body, self._timeout, headers, self._kept())
+                conn, res = self._send(method, path, body, timeout or self._timeout, headers,
+                                       None if timeout else self._kept())
                 try:
                     if res.status == 200:
                         # (an answer of 200 that does not parse was cut on its way: no
@@ -438,8 +440,8 @@ class Icecore:
             conn.close()
         return new
 
-    def _idempotent(self, method: str, path: str) -> dict:
-        return self._ask(method, path, None, lambda status: status in (0, 429, 502, 503))
+    def _idempotent(self, method: str, path: str, timeout=None) -> dict:
+        return self._ask(method, path, None, lambda status: status in (0, 429, 502, 503), None, timeout)
 
     def append(self, stream: str, body: bytes | str) -> dict:
         """Appends one event (a `str` is sent as UTF-8): where it is stored
@@ -502,13 +504,14 @@ class Icecore:
         return Journal(self.claim(stream))
 
     def read(self, stream: str, cursor: str = "", max_bytes: int | None = None,
-             from_time_us: int | None = None) -> Page:
+             from_time_us: int | None = None, timeout: float | None = None) -> Page:
         """The events after `cursor` ("" is the stream's start), whole, and the position
         after them. No events: the stream ends here, for now. `from_time_us` (in place of
         `cursor`): from the first event the service stored at or after that time,
-        microseconds since 1970."""
+        microseconds since 1970. `timeout`: seconds each try waits for the answer, in place of
+        the client's."""
         q = _query(cursor=cursor, from_time=from_time_us, max_bytes=max_bytes)
-        return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}"))
+        return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}", timeout))
 
     def tail(self, stream: str, cursor: str = "", from_time_us: int | None = None) -> Iterator[Page]:
         """Follows the stream from `cursor`: each page of events as it is stored, for as long
@@ -747,8 +750,10 @@ class Journal:
                     entry = json.loads(body)
                 except ValueError:
                     continue  # (not a journal's entry)
-                if isinstance(entry, dict) and "step" in entry:
-                    self._recorded.setdefault(entry["step"], entry.get("result"))
+                # (an entry: a string step and a result that is present, null too:
+                # clients/fixtures/journal.json)
+                if isinstance(entry, dict) and isinstance(entry.get("step"), str) and "result" in entry:
+                    self._recorded.setdefault(entry["step"], entry["result"])
             self._owner.next_seq = page["next_seq"]
             if not page["events"] or start >= page["next_seq"]:
                 return
@@ -802,17 +807,20 @@ class Requester:
         """The reply to request `id`, passing over every other (a late reply to a request
         given up, a duplicate: `match_by_id`), or None if none came in `timeout` seconds."""
         deadline = time.monotonic() + timeout
+        wait = None  # (the first read is the client's own: a zero timeout still looks once)
         while True:
-            page = self._icecore.read(self.reply_to, self.cursor or "")
+            page = self._icecore.read(self.reply_to, self.cursor or "", timeout=wait)
             got = _messages(page, self.reply_to)
             self.cursor = page.cursor
             found = next((m for m in got if m.id == id), None)
             if found is not None:
                 return found
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            wait = min(left, self._icecore._timeout)
             if not page.events:
-                if time.monotonic() >= deadline:
-                    return None
-                time.sleep(0.05)
+                time.sleep(min(0.05, left))
 
 
 class Mailbox:

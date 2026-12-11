@@ -1,0 +1,18 @@
+{
+  "about": "What a journal replays: an event is an entry only if its JSON is an object with a string `step` and a `result` that is present (JSON null counts). The cases' step id is always \"a\". `replays`: the entry's result, returned without running the tool; absent: not an entry, the tool runs. Read by the Python and TypeScript SDKs' tests (clients/python/tests/test_client.py, clients/typescript/test/client.test.js). An entry is never changed or removed.",
+  "id": "a",
+  "cases": [
+    {"name": "a result", "event": "{\"step\":\"a\",\"result\":7}", "replays": 7},
+    {"name": "a recorded null", "event": "{\"step\":\"a\",\"result\":null}", "replays": null},
+    {"name": "an object result", "event": "{\"step\":\"a\",\"result\":{\"did\":\"a\"}}", "replays": {"did": "a"}},
+    {"name": "no result", "event": "{\"step\":\"a\"}"},
+    {"name": "a step that is not a string", "event": "{\"step\":1,\"result\":7}"},
+    {"name": "a step that is a list", "event": "{\"step\":[],\"result\":7}"},
+    {"name": "a step that is null", "event": "{\"step\":null,\"result\":7}"},
+    {"name": "a list", "event": "[\"step\",\"a\"]"},
+    {"name": "a number", "event": "7"},
+    {"name": "a string", "event": "\"a\""},
+    {"name": "null", "event": "null"},
+    {"name": "not JSON", "event": "step a"}
+  ]
+}

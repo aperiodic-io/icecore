@@ -90,7 +90,7 @@ func freeBase(t *testing.T) int {
 func startCluster(t *testing.T, up ...int) *cluster {
 	c, err := initCluster(t, 3)
 	if errors.Is(err, errCommunity) {
-		t.Skipf("needs the Enterprise edition: %v", err)
+		t.Skipf("runs one node: %v", err)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -118,11 +118,11 @@ func startAny(t *testing.T) *cluster {
 	return c
 }
 
-// errCommunity: the node refused a cluster of more than one, as the Community edition does.
+// errCommunity: the node refused a cluster of more than one, as the Community binary does.
 var errCommunity = errors.New("the Community node runs alone")
 
-// communityRefusal: the Community node's refusal of a cluster (`--nodes 3 needs the Enterprise
-// edition`) in init's output, as errCommunity, when the run asks for the Community node
+// communityRefusal: the Community node's refusal of a cluster (`--nodes 3: this binary runs
+// one node`) in init's output, as errCommunity, when the run asks for the Community node
 // (community: ICECORE_EDITION=community, which only CI's sdk-community sets). Elsewhere, or for
 // its other refusals, nil: the init error is the test's failure.
 func communityRefusal(out string, community bool) error {
@@ -131,7 +131,7 @@ func communityRefusal(out string, community bool) error {
 	}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimPrefix(strings.TrimSpace(l), "Error: ")
-		if strings.HasPrefix(l, "--nodes ") && strings.Contains(l, " needs the Enterprise edition") {
+		if strings.HasPrefix(l, "--nodes ") && strings.Contains(l, ": this binary runs one node") {
 			return fmt.Errorf("%w: %s", errCommunity, l)
 		}
 	}
@@ -700,7 +700,7 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 // binary that lost its edition, a failure. Its other refusals (write caching, an archive,
 // --tenant) are a failure on any run.
 func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {
-	nodes := "Error: --nodes 3 needs the Enterprise edition: a Community node runs alone with one copy\n"
+	nodes := "Error: --nodes 3: this binary runs one node; for a cluster run icecore-node (Core), see /editions/ in the docs\n"
 	if err := communityRefusal(nodes, true); !errors.Is(err, errCommunity) {
 		t.Fatalf("the cluster refusal on the Community run: %v", err)
 	}
@@ -708,7 +708,7 @@ func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {
 		t.Fatalf("the cluster refusal elsewhere is a failure, not a skip: %v", err)
 	}
 	for _, other := range []string{
-		"Error: --tenant needs the Enterprise edition: a Community node runs alone with one copy",
+		"Error: --tenant needs the Enterprise edition (tenants)",
 		"Error: archive needs the Enterprise edition: a Community node keeps no off-site archive yet",
 		"Error: bind: address in use",
 	} {
@@ -760,5 +760,89 @@ func TestAClusterOverTLSIsWrittenAndRead(t *testing.T) {
 	}
 	if got := payloads(drain(t, ctx, r, 1<<20)); strings.Join(got, ",") != strings.Join(numbered(10), ",") {
 		t.Fatalf("%v", got)
+	}
+}
+
+// Why: a reader of every event from a position had only Consumer.Poll, which answers at
+// once when caught up, so a reader polled with a backoff, costing CPU and up to the backoff in
+// latency. A Tail waits on the node for the next event: one appended to an empty stream comes
+// within a bound, and with none, Next waits till its context ends.
+func TestATailWaitsForTheNextEventAndGetsItWithinABound(t *testing.T) {
+	c := startAny(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	tl, err := cl.Tail(ctx, "tail.empty", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tl.Close()
+	quiet, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	if evs, err := tl.Next(quiet); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("an empty stream's tail gave %v, %v", evs, err)
+	}
+	p := cl.Producer("tail.empty", "w")
+	sent := time.Now()
+	p.Send(1, nil, []byte("e0"))
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := tl.Next(ctx)
+	if err != nil || len(evs) != 1 || string(evs[0].Payload) != "e0" {
+		t.Fatalf("got %v, %v", evs, err)
+	}
+	if took := time.Since(sent); took > 2*time.Second {
+		t.Fatalf("the event came %v after its append", took)
+	}
+}
+
+// Why: a tail keeps its position, so one whose node is killed opens again from there through
+// another node and gives the rest: nothing missed and nothing twice.
+func TestATailResumesFromItsPositionThroughAnotherNode(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	p := cl.Producer("tail.resume", "w")
+	send := func(from, to int) {
+		for i := from; i < to; i++ {
+			p.Send(1, nil, []byte(fmt.Sprintf("e%d", i)))
+			if err := p.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var got []string
+	take := func(tl *Tail, n int) {
+		for len(got) < n {
+			evs, err := tl.Next(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range evs {
+				got = append(got, string(e.Payload))
+			}
+		}
+	}
+	send(0, 3)
+	tl, err := cl.Tail(ctx, "tail.resume", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	take(tl, 3)
+	c.kill(cl.preferred("tail.resume"))
+	if _, err := tl.Next(ctx); err == nil {
+		t.Fatal("the tail went on past its node")
+	}
+	send(3, 5)
+	tl, err = cl.Tail(ctx, "tail.resume", tl.Cursor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tl.Close()
+	take(tl, 5)
+	if want := "e0 e1 e2 e3 e4"; strings.Join(got, " ") != want {
+		t.Fatalf("got %v, want %s", got, want)
 	}
 }

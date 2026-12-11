@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
+	"io"
+	"net"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -79,30 +82,41 @@ func TestParsingABatchGrowsNoSlice(t *testing.T) {
 	}
 }
 
-// writes records each Write's bytes as given.
+// writes is the buffers of one frame, as the writer hands them on.
 type writes [][]byte
-
-func (w *writes) Write(b []byte) (int, error) { *w = append(*w, b); return len(b), nil }
 
 // Why: a frame's body is a batch of up to 1 MiB; copying it behind its 13-byte header before the
 // write was one more copy of every byte sent. The header goes first and the body as it is.
 func TestAFramesBodyIsWrittenFromTheCallersBytes(t *testing.T) {
 	body := make([]byte, 1<<20)
-	var w writes
-	if err := writeFrame(&w, kindAppend, 7, body); err != nil {
-		t.Fatal(err)
-	}
-	var got []byte
-	for _, b := range w {
-		got = append(got, b...)
-	}
-	if !bytes.Equal(got, encodeFrame(kindAppend, 7, body)) {
+	nc := &recorded{written: make(chan []byte, 2), closed: make(chan struct{})}
+	c := newConn(nc)
+	defer c.fail(io.EOF)
+	c.mu.Lock()
+	c.queue(kindAppend, 7, body, time.Time{})
+	c.mu.Unlock()
+	hdr, got := <-nc.written, <-nc.written
+	if !bytes.Equal(append(hdr, got...), encodeFrame(kindAppend, 7, body)) {
 		t.Fatal("not the frame encodeFrame makes")
 	}
-	if len(w) != 2 || &w[1][0] != &body[0] {
-		t.Fatalf("%d writes; want the header, then the body itself", len(w))
+	if &got[0] != &body[0] {
+		t.Fatal("the body copied; want the header, then the body itself")
 	}
 }
+
+// recorded is a connection that hands on each write's bytes (net.Buffers writes a buffer a
+// Write to what is not a socket), and reads nothing until closed.
+type recorded struct {
+	net.Conn
+	written chan []byte
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (r *recorded) Write(b []byte) (int, error)      { r.written <- b; return len(b), nil }
+func (r *recorded) Read([]byte) (int, error)         { <-r.closed; return 0, io.EOF }
+func (r *recorded) Close() error                     { r.once.Do(func() { close(r.closed) }); return nil }
+func (r *recorded) SetWriteDeadline(time.Time) error { return nil }
 
 // Why: each batch's events were appended to a slice grown from nil (Put's growslice); the
 // producer's buffer is the same size batch after batch, so it keeps it.
@@ -140,6 +154,7 @@ func BenchmarkProducerAndSubscriberPath(b *testing.B) {
 	payload := bytes.Repeat([]byte("q"), 200)
 	b.SetBytes(int64(MaxBatchEvents * len(payload)))
 	var w writes
+	var hdr [13]byte
 	for range b.N {
 		for i := range MaxBatchEvents {
 			p.Send(uint64(i), nil, payload)
@@ -150,10 +165,8 @@ func BenchmarkProducerAndSubscriberPath(b *testing.B) {
 		}
 		p.events, p.bytes = p.events[:0], 0
 		app := encodeAppend(2, batch)
-		w = w[:0]
-		if err := writeFrame(&w, kindAppendMany, 1, encodeAppendMany([][]byte{app, app})); err != nil {
-			b.Fatal(err)
-		}
+		many := encodeAppendMany([][]byte{app, app})
+		w = append(w[:0], appendHeader(hdr[:0], kindAppendMany, 1, len(many)), many)
 		if _, err := parseBatch(batch); err != nil {
 			b.Fatal(err)
 		}

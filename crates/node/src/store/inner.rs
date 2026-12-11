@@ -612,13 +612,24 @@ impl Inner {
         let l = &mut self.logs[ix as usize];
         l.top = l.top.max(lsn);
         l.newest = l.newest.max(time_ms);
-        l.ooo |= first < l.high;
-        // or its durable predecessor is later in the log: marked durable first (any earlier
-        // batch later in the log than this one is later than that one, or the flag is up
-        // already). Not its predecessor: one only reserved hides a durable one before it
+        // Out of order: a batch later in the log than one after it in sequence. Not one marked
+        // durable after a later one (`first < l.high`): group commit marks a writer's batches in
+        // the order their tasks wake, and that flagged 30-55% of a pipelined writer's logs in
+        // order in the log, each seek by time of their stream then scanning it to the end
+        // (`a_log_in_order_in_the_log_is_not_flagged_for_the_order_it_was_marked_durable`). Its
+        // nearest durable neighbours in RAM, each way, decide (any batch further on that breaks
+        // the order breaks it with them, or the flag is up already); not its neighbours: one only
+        // reserved hides a durable one past it. A batch past it already absorbed is earlier in
+        // the log than any indexed now: out of order
         let pred = l.batches.range(..first).rev().find(|(_, p)| p.durable());
-        // (a predecessor is another batch, never at `lsn`)
-        l.ooo |= pred.is_some_and(|(_, p)| p.lsn.cmp(&lsn).is_gt());
+        let next = (l
+            .batches
+            .range((std::ops::Bound::Excluded(first), std::ops::Bound::Unbounded)))
+        .find(|(_, n)| n.durable());
+        // (a neighbour is another batch, never at `lsn`)
+        l.ooo |= pred.is_some_and(|(_, p)| p.lsn.cmp(&lsn).is_gt())
+            || next.is_some_and(|(_, n)| n.lsn.cmp(&lsn).is_lt())
+            || l.cold.iter().any(|c| c.hi > first);
         l.high = l.high.max(first + e.count as u64);
         let at_contig = first == l.contiguous();
         self.stamp(ix);
@@ -644,7 +655,8 @@ impl Inner {
     pub(super) fn meet(&mut self, ix: u32) -> &mut Met {
         let l = &self.logs[ix as usize];
         self.seen.entry(ix).or_insert_with(|| {
-            debug_assert!(l.batches.is_empty(), "{:?} met late", l.id);
+            // (TigerStyle R1: once a replay each log, O(1): kept in release builds)
+            assert!(l.batches.is_empty(), "{:?} met late", l.id);
             Met {
                 runs: vec![],
                 parts: l.cold.clone(),
@@ -1450,6 +1462,12 @@ impl Inner {
                 true
             })
             .collect();
+        // (TigerStyle R1, negative space: a log leaves with no batch in RAM, so with no ack
+        // pending under its index, which the free list gives the next log interned)
+        assert!(
+            !self.pending.keys().any(|&(ix, _)| gone[ix as usize]),
+            "a log left RAM with a batch pending"
+        );
         let logs: Vec<_> = self.logs.extract_if(|&ix, _| gone[ix as usize]).collect();
         self.ix.retain(|_, ix| !gone[*ix as usize]);
         self.fast.retain(|_, ix| !gone[*ix as usize]);

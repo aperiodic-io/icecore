@@ -1,0 +1,118 @@
+[package]
+name = "icecore-cluster"
+description = "The clustered node: replication, repair, placement, moves, the control plane and the archive's owner and takeover; with `tenants`, the Enterprise edition's tenants (Linux only)"
+edition.workspace = true
+# Apache-2.0, but the files of the `tenants` feature (tenants.rs, entitlement.rs, archive/tenants.rs)
+# carry their own licence in their headers (the design notes). A public export leaves them out
+# (scripts/core-strip.toml) and fails if one of their headers is left.
+license.workspace = true
+# (never published to a registry: its exports are source, the design notes)
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+# `enterprise`: the Enterprise edition's defaults and refusals (the design notes): without it
+# the node is Community and refuses a config or a data directory that needs a cluster (`node::edition`).
+[features]
+default = ["enterprise", "mimalloc", "agents", "export"]
+# Agent sessions (the design notes §4.2): context extents and every item marked
+# `cfg(feature = "agents")`. Off, an agent setting or request is refused.
+agents = ["icecore-node/agents", "icecore-wire/agents", "icecore-client/agents", "dep:icecore-gateway"]
+enterprise = ["icecore-node/enterprise"]
+# The derived Parquet + Delta Log export (icecore-node's `export`) in the binary.
+export = ["icecore-node/export"]
+# Dev-only: the nodes' sockets are turmoil's simulated network (`transport`), for the
+# deterministic simulation (`tests/sim.rs`). Never on in a build that ships.
+sim = ["icecore-node/sim", "dep:turmoil", "turmoil/unstable-fs"]
+# mimalloc as the `icecore-node` binary's allocator, without transparent huge pages (docs/MEMORY.md,
+# finding 18): glibc keeps what per-stream vectors growing in step free. A build without it
+# (`--no-default-features --features enterprise`) uses the system's malloc, whose small nodes
+# peak a little lower.
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# The clients' history checker (`history`) for the drivers outside this crate's unit tests: the
+# acceptance suite and the simulation (a dev-dependency below) and the harness. Never in a build
+# that ships.
+history = []
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true, features = ["no_thp"] }
+# (its options: the purge delay, `icecore-node`'s `purge_at_once`)
+libmimalloc-sys = { version = "0.1", default-features = false, optional = true, features = ["extended"] }
+icecore-wire = { path = "../wire", default-features = false }
+icecore-node = { path = "../node", default-features = false }
+# Limitation: the gateway's tests against a cluster (the acceptance suite, go_fixtures) as an
+# optional dependency, not a dev-dependency, so that a test build without `agents`
+# does not turn the feature on through it: cargo unifies a dev-dependency's features in every
+# test build. A build with `agents` then builds the gateway too. (The Enterprise gateway's own
+# tests against a cluster are icecore-tenancy's, `crates/tenancy/tests`.)
+icecore-gateway = { path = "../gateway", optional = true }
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+libc = "0.2"
+parking_lot = "0.12"
+redb = "4.6.0"
+# The control plane's Raft (results/control.md). Pinned: its traits still change between releases.
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+icecore-storage = { path = "../storage" }
+rand = "0.9"
+ring = "0.17"
+# (the vendor's PKCS#8 PEM key, `icecore-node entitlement sign`; icecore-wire's TLS has it already)
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+# The object store (results/packs.md): the object-store client, TLS and signing on rustls and ring
+# as the rest of the node (`fs`: a mounted filesystem as the store, `file:///dir`; its reqwest's
+# TLS features and the pack's compression come with `icecore-node`).
+object_store = { version = "0.14.2", default-features = false, features = ["aws-base", "reqwest", "ring", "fs"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# (the `sim` feature's: the simulation drives its hosts)
+turmoil = { version = "0.7.2", optional = true }
+
+[dev-dependencies]
+# (this crate with its history checker, for its own integration tests: tests/acceptance, tests/sim)
+icecore-cluster = { path = ".", default-features = false, features = ["history"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+icecore-node = { path = "../node", default-features = false, features = ["test-util"] }
+gungraun = "0.19.4"
+proptest = "1"
+cucumber = "0.23"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+# (the SDK depends on this crate: a dev-dependency back, for the acceptance scenarios it drives)
+icecore-client = { path = "../../clients/rust", default-features = false, features = ["wire"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# (the tests' own frames, packs and TLS clients: src/node/tests.rs, tests/)
+crc32c = "0.6"
+lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
+zstd = { version = "0.14.4", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# Feature files under tests/acceptance/features driven against real icecore-node processes.
+# Not a default test target (minutes, and its runner has no `--list` for nextest):
+# run it with `cargo test -p icecore-cluster --test acceptance`.
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
+harness = false
+test = false
+required-features = ["agents"]
+
+# (its fixture holds a fork's event)
+[[test]]
+name = "go_fixtures"
+required-features = ["agents"]
+
+[[bench]]
+name = "gate"
+harness = false
+
+[lints]
+workspace = true

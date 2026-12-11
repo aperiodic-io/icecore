@@ -1,0 +1,16 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 311b63b290d9519c6ea50d8b87fae9012dc79de4726ec55352f49c97e96200e5 # shrinks to named = [(None, 2, 0, false)], lost = 1
+cc 9104588146c02586e9f5c0cd41a44af1d4ac809a9d966ae36034790c4f8fdf88 # shrinks to ops = [.., Pass, Read(2), ..] (CI, an earlier change's test (1): "0: 0 0" at tests.rs:2725)
+cc 9d9d84f4829ce34bdee5f66072d3e29401be816ed6499304ab9759cd4310dd5a # model_archive::a_restore_gives_back_what_the_nodes_hold: no answer from a pass, CI an earlier change
+cc 2ae4782504c8b010510c8795a57c1ab2b36fbcc5ec133eb58bb06b418fd0c6ad # shrinks to ops = [Append(0, 1, 0), Append(0, 1, 0), Tear(0), Away(1, false), Pass(0), Check]
+cc f3b092ef546496a2b91f0c5cd91d00352732319384e0dad4b5c754683d708270 # shrinks to ops = [Down(1, true), Pass(0), Away(0, false), Append(2, 6, 2), Append(0, 6, 1), Append(2, 7, 0), Pass(1), Pass(1), Append(2, 7, 0), Pass(1), Tear(1), Pass(1), Retain(0), Retain(0), Unanswered(1), Pass(0), Append(2, 3, 2), Pass(1), Retain(1), Check, Pass(1), Append(2, 5, 0), Append(1, 7, 1), Pass(0), Append(1, 6, 1), Append(0, 7, 1)]
+cc a1f6cbe4a8858dd4e426d7f5d1d1c76a76e4458b2c07bbdfa4717d910b671976 # shrinks to ops = [Unanswered(1), Pass(0), Append(0, 2, 1), Append(1, 5, 0), Append(1, 3, 1), Unanswered(1), Retain(1), Append(2, 6, 0), Append(2, 1, 1), Check, Append(2, 1, 2), Pass(1), Pass(1), Retain(0), Retain(0), Restart(0)]
+cc 454f35961d77b47364c31ffee06e8eff15ed6d1d65f145f5be9c8c527991b797 # shrinks to ops = [Away(2, true), Append(3, 4), Append(2, 3), Read(2), Read(0), Append(3, 7), Restart(2), Read(2), Away(1, false), Read(0), Away(1, false), Append(2, 6), Away(2, false), Away(2, true), Pass(0), Pass(2), Restart(1), Pass(0), Read(0), Pass(1), Pass(1), Read(1)]
+cc 79a46eb5c171225529042f589c40c283a03a1fd48bc7446c7327dd5963c78abd # shrinks to ops = [Delete(2), Append(1, 4, 1), Append(2, 6, 1), Away(1, false), Check, Restart(0), Pass(1), Append(2, 5, 0), Append(2, 3, 2), Append(1, 6, 0), Pass(0), Append(2, 1, 1), Pass(0), Away(1, true), Append(1, 3, 2), Append(2, 2, 0), Pass(0), Retain(0), Pass(1), Retain(0), Pass(0), Append(2, 1, 0)]
+cc e0fa435ae01a013796228a25243758625f33c4a1dffee53e965d4b9f1b6919a8 # shrinks to seg_kib = 16, over = 1, keyed = false
+cc 6293db89d521540a390d6352434fbbb88e2cf541c835a334323c5e9891299a99 # shrinks to nodes = 2, copies = 1, gap = true

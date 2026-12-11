@@ -2412,7 +2412,7 @@ mod props_config {
                     true => "object_store.takeover_ms",
                     false => "object_store.destinations",
                 };
-                prop_assert!(e.contains(name) && e.contains("needs the Enterprise edition"), "{}", e);
+                prop_assert!(e.contains(name) && e.contains("this binary runs one node"), "{}", e);
             }
             prop_assert!(edition(&n, true).is_ok());
             v["takeover"] = 1.into();

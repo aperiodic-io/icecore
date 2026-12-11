@@ -9,6 +9,7 @@ of each decoder read it, so a format change has to update these files on purpose
 | `record.json` | storage records: PCR1 to PCR3 | `crates/storage/src/record.rs` (`props_fixtures`) | |
 | `archive.json` | the archive's chunk (`PCAR`) and pack (`PCAP`), and other versions refused | `crates/node/tests/fixtures.rs` | |
 | `wire.json` | frames, control JSON, xxh3, batches as the Go SDK writes them | `crates/cluster/tests/go_fixtures.rs` | Go |
+| `journal.json` | what a session journal replays as a recorded step | the Python and TypeScript SDKs' tests | |
 | `go_zstd.json` | the Go producer's PCZ5 batches | Go (`TestGoZstdBatchesForRust`) | `go_fixtures.rs` |
 
 `batch.json`, `record.json` and `archive.json` are named by format and version (`corpus.rs`

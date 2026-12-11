@@ -114,6 +114,32 @@ impl LocalNode {
         true
     }
 
+    /// Whether a client's `batch` would grow its compacted stream's map past
+    /// `compacted_stream_bytes_max`: refused before any side effect, and logged. Only the
+    /// accepting node's client append asks, as `logs_full`; a put that does not grow the map
+    /// passes, so a map past the cap still takes those. Limitation: asked before the batch is
+    /// applied, so appends in flight together may pass it together, a few puts over the cap.
+    pub fn compacted_full(&self, batch: &Batch) -> bool {
+        let max = self.cfg.compacted_stream_bytes_max;
+        let stream = &batch.id.log.stream;
+        let g = self.compact.lock();
+        let Some(m) = g.get(stream).filter(|_| stream != POSITIONS) else {
+            return false;
+        };
+        let grows = batch.keyed().map_or(0, |kvs| m.growth(&kvs));
+        let (now, full) = (m.bytes(), grows > 0 && m.bytes() + grows > max);
+        drop(g);
+        // (a retry of a put the node holds is a duplicate, whatever its key holds since)
+        let full = full && !self.store.restorable(batch);
+        if full {
+            tracing::warn!(
+                "append refused: a put to compacted stream {stream:?} of {now} bytes would grow \
+                 it by {grows}, past compacted_stream_bytes_max ({max})"
+            );
+        }
+        full
+    }
+
     /// Whether no segment of this node's log holds `batch` (`Wal::fits`) and the node does not
     /// hold it already, from when its segments were larger: a byte-identical retry is a
     /// duplicate whatever `segment_size` is now.
@@ -229,7 +255,11 @@ impl LocalNode {
         let Ok(batch) = Batch::parse(bytes) else {
             return (reject, false);
         };
-        if copies != 1 || self.too_large(&batch) || self.logs_full(&batch) {
+        if copies != 1
+            || self.too_large(&batch)
+            || self.logs_full(&batch)
+            || self.compacted_full(&batch)
+        {
             return (reject, false); // cannot possibly satisfy: no side effects yet
         }
         let unknown = Ack {

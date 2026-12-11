@@ -104,10 +104,10 @@ producer's failed batches, below).
 
 ## Batching without linger
 
-While 8 of a producer's appends are unanswered (`COALESCE_AT`), a `flush` does not send its
+While any of a producer's appends is unanswered (`COALESCE_AT`), a `flush` does not send its
 events as a batch of their own: they join one batch held, up to the batch limits (4,096 events,
-1 MiB), which goes as soon as fewer are unanswered. A burst of `send` then `flush` with no linger
-goes as a few large batches, not one per message; a `flush` below 8 goes at once. A batch, once
+1 MiB), which goes as soon as none is unanswered. A burst of `send` then `flush` with no linger
+goes as a few large batches, not one per message; a `flush` with none unanswered goes at once. A batch, once
 sent, never changes: a retry carries its very bytes. Each `flush` keeps its own outcome, told oldest
 first as below: those that joined a batch are told after its first, acked with it or refused with
 it. `in_flight` counts them as before; `MAX_IN_FLIGHT` counts the batches.

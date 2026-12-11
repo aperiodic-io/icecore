@@ -1,0 +1,19 @@
+# The S3 stand-in of the S3 scenarios (tests/acceptance/tiered.rs builds it): s3s-fs (objects
+# as files under a directory) behind its own accept loop, which differs from the `s3s-fs` binary
+# in one line: TCP_NODELAY on every connection (without it a GET on a kept-alive connection waits
+# 40 ms for a delayed ACK). Its own workspace and lockfile, so the node's build never links it.
+[package]
+name = "packs-s3-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+hyper = { version = "1", features = ["server"] }
+hyper-util = { version = "0.1.20", features = ["server-auto", "http1", "http2", "tokio"] }
+s3s = "0.17.0"
+s3s-fs = "0.17.0"
+tokio = { version = "1", features = ["full"] }

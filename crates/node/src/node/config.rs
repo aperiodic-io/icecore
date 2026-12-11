@@ -173,6 +173,23 @@ pub struct NodeConfig {
     /// of logs other nodes accepted are not refused, so a node may hold up to the cap from each.
     #[serde(default = "max_writer_logs_per_stream")]
     pub max_writer_logs_per_stream: u64,
+    /// The most bytes of keys and newest values one compacted stream's map may hold
+    /// (`LocalNode::compacted_full`, docs/MEMORY.md finding 10): a client's put that would grow
+    /// the map past it is refused (`Rejected`), before any side effect, and logged. A put that
+    /// does not grow it, a retry, a peer's copy and repair are never refused, so a map already
+    /// past it (from before the cap, or a copy's) still serves, and only shrinks or holds. The
+    /// map is in RAM whole, and its snapshot is encoded whole beside it every retention pass:
+    /// at the default, 64 MiB of keys and values, about 140 MiB a stream at its peak (the map,
+    /// about 100 B more a key, and the snapshot's 64 MiB). Limitation: a value pins the batch it
+    /// came in, which this does not count (up to `MAX_BATCH_BYTES` a batch).
+    #[serde(default = "compacted_stream_bytes_max")]
+    pub compacted_stream_bytes_max: u64,
+    /// The most batches a live feed holds behind gaps in its writer logs (the sequences of
+    /// batches that landed before their predecessor, 16 bytes each: docs/MEMORY.md finding 9).
+    /// Past it the feed ends with an error, logged; its client opens it again from its cursor,
+    /// so nothing is lost, and a writer that never fills its gap costs a feed at most this.
+    #[serde(default = "max_held_batches_per_feed")]
+    pub max_held_batches_per_feed: u64,
     /// The node keeps the control plane with its peers (`consensus`, `control`): tenants and
     /// their keys are the cluster's own state, and a tenant's key is a token here. Every node
     /// of a cluster has it or none does.
@@ -321,11 +338,10 @@ pub fn classed<'a>(
 }
 
 impl NodeConfig {
-    /// A node's config file, read by a binary of the edition `enterprise`: a file that does
-    /// not say how many copies takes that edition's default (`copies_of`), whatever this
-    /// build's features (a workspace build unifies icecore-cluster's `enterprise` into this
-    /// crate, and the Community binary with it).
-    pub fn parse(bytes: &[u8], enterprise: bool) -> Result<NodeConfig> {
+    /// A node's config file: one that does not say how many copies takes the lesser of three
+    /// and its nodes (`copies_of`), whatever this build's features (a workspace build unifies
+    /// icecore-cluster's `enterprise` into this crate, and the Community binary with it).
+    pub fn parse(bytes: &[u8]) -> Result<NodeConfig> {
         let mut v: serde_json::Value = serde_json::from_slice(bytes)?;
         #[cfg(not(feature = "export"))]
         anyhow::ensure!(
@@ -334,9 +350,12 @@ impl NodeConfig {
         );
         archive_read_as_object_store(&mut v)?;
         packs_gone(&v)?;
+        let nodes = 1 + v
+            .get("peers")
+            .and_then(|p| p.as_array())
+            .map_or(0, Vec::len);
         if let Some(m) = v.as_object_mut() {
-            m.entry("target_copies")
-                .or_insert(copies_of(enterprise).into());
+            m.entry("target_copies").or_insert(copies_of(nodes).into());
         }
         let cfg: NodeConfig = serde_json::from_value(v)?;
         warn_unbounded(&cfg.tokens);
@@ -438,6 +457,8 @@ impl NodeConfig {
             dormant_after_ms: dormant_after_ms(),
             hot_streams_bytes: hot_streams_bytes(),
             max_writer_logs_per_stream: max_writer_logs_per_stream(),
+            compacted_stream_bytes_max: compacted_stream_bytes_max(),
+            max_held_batches_per_feed: max_held_batches_per_feed(),
             control: false,
             audit: false,
             replace_after_ms: None,
@@ -888,6 +909,14 @@ fn max_writer_logs_per_stream() -> u64 {
     1_000_000
 }
 
+fn compacted_stream_bytes_max() -> u64 {
+    64 << 20
+}
+
+fn max_held_batches_per_feed() -> u64 {
+    65_536
+}
+
 fn summary_cache_bytes() -> u64 {
     64 << 20
 }
@@ -918,23 +947,24 @@ pub(super) fn tail_cache_bytes() -> usize {
     plan(16, 64 << 20) as usize
 }
 
-/// Three copies, or one in the Community edition: a node with no peers holds the only one.
-pub fn copies_of(enterprise: bool) -> u8 {
-    if enterprise { 3 } else { 1 }
+/// Three copies, or fewer where there are fewer nodes: a node with no peers holds the only one.
+pub fn copies_of(nodes: usize) -> u8 {
+    nodes.min(3) as u8
 }
 
-/// This build's: a config read by serde alone, `NodeConfig::single`. A binary reads its file
-/// with its own edition's (`NodeConfig::parse`).
+/// This build's: a config read by serde alone, `NodeConfig::single` (a convenience of tests and
+/// the dev gateway: a binary reads its file with `NodeConfig::parse`, which counts the nodes).
 fn copies() -> u8 {
-    copies_of(cfg!(feature = "enterprise"))
+    if cfg!(feature = "enterprise") { 3 } else { 1 }
 }
 
-/// What a Community node refuses (`enterprise` false; the design notes, step G): a config
-/// that needs more than one node, the control plane or tenants, write caching (with one copy
-/// a power cut loses what it acknowledged: lostwrites.feature), and a data directory a cluster
-/// kept, before the node writes anything there.
-pub fn edition(cfg: &NodeConfig, enterprise: bool) -> Result<()> {
-    if enterprise {
+/// What a node on its own refuses (`cluster` false: the one-node binary; the design notes,
+/// "Clustering in Core"): a config that needs more than one node or the control plane, write
+/// caching (with one copy a power cut loses what it acknowledged: lostwrites.feature), and a
+/// data directory a cluster kept, before the node writes anything there. Static scoped tokens
+/// are Core's, one node's too.
+pub fn edition(cfg: &NodeConfig, cluster: bool) -> Result<()> {
+    if cluster {
         return Ok(());
     }
     let copies = (cfg.streams.iter()).find(|(_, c)| c.copies.is_some_and(|n| n > 1));
@@ -943,7 +973,6 @@ pub fn edition(cfg: &NodeConfig, enterprise: bool) -> Result<()> {
         (cfg.target_copies > 1).then(|| format!("target_copies = {}", cfg.target_copies)),
         copies.map(|(k, c)| format!("streams.{k}.copies = {}", c.copies.unwrap())),
         cfg.control.then(|| "control = true".into()),
-        (!cfg.tokens.is_empty()).then(|| "tokens (tenants' scoped tokens)".into()),
         (cfg.object_store.as_ref())
             .filter(|o| !o.destinations.is_empty())
             .map(|_| "object_store.destinations".into()),
@@ -957,14 +986,13 @@ pub fn edition(cfg: &NodeConfig, enterprise: bool) -> Result<()> {
         }),
     ];
     if let Some(what) = asked.into_iter().flatten().next() {
-        bail!("{what} needs the Enterprise edition: a Community node runs alone with one copy");
+        return Err(one_node(what));
     }
     for kept in ["control", "placement.json"] {
         let p = cfg.data_dir.join(kept);
         anyhow::ensure!(
             !p.exists(),
-            "{} is a cluster's (its control plane or placement): opening it needs the Enterprise \
-             edition",
+            "{} is a cluster's (its control plane or placement): {ONE_NODE}",
             p.display()
         );
     }
@@ -1001,27 +1029,30 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What a Community `icecore-node` refuses on its command line, before it writes (step G):
-/// `init --nodes` for more than one node, and `restore --tenant`, a tenants' feature.
-pub fn edition_command(nodes: u32, tenant: bool, enterprise: bool) -> Result<()> {
-    let what = match () {
-        _ if enterprise => return Ok(()),
-        _ if nodes > 1 => format!("--nodes {nodes}"),
-        _ if tenant => "--tenant".into(),
-        _ => return Ok(()),
-    };
-    bail!("{what} needs the Enterprise edition: a Community node runs alone with one copy")
+/// What a Community `icecore-node` refuses on its command line, before it writes: `init --nodes`
+/// for more than one node (a cluster is `icecore-node`'s), and `restore --tenant`, a tenants'
+/// feature (Enterprise's, and a node without tenants has none whichever binary).
+pub fn edition_command(nodes: u32, tenant: bool, cluster: bool) -> Result<()> {
+    match () {
+        _ if nodes > 1 && !cluster => Err(one_node(format!("--nodes {nodes}"))),
+        _ if tenant && !cluster => Err(needs_enterprise("--tenant")),
+        _ => Ok(()),
+    }
 }
 
 /// What a Community node refuses to serve (`enterprise` false; the design notes, step G):
 /// a request only a cluster or its tenants make, answered by saying so. A request of the frame
 /// `kind`, or the control request `c` once it is parsed. (`Scope` is answered: no key is taken,
 /// which a gateway tells its client as a bad key.)
-pub fn edition_serves(kind: Kind, c: Option<&Control>, enterprise: bool) -> Result<()> {
-    let what = match (kind_edition(kind), c.map(control_edition)) {
-        _ if enterprise => return Ok(()),
-        (Edition::Enterprise(what), _) | (_, Some(Edition::Enterprise(what))) => what,
-        _ => return Ok(()),
-    };
-    bail!("{what} needs the Enterprise edition: a Community node runs alone with one copy")
+pub fn edition_serves(kind: Kind, c: Option<&Control>, cluster: bool) -> Result<()> {
+    if cluster {
+        return Ok(());
+    }
+    match (kind_edition(kind), c.map(control_edition)) {
+        (Edition::Cluster(what), _) | (_, Some(Edition::Cluster(what))) => Err(one_node(what)),
+        (Edition::Enterprise(what), _) | (_, Some(Edition::Enterprise(what))) => {
+            Err(needs_enterprise(what))
+        }
+        _ => Ok(()),
+    }
 }

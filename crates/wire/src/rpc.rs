@@ -545,25 +545,47 @@ impl RpcClient {
     /// A request and its answer as the node sent it, `Kind::Error` included (a node that
     /// passes the answer on does not read it): an error here is the connection's.
     pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
+        let start = crate::clock::now();
+        let sent = tokio::time::timeout(timeout, self.enqueue(kind, body)).await;
+        let (id, rx) = sent.map_err(|_| anyhow!("rpc timeout after {timeout:?}"))??;
+        self.wait(
+            id,
+            rx,
+            (start + timeout).saturating_duration_since(crate::clock::now()),
+            timeout,
+        )
+        .await
+    }
+
+    /// `raw`'s request on the connection's way out: frames enqueued one after another leave in
+    /// that order. Its answer is `wait`'s.
+    pub async fn enqueue(
+        &self,
+        kind: Kind,
+        body: bytes::Bytes,
+    ) -> Result<(u64, oneshot::Receiver<Frame>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, tx);
         // (registered, then checked: the reader marks the connection closed before it lets go
         // of those waiting, so one that ends after this check drops this one too)
-        if self.is_closed() {
+        if self.is_closed() || self.tx.send(Frame::new(kind, id, body)).await.is_err() {
             self.pending.lock().remove(&id);
             bail!("connection closed");
         }
-        let res = tokio::time::timeout(timeout, async {
-            self.tx
-                .send(Frame::new(kind, id, body))
-                .await
-                .map_err(|_| anyhow!("connection closed"))?;
-            rx.await.map_err(|_| anyhow!("connection closed"))
-        })
-        .await;
-        match res {
-            Ok(r) => r,
+        Ok((id, rx))
+    }
+
+    /// The answer to request `id` (`enqueue`), within `left` (`timeout`: what the error says).
+    pub async fn wait(
+        &self,
+        id: u64,
+        rx: oneshot::Receiver<Frame>,
+        left: Duration,
+        timeout: Duration,
+    ) -> Result<Frame> {
+        match tokio::time::timeout(left, rx).await {
+            Ok(r) => r.map_err(|_| anyhow!("connection closed")),
             Err(_) => {
                 self.pending.lock().remove(&id);
                 bail!("rpc timeout after {timeout:?}")

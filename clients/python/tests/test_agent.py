@@ -5,9 +5,11 @@ features/clients.feature."""
 import threading
 import time
 import unittest
+import unittest.mock
 from urllib.parse import unquote
 
 from fake import Fake
+import icecore
 from icecore import Message, Icecore, inbox, session
 
 
@@ -65,6 +67,33 @@ class Agents(unittest.TestCase):
         t0 = time.monotonic()
         self.assertIsNone(asker.reply(id, timeout=0.3))
         self.assertLess(time.monotonic() - t0, 2)
+
+    def test_the_deadline_is_checked_between_reads_and_bounds_each_wait(self):
+        # Why: the clock was read only after an empty page, so unrelated replies kept a wait
+        # reading past its deadline (audit 2026-12-10, finding 3). Clock-controlled: each read
+        # takes 0.4 s. The first read is always made (a zero timeout still looks once); each
+        # later one waits no longer than the budget left, and none starts after it.
+        s = Fake(page_size=1)
+        self.addCleanup(s.close)
+        c = Icecore(s.url, "good", backoff=0.001)
+        for i in range(3):
+            c.append("acme/agents/c9/replies", Message(f"other{i}", "", b"x").encode())
+        c.append("acme/agents/c9/replies", Message("want", "", b"yes").encode())
+        for timeout, waits in [(0, []), (1, [0.6, 0.2])]:
+            asker = c.requester("acme/agents/c9/replies", cursor="")
+            now, waited, real = [0.0], [], c.read
+
+            def read(*a, **k):
+                waited.append(k.get("timeout"))
+                now[0] += 0.4
+                return real(*a, **k)
+
+            clock = unittest.mock.Mock(monotonic=lambda: now[0], sleep=lambda d: now.__setitem__(0, now[0] + d))
+            with unittest.mock.patch.object(c, "read", read), unittest.mock.patch.object(icecore, "time", clock):
+                self.assertIsNone(asker.reply("want", timeout=timeout))
+            self.assertEqual(len(waited), 1 + len(waits), timeout)
+            for got, want in zip(waited[1:], waits):
+                self.assertAlmostEqual(got, want)
 
     def test_a_duplicate_reply_and_a_late_one_are_never_taken_for_the_next_request(self):
         # Why: an agent that dies before its commit answers again; a request given up is

@@ -44,7 +44,7 @@ func TestABatchGoesAtOnceWhileTheWindowHasRoomForIt(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw := 14 + size
-			holds := busy >= 8 && batches < 128 && bytes+raw <= 8<<20
+			holds := busy >= CoalesceAt && batches < 128 && bytes+raw <= 8<<20
 			joins := holds && held && heldEvents < 4096 && heldBytes+raw <= 1<<20
 			goes := holds || n == 0 || (batches < 128 && bytes+len(b) <= 8<<20)
 			// (one that goes has all the time it takes; one that waits waits for good)

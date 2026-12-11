@@ -47,8 +47,11 @@ const (
 	// CoalesceAt is how many of a producer's appends may be unanswered before Flush stops
 	// sending each batch at once: past it, what Flush is given joins one batch held until fewer
 	// are (or until it is full), so a burst without linger goes as a few large batches, not
-	// thousands of tiny ones that saturate the node. Below it a Flush sends at once.
-	CoalesceAt = 8
+	// thousands of tiny ones that saturate the node. With none unanswered a Flush sends at once.
+	// One, not 8: at 8 a burst's first 8 Flushes went as batches of one and steady state at
+	// rate × ack time / 8 events a batch; 1 matched or beat 8 on every perf-gate row, low-load
+	// latency included.
+	CoalesceAt = 1
 	// MaxBatchEvents is the events per batch before IsFull asks for a flush.
 	MaxBatchEvents = 4096
 	// MaxBatchBytes is the bytes per batch before IsFull asks for a flush.
@@ -175,10 +178,17 @@ func Committed(or Start) Start { return Start{kind: startCommitted, or: &or} }
 
 // conn is one multiplexed connection: many requests in flight, responses matched by req_id.
 type conn struct {
-	nc      net.Conn
-	wmu     sync.Mutex
-	mu      sync.Mutex
-	pending map[uint64]chan frame
+	nc net.Conn
+	mu sync.Mutex
+	// the frames begun and not yet taken by the writer, in the order begun, and its wake-up
+	wq   []outFrame
+	wake chan struct{}
+	// the requests unanswered, by req_id
+	pending map[uint64]request
+	// the earliest deadline the writer's timer is set for (zero: none), and whether a request
+	// begun since wants it sooner
+	armed time.Time
+	rearm bool
 	// a live feed's frames, by its req_id (its reader takes them: a full one holds this
 	// connection's reads, and so the node's sends)
 	feeds  map[uint64]chan frame
@@ -191,10 +201,29 @@ type conn struct {
 	out     int
 }
 
-// waiter is an append waiting for its frame: its Append body, and where its answer goes.
+// request is a request unanswered: what takes its answer (the node's frame, or the error of its
+// deadline or of the connection), and its deadline (zero: none).
+type request struct {
+	answer   func(frame, error)
+	deadline time.Time
+}
+
+// errNoAnswer is a request's answer at its deadline.
+var errNoAnswer = fmt.Errorf("icecore: no answer in time: %w", context.DeadlineExceeded)
+
+// waiter is an append waiting for its frame: its Append body, and what takes its answer.
 type waiter struct {
-	body []byte
-	ch   chan answer
+	body   []byte
+	answer func(answer)
+}
+
+// outFrame is a frame begun, for the writer: its body is sent as it is, and the earliest
+// deadline of those it takes at once bounds their write.
+type outFrame struct {
+	kind     byte
+	id       uint64
+	body     []byte
+	deadline time.Time
 }
 
 type answer struct {
@@ -220,13 +249,13 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 	if err != nil {
 		return nil, err
 	}
-	c := &conn{nc: nc, pending: map[uint64]chan frame{}, feeds: map[uint64]chan frame{}, nextID: 1, done: make(chan struct{})}
-	go c.readLoop()
+	c := newConn(nc)
 	body, _ := json.Marshal(hello{Token: token, Protocol: peerProtocol})
 	// the node answers an accepted hello with an Ack of its protocol (empty before AppendMany)
 	// and closes the connection otherwise; one below this client's would close it on a frame of
 	// appends, and no release kept is one
-	f, err := c.call(ctx, kindHello, body)
+	d, _ := ctx.Deadline()
+	f, err := c.call(ctx, d, kindHello, body)
 	if err != nil {
 		c.fail(err)
 		return nil, fmt.Errorf("icecore: hello to %s: %w", addr, err)
@@ -241,6 +270,102 @@ func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, e
 		return nil, err
 	}
 	return c, nil
+}
+
+// newConn runs a connection over nc: its reader, and its writer.
+func newConn(nc net.Conn) *conn {
+	c := &conn{nc: nc, pending: map[uint64]request{}, feeds: map[uint64]chan frame{}, nextID: 1,
+		done: make(chan struct{}), wake: make(chan struct{}, 1)}
+	go c.readLoop()
+	go c.writeLoop()
+	return c
+}
+
+// writeLoop writes the frames begun, in their order: all that queued while it wrote the last go
+// in one writev, under one write deadline (a writev and a deadline per frame were a fifth
+// of the client's CPU). Its timer answers the requests past their deadlines (expire).
+func (c *conn) writeLoop() {
+	var q []outFrame
+	var hdrs []byte
+	var bufs net.Buffers
+	deadlined := false
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.wake:
+		case <-timer.C:
+			c.expire(timer)
+			continue
+		case <-c.done:
+			return
+		}
+		c.mu.Lock()
+		q, c.wq = c.wq, q[:0]
+		if c.rearm {
+			c.rearm = false
+			timer.Reset(time.Until(c.armed))
+		}
+		c.mu.Unlock()
+		if len(q) == 0 {
+			continue
+		}
+		var d time.Time
+		hdrs, bufs = hdrs[:0], bufs[:0]
+		for _, f := range q {
+			hdrs = appendHeader(hdrs, f.kind, f.id, len(f.body))
+			if !f.deadline.IsZero() && (d.IsZero() || f.deadline.Before(d)) {
+				d = f.deadline
+			}
+		}
+		for i, f := range q {
+			bufs = append(bufs, hdrs[13*i:13*i+13])
+			if len(f.body) > 0 {
+				bufs = append(bufs, f.body)
+			}
+		}
+		// (a frame's deadline is its own, not the later frames': one without leaves it cleared)
+		if !d.IsZero() || deadlined {
+			_ = c.nc.SetWriteDeadline(d)
+			deadlined = !d.IsZero()
+		}
+		w := bufs // (WriteTo consumes its slice: bufs keeps the room)
+		_, err := w.WriteTo(c.nc)
+		clear(q)
+		clear(bufs)
+		if err != nil {
+			c.fail(err)
+			return
+		}
+	}
+}
+
+// expire answers the requests past their deadlines, each once (no answer comes to one after),
+// and sets the timer for the earliest left: one timer a connection, not one a request (a
+// context with a timeout a request was 8% of the client's CPU).
+func (c *conn) expire(timer *time.Timer) {
+	now := time.Now()
+	var late []func(frame, error)
+	c.mu.Lock()
+	c.armed, c.rearm = time.Time{}, false
+	for id, r := range c.pending {
+		switch {
+		case r.deadline.IsZero():
+		case !r.deadline.After(now):
+			late = append(late, r.answer)
+			delete(c.pending, id)
+		case c.armed.IsZero() || r.deadline.Before(c.armed):
+			c.armed = r.deadline
+		}
+	}
+	if !c.armed.IsZero() {
+		timer.Reset(c.armed.Sub(now))
+	}
+	c.mu.Unlock()
+	for _, a := range late {
+		a(frame{}, errNoAnswer)
+	}
 }
 
 func (c *conn) readLoop() {
@@ -267,15 +392,18 @@ func (c *conn) readLoop() {
 		}
 		id := binary.LittleEndian.Uint64(hdr[5:13])
 		c.mu.Lock()
-		ch, call := c.pending[id]
+		r, call := c.pending[id]
 		delete(c.pending, id)
+		var feed chan frame
 		if !call {
-			ch = c.feeds[id]
+			feed = c.feeds[id]
 		}
 		c.mu.Unlock()
-		if ch != nil {
+		if call {
+			r.answer(frame{hdr[4], body}, nil)
+		} else if feed != nil {
 			select {
-			case ch <- frame{hdr[4], body}:
+			case feed <- frame{hdr[4], body}:
 			case <-c.done:
 				return
 			}
@@ -283,70 +411,89 @@ func (c *conn) readLoop() {
 	}
 }
 
+// fail closes the connection, once, and answers every request unanswered with its error (in a
+// goroutine of its own: a caller may hold what an answer takes).
 func (c *conn) fail(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.err == nil {
-		c.err = fmt.Errorf("icecore: connection closed: %w", err)
-		close(c.done)
-		c.nc.Close()
-	}
-}
-
-func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return frame{}, c.err
+		return
 	}
-	id := c.nextID
-	c.nextID++
-	ch := make(chan frame, 1)
-	c.pending[id] = ch
+	c.err = fmt.Errorf("icecore: connection closed: %w", err)
+	close(c.done)
+	c.nc.Close()
+	pending := c.pending
+	c.pending = map[uint64]request{}
 	c.mu.Unlock()
-	forget := func() {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-	}
-	c.wmu.Lock()
-	d, ok := ctx.Deadline()
-	if ok {
-		_ = c.nc.SetWriteDeadline(d)
-	}
-	err := writeFrame(c.nc, kind, id, body)
-	if ok { // (this request's, not the shared connection's later writes')
-		_ = c.nc.SetWriteDeadline(time.Time{})
-	}
-	c.wmu.Unlock()
+	go func() {
+		for _, r := range pending {
+			r.answer(frame{}, c.err)
+		}
+	}()
+}
+
+// call sends a request and waits for its answer, until deadline d (zero: none) or ctx's end.
+func (c *conn) call(ctx context.Context, d time.Time, kind byte, body []byte) (frame, error) {
+	ch := make(chan answer, 1)
+	id, err := c.begin(kind, body, d, func(f frame, err error) { ch <- answer{f, err} })
 	if err != nil {
-		forget()
-		c.fail(err)
 		return frame{}, err
 	}
 	select {
-	case f := <-ch:
-		if f.kind == kindError {
-			return f, fmt.Errorf("icecore: remote error: %s", f.body)
+	case a := <-ch:
+		if a.err == nil && a.f.kind == kindError {
+			a.err = fmt.Errorf("icecore: remote error: %s", a.f.body)
 		}
-		return f, nil
-	case <-c.done:
-		return frame{}, c.err
+		return a.f, a.err
 	case <-ctx.Done():
-		forget()
+		c.forget(id)
 		return frame{}, ctx.Err()
 	}
 }
 
-// send writes one frame on id, as a feed's change.
-func (c *conn) send(kind byte, id uint64, body []byte) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	err := writeFrame(c.nc, kind, id, body)
-	if err != nil {
-		c.fail(err)
+// begin queues a request for the writer, its answer to `answer` once (the node's; or, past
+// deadline d, errNoAnswer; or the connection's error): requests begun one after another leave in
+// that order.
+func (c *conn) begin(kind byte, body []byte, d time.Time, answer func(frame, error)) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return 0, c.err
 	}
-	return err
+	id := c.nextID
+	c.nextID++
+	c.pending[id] = request{answer, d}
+	if !d.IsZero() && (c.armed.IsZero() || d.Before(c.armed)) {
+		c.armed, c.rearm = d, true
+	}
+	c.queue(kind, id, body, d)
+	return id, nil
+}
+
+// queue puts a frame behind those begun (c.mu held), and wakes the writer.
+func (c *conn) queue(kind byte, id uint64, body []byte, d time.Time) {
+	c.wq = append(c.wq, outFrame{kind, id, body, d})
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *conn) forget(id uint64) {
+	c.mu.Lock()
+	delete(c.pending, id)
+	c.mu.Unlock()
+}
+
+// send queues one frame on id, as a feed's change.
+func (c *conn) send(kind byte, id uint64, body []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	c.queue(kind, id, body, time.Time{})
+	return nil
 }
 
 // Client talks to every node of one cluster; connections are opened on first use.
@@ -451,7 +598,8 @@ func (cl *Client) dial(ctx context.Context, i int) (*conn, error) {
 	return c, err
 }
 
-func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
+// link is node i's connection, dialled by deadline d if it has none open.
+func (cl *Client) link(ctx context.Context, i int, d time.Time) (*conn, error) {
 	l := &cl.links[i]
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -462,6 +610,8 @@ func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
 			return l.c, nil
 		}
 	}
+	ctx, cancel := context.WithDeadline(ctx, d)
+	defer cancel()
 	c, err := cl.dial(ctx, i)
 	if err != nil {
 		return nil, err
@@ -472,14 +622,18 @@ func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
 
 // call sends one request to node i; on any failure it drops the link, so a hung connection
 // is not reused.
+// Its deadline is the connection's to keep: a context a request only when the caller's ctx has
+// a deadline of its own.
 func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (frame, error) {
-	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
-	defer cancel()
-	c, err := cl.link(ctx, i)
+	d := time.Now().Add(cl.rpcTimeout())
+	if cd, ok := ctx.Deadline(); ok && cd.Before(d) {
+		d = cd
+	}
+	c, err := cl.link(ctx, i, d)
 	if err != nil {
 		return frame{}, notSent{err}
 	}
-	f, err := c.call(ctx, kind, body)
+	f, err := c.call(ctx, d, kind, body)
 	if err != nil {
 		cl.drop(i, c, err)
 	}
@@ -510,7 +664,8 @@ func (cl *Client) drop(i int, c *conn, err error) {
 func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
 	defer cancel()
-	c, err := cl.link(ctx, i)
+	d, _ := ctx.Deadline()
+	c, err := cl.link(ctx, i, d)
 	if err != nil {
 		return frame{}, err
 	}
@@ -518,16 +673,54 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 		return cl.call(ctx, i, kindAppend, body)
 	}
 	ch := make(chan answer, 1)
+	cl.queue(i, c, body, func(a answer) { ch <- a })
+	return awaitAnswer(ctx, ch)
+}
+
+// queue puts an append in c's next frame to node i, behind what waits already, now: appends
+// queued in an order leave in it. Its answer goes to `answer`, once, from the connection's reader
+// (not a goroutine an append).
+func (cl *Client) queue(i int, c *conn, body []byte, answer func(answer)) {
 	c.qmu.Lock()
-	c.waiting = append(c.waiting, waiter{body, ch})
-	start := c.out < cl.AppendWindow
-	if start {
-		c.out++
-	}
+	c.waiting = append(c.waiting, waiter{body, answer})
+	failed, err := cl.pump(i, c)
 	c.qmu.Unlock()
-	if start {
-		go cl.flush(i, c)
+	if len(failed) > 0 { // (the connection's end: not under what the caller holds)
+		go tell(failed, err)
 	}
+}
+
+// queueNow is appendOnce's queue on the connection node i has open, without waiting: false if
+// it has none (or appends go alone). A batch sent where nothing may wait (gate.send, under its
+// lock) is queued so, in its place among the producer's batches.
+func (cl *Client) queueNow(i int, body []byte, answer func(answer)) bool {
+	if cl.AppendWindow <= 0 {
+		return false
+	}
+	l := &cl.links[i]
+	l.mu.Lock()
+	c := l.c
+	l.mu.Unlock()
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	cl.queue(i, c, body, answer)
+	return true
+}
+
+// tell answers each of `ws` with err.
+func tell(ws []waiter, err error) {
+	for _, w := range ws {
+		w.answer(answer{err: err})
+	}
+}
+
+func awaitAnswer(ctx context.Context, ch chan answer) (frame, error) {
 	select {
 	case a := <-ch:
 		return a.f, a.err
@@ -536,9 +729,37 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 	}
 }
 
-// flush sends node i what waits for it on c, a frame at a time, until nothing does: a frame of
-// one as an Append. Ack k is append k's, and an answer that is not one ack each fails them all:
-// each is then retried on its own (append).
+// pump sends node i what waits for it on c, a frame at a time, while fewer than AppendWindow
+// frames are unanswered (c.qmu held): a frame of one as an Append. Ack k is append k's, and an
+// answer that is not one ack each fails them all: each is then retried on its own (append). The
+// appends of frames it could not send, the connection closed, are its result, to be told so.
+func (cl *Client) pump(i int, c *conn) ([]waiter, error) {
+	var failed []waiter
+	var err error
+	for len(c.waiting) > 0 && c.out < cl.AppendWindow {
+		n := frameOf(c.waiting)
+		group := c.waiting[:n:n]
+		c.waiting = c.waiting[n:]
+		kind, body := byte(kindAppend), group[0].body
+		if n > 1 {
+			bodies := make([][]byte, n)
+			for k, w := range group {
+				bodies[k] = w.body
+			}
+			kind, body = kindAppendMany, encodeAppendMany(bodies)
+		}
+		_, err = c.begin(kind, body, time.Now().Add(cl.rpcTimeout()), func(f frame, err error) {
+			cl.answered(i, c, kind, group, f, err)
+		})
+		if err != nil {
+			failed = append(failed, group...)
+			continue
+		}
+		c.out++
+	}
+	return failed, err
+}
+
 // frameOf is how many of the appends waiting go in the next frame: as many as a frame holds, of
 // its bytes and its parts, and at least one.
 func frameOf(waiting []waiter) int {
@@ -550,48 +771,34 @@ func frameOf(waiting []waiter) int {
 	return n
 }
 
-func (cl *Client) flush(i int, c *conn) {
-	for {
-		c.qmu.Lock()
-		if len(c.waiting) == 0 {
-			c.out--
-			c.qmu.Unlock()
-			return
-		}
-		n := frameOf(c.waiting)
-		group := append([]waiter(nil), c.waiting[:n]...)
-		c.waiting = c.waiting[n:]
-		c.qmu.Unlock()
-		kind, body := byte(kindAppend), group[0].body
-		if n > 1 {
-			bodies := make([][]byte, n)
-			for k, w := range group {
-				bodies[k] = w.body
-			}
-			kind, body = kindAppendMany, encodeAppendMany(bodies)
-		}
-		ctx, cancel := context.WithTimeout(cl.ctx, cl.rpcTimeout())
-		f, err := c.call(ctx, kind, body)
-		cancel()
-		if err != nil {
-			cl.drop(i, c, err)
-		}
-		acks := [][]byte{f.body}
-		if err == nil && kind == kindAppendMany {
-			if f.kind != kindAck {
-				err = fmt.Errorf("icecore: unexpected frame kind %d", f.kind)
-			} else {
-				acks, err = decodeAcks(f.body, n)
-			}
-		}
-		for k, w := range group {
-			if err != nil {
-				w.ch <- answer{err: err}
-			} else {
-				w.ch <- answer{f: frame{f.kind, acks[k]}}
-			}
+// answered tells a frame's appends its answer, once its slot is free and the next frame sent.
+func (cl *Client) answered(i int, c *conn, kind byte, group []waiter, f frame, err error) {
+	if err == nil && f.kind == kindError {
+		err = fmt.Errorf("icecore: remote error: %s", f.body)
+	}
+	if err != nil {
+		cl.drop(i, c, err)
+	}
+	acks := [][]byte{f.body}
+	if err == nil && kind == kindAppendMany {
+		if f.kind != kindAck {
+			err = fmt.Errorf("icecore: unexpected frame kind %d", f.kind)
+		} else {
+			acks, err = decodeAcks(f.body, len(group))
 		}
 	}
+	c.qmu.Lock()
+	c.out--
+	failed, ferr := cl.pump(i, c)
+	c.qmu.Unlock()
+	for k, w := range group {
+		if err != nil {
+			w.answer(answer{err: err})
+		} else {
+			w.answer(answer{f: frame{f.kind, acks[k]}})
+		}
+	}
+	tell(failed, ferr)
 }
 
 // control sends a control request to the first node that answers, from `start` round-robin.
@@ -658,43 +865,70 @@ var ErrStillInFlight = errors.New("icecore: append outcome unknown so far, sent 
 // Refused after an attempt whose outcome was unknown, its error is ErrOutcomeUnknown: that
 // attempt may have stored it (the Pipeline model's `unsure`).
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
-	ctx, cancel := context.WithTimeout(ctx, cl.appendDeadline())
+	return cl.appendQueued(ctx, time.Now(), preferred, batch, copies, nil)
+}
+
+// tries is an append's attempts so far: how many, whether one may have stored it (answered
+// Unknown, or failed once it may have been sent), and why the last did not settle it.
+type tries struct {
+	attempt int
+	unknown bool
+	last    error
+}
+
+// settle takes attempt t.attempt's answer: whether it settles the append, and its outcome.
+func (t *tries) settle(f frame, err error) (bool, error) {
+	switch {
+	case errors.Is(err, ErrOldProtocol):
+		// a deployment to fix, not a node to fail over from (it was sent nothing); the
+		// answer only if no attempt before may have stored it
+		if t.unknown {
+			return true, fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, t.attempt, t.last, err)
+		}
+		return true, err
+	case err != nil:
+		t.last, t.unknown = err, true
+	case f.kind != kindAck || len(f.body) != 10:
+		t.last = fmt.Errorf("icecore: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
+	case f.body[0] <= 1: // Ok, Duplicate
+		return true, nil
+	// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
+	// stored it (the Pipeline model's `unsure`)
+	case (f.body[0] == 2 || f.body[0] == 4) && t.unknown:
+		return true, fmt.Errorf("%w after %d attempts: %v, then refused (status %d)", ErrOutcomeUnknown, t.attempt, t.last, f.body[0])
+	case f.body[0] == 2 || f.body[0] == 4:
+		return true, fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
+	default: // Unknown: fewer copies than asked; retry
+		t.unknown = true
+		t.last = fmt.Errorf("icecore: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
+	}
+	return false, nil
+}
+
+// appendQueued is append, begun at `start`, its first attempt at its preferred node answered
+// already (queueNow) unless first is nil.
+func (cl *Client) appendQueued(ctx context.Context, start time.Time, preferred int, batch []byte, copies byte, first *answer) error {
+	ctx, cancel := context.WithDeadline(ctx, start.Add(cl.appendDeadline()))
 	defer cancel()
 	body := encodeAppend(copies, batch)
 	n := len(cl.addrs)
 	node := preferred % n
-	var last error
-	// whether an attempt may have stored it: answered Unknown, or failed once it may have been sent
-	unknown := false
-	for attempt := 1; ; attempt++ {
-		f, err := cl.appendOnce(ctx, node, body)
-		switch {
-		case errors.Is(err, ErrOldProtocol):
-			// a deployment to fix, not a node to fail over from (it was sent nothing); the
-			// answer only if no attempt before may have stored it
-			if unknown {
-				return fmt.Errorf("%w after %d attempts: %v, then %v", ErrOutcomeUnknown, attempt, last, err)
-			}
+	var t tries
+	for t.attempt = 1; ; t.attempt++ {
+		var f frame
+		var err error
+		if t.attempt == 1 && first != nil {
+			f, err = first.f, first.err
+		} else {
+			f, err = cl.appendOnce(ctx, node, body)
+		}
+		if done, err := t.settle(f, err); done {
 			return err
-		case err != nil:
-			last, unknown = err, true
-		case f.kind != kindAck || len(f.body) != 10:
-			last = fmt.Errorf("icecore: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
-		case f.body[0] <= 1: // Ok, Duplicate
-			return nil
-		// Conflict, Rejected: none of it stored, unless an attempt before whose outcome was unknown
-		// stored it (the Pipeline model's `unsure`)
-		case (f.body[0] == 2 || f.body[0] == 4) && unknown:
-			return fmt.Errorf("%w after %d attempts: %v, then refused (status %d)", ErrOutcomeUnknown, attempt, last, f.body[0])
-		case f.body[0] == 2 || f.body[0] == 4:
-			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
-		default: // Unknown: fewer copies than asked; retry
-			unknown = true
-			last = fmt.Errorf("icecore: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("icecore: append outcome unknown after %d attempts: %w", attempt, last)
+			return fmt.Errorf("icecore: append outcome unknown after %d attempts: %w", t.attempt, t.last)
 		}
+		attempt := t.attempt
 		node = (node + 1) % n
 		if attempt%n == 0 {
 			select {
@@ -1226,22 +1460,39 @@ type held struct {
 
 // send sends b in the background, its outcome on ch, counted unanswered meanwhile (g.mu held).
 // Its answer sends the batch held once fewer than CoalesceAt are unanswered.
+// Its first attempt is queued now, under the lock, on its node's open connection: a writer's
+// batches leave in sequence (the Rust SDK's model_send_order;
+// TestAWritersBatchesReachTheNodeInSequenceOrder). The connection's reader takes its answer: a
+// goroutine only for the attempts after one that did not settle it.
 func (g *gate) send(cl *Client, node int, copies byte, b []byte, ch chan error) {
 	g.busy++
-	go func() {
-		var err error
-		if g.appendFn != nil {
-			err = g.appendFn(b)
-		} else {
-			err = cl.append(cl.ctx, node, b, copies)
+	if g.appendFn != nil {
+		go func() { g.answered(cl, node, copies, g.appendFn(b), ch) }()
+		return
+	}
+	start := time.Now()
+	queued := cl.queueNow(node%len(cl.addrs), encodeAppend(copies, b), func(a answer) {
+		t := tries{attempt: 1}
+		if done, err := t.settle(a.f, a.err); done {
+			g.answered(cl, node, copies, err, ch)
+			return
 		}
-		g.mu.Lock()
-		if g.busy--; g.busy < CoalesceAt {
-			g.launch(cl, node, copies)
-		}
-		g.mu.Unlock()
-		ch <- err
-	}()
+		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, &a), ch) }()
+	})
+	if !queued {
+		go func() { g.answered(cl, node, copies, cl.appendQueued(cl.ctx, start, node, b, copies, nil), ch) }()
+	}
+}
+
+// answered takes an append's outcome: one fewer unanswered, the batch held sent if that leaves
+// fewer than CoalesceAt, and the outcome told.
+func (g *gate) answered(cl *Client, node int, copies byte, err error, ch chan error) {
+	g.mu.Lock()
+	if g.busy--; g.busy < CoalesceAt {
+		g.launch(cl, node, copies)
+	}
+	g.mu.Unlock()
+	ch <- err
 }
 
 // launch sends the batch held, if one is (g.mu held): its events encoded once, the bytes every
@@ -1773,6 +2024,11 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 		if dedup != nil && c.seen == nil {
 			c.seen = c.newWindow(dedup[0], dedup[1])
 		}
+		// rule known (crates/models/src/dedup_read.rs): no node said whether the stream keeps a
+		// window; read without it, a copy it would skip is delivered
+		if err != nil && c.seen == nil && c.dedupCap > 0 {
+			return nil, 0, fmt.Errorf("icecore: a read of %s waits for a node that says its dedup window: %w", c.stream, err)
+		}
 		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
 	}
 	// (before its first delivery: what its cursor is past, indexed, rule rebuild; with no node
@@ -2139,60 +2395,174 @@ func (c *Consumer) Commit(ctx context.Context) error {
 	return c.cl.commit(ctx, c.node, c.stream, c.group, c.cursor, *c.generation)
 }
 
-// Follow is a live feed of a set of streams on one node, on a connection of its own; the
-// node carries the streams it does not hold. One feed takes any number of streams.
+// Follow is a live feed of a set of streams: a feed of each stream on its preferred node, one
+// connection a node, merged here; a node carries the streams it does not hold. One
+// feed on one node for the whole set put every subscriber of the same list on one node.
 type Follow struct {
-	c       *conn
-	id      uint64
-	ch      chan frame
-	mu      sync.Mutex // members: Next writes it, Members may read it from another goroutine
+	cl    *Client
+	ch    chan frame    // every part's frames, each part's in its order
+	ended chan struct{} // closed when a part ends, or by Close
+	once  sync.Once
+	err   error
+
+	mu      sync.Mutex // members, parts, routes: Next and Change write them, Members reads
 	members map[string]bool
+	parts   map[int]*followPart // by the preferred node of its streams
+	routes  map[string]int      // each stream added, to its part: its changes go there
 }
 
-// Follow opens a feed of streams on the first node that takes it, from the first stream's
-// preferred one. When it ends (Next's error), open it again with Members. A feed is live and
-// has no position: one opened again starts from its new node's now, so it can miss what was
-// written while none was open, and can give again an event the last one gave, one that landed
-// on its new node after it opened (repair bringing a copy there late). Tell such an event by
-// its (Stream, Writer, Epoch, Seq); read with a Consumer for every event once.
+// followPart is one node's feed of a Follow's streams.
+type followPart struct {
+	c  *conn
+	id uint64
+}
+
+// Follow opens a feed of streams, each on its preferred node (or the next that takes it). When
+// it ends (Next's error), open it again with Members. A feed is live and has no position: one
+// opened again starts from its new nodes' now, so it can miss what was written while none was
+// open, and can give again an event the last one gave, one that landed on its new node after it
+// opened (repair bringing a copy there late). Tell such an event by its (Stream, Writer, Epoch,
+// Seq); read with a Consumer for every event once. Events of one stream come in order; of two,
+// in no order.
 func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error) {
-	body, _ := json.Marshal(subscribeMany{Add: streams})
-	first := 0
-	if len(streams) > 0 {
-		first = cl.preferred(streams[0])
-	}
-	var last error
-	for i := range cl.links {
-		f, err := cl.follow(ctx, (first+i)%len(cl.links), body)
-		if err == nil {
-			return f, nil
+	f := &Follow{cl: cl, ch: make(chan frame, 64), ended: make(chan struct{}),
+		members: map[string]bool{}, parts: map[int]*followPart{}, routes: map[string]int{}}
+	by, order := map[int][]string{}, []int{}
+	for _, s := range streams {
+		n := cl.preferred(s)
+		if _, ok := by[n]; !ok {
+			order = append(order, n)
 		}
-		last = err
+		by[n] = append(by[n], s)
 	}
-	return nil, fmt.Errorf("icecore: no node took the feed: %w", last)
-}
-
-func (cl *Client) follow(ctx context.Context, i int, body []byte) (*Follow, error) {
-	c, err := cl.dial(ctx, i)
-	if err != nil {
-		return nil, err
+	if len(order) == 0 {
+		order = []int{0} // (an empty set: one feed, which a change fills)
 	}
-	f := &Follow{c: c, ch: make(chan frame, 64), members: map[string]bool{}}
-	c.mu.Lock()
-	f.id = c.nextID
-	c.nextID++
-	c.feeds[f.id] = f.ch
-	c.mu.Unlock()
-	if err := c.send(kindSubscribeMany, f.id, body); err != nil {
-		return nil, err
+	for _, n := range order {
+		if err := f.open(ctx, n, by[n]); err != nil {
+			f.end(err)
+			return nil, fmt.Errorf("icecore: no node took the feed: %w", err)
+		}
 	}
 	return f, nil
 }
 
-// Change adds and removes streams (removes first); Next gives its answer's parts.
+// open opens the part of node `node`'s streams `add` there, or on the next node that takes it.
+func (f *Follow) open(ctx context.Context, node int, add []string) error {
+	body, _ := json.Marshal(subscribeMany{Add: add})
+	var last error
+	for i := range f.cl.links {
+		c, err := f.cl.dial(ctx, (node+i)%len(f.cl.links))
+		if err != nil {
+			last = err
+			continue
+		}
+		sub := make(chan frame, 64)
+		c.mu.Lock()
+		id := c.nextID
+		c.nextID++
+		c.feeds[id] = sub
+		c.mu.Unlock()
+		if err := c.send(kindSubscribeMany, id, body); err != nil {
+			c.fail(err)
+			last = err
+			continue
+		}
+		f.parts[node] = &followPart{c, id}
+		for _, s := range add {
+			f.routes[s] = node
+		}
+		go f.forward(c, sub)
+		return nil
+	}
+	return last
+}
+
+// forward passes a part's frames on, in its order; the part's connection gone ends the Follow.
+func (f *Follow) forward(c *conn, sub chan frame) {
+	for {
+		select {
+		case fr := <-sub:
+			select {
+			case f.ch <- fr:
+			case <-f.ended:
+				return
+			}
+		case <-c.done:
+			f.end(c.err)
+			return
+		case <-f.ended:
+			return
+		}
+	}
+}
+
+// end ends the Follow with err (the first one), and closes every part's connection.
+func (f *Follow) end(err error) {
+	f.once.Do(func() {
+		f.err = err
+		close(f.ended)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range f.parts {
+			p.c.fail(errors.New("closed"))
+		}
+	})
+}
+
+// Change adds and removes streams (removes first, per node); Next gives its answer's parts. A
+// stream goes to the part it was first added to, an added one new to the Follow to its
+// preferred node's (opened if there is none).
 func (f *Follow) Change(add, remove []string) error {
-	body, _ := json.Marshal(subscribeMany{Add: add, Remove: remove})
-	return f.c.send(kindSubscribeMany, f.id, body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	select {
+	case <-f.ended: // (a part opened now would outlive it)
+		return f.err
+	default:
+	}
+	by := map[int]*subscribeMany{}
+	part := func(n int) *subscribeMany {
+		if by[n] == nil {
+			by[n] = &subscribeMany{}
+		}
+		return by[n]
+	}
+	for _, s := range remove {
+		n, ok := f.routes[s]
+		if !ok { // (not a member: any part answers so)
+			for n = range f.parts {
+				break
+			}
+		}
+		part(n).Remove = append(part(n).Remove, s)
+	}
+	for _, s := range add {
+		n, ok := f.routes[s]
+		if !ok {
+			n = f.cl.preferred(s)
+		}
+		part(n).Add = append(part(n).Add, s)
+	}
+	for n, c := range by {
+		if p := f.parts[n]; p != nil {
+			body, _ := json.Marshal(c)
+			if err := p.c.send(kindSubscribeMany, p.id, body); err != nil {
+				return err
+			}
+			for _, s := range c.Add {
+				f.routes[s] = n
+			}
+			continue
+		}
+		ctx, cancel := context.WithTimeout(f.cl.ctx, f.cl.rpcTimeout())
+		err := f.open(ctx, n, c.Add)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Next gives the feed's next batch of events of one stream, or a part of a change's answer:
@@ -2201,8 +2571,8 @@ func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
 	var fr frame
 	select {
 	case fr = <-f.ch:
-	case <-f.c.done:
-		return nil, nil, f.c.err
+	case <-f.ended:
+		return nil, nil, f.err
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}
@@ -2228,7 +2598,9 @@ func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
 		f.mu.Unlock()
 		return nil, &ch, nil
 	}
-	return nil, nil, fmt.Errorf("icecore: feed ended: %s", fr.body)
+	err := fmt.Errorf("icecore: feed ended: %s", fr.body)
+	f.end(err)
+	return nil, nil, err
 }
 
 // Members is the feed's set, as its answers so far say.
@@ -2243,8 +2615,130 @@ func (f *Follow) Members() []string {
 	return out
 }
 
-// Close ends the feed and its connection.
+// Close ends the feed and its connections.
 func (f *Follow) Close() error {
-	f.c.fail(errors.New("closed"))
+	f.end(errors.New("icecore: connection closed: closed"))
+	return nil
+}
+
+// Tail is a live feed of one stream from a position: every event from its cursor on, then
+// each new one as the node stores it, pushed (the node's cursor feed). It keeps its position
+// (Cursor), so a tail that ends (Next's error: its connection or its node went) is opened again
+// from there, on any node, and gives the rest: nothing missed and nothing twice. A Follow gives
+// many streams with no position; a Consumer's Poll answers at once, and a Tail waits.
+type Tail struct {
+	c      *conn
+	sub    chan frame
+	stream string
+	cursor Cursor
+}
+
+// Tail opens a live feed of `stream` from `cursor` (an empty one: from its start), on its
+// preferred node or the next that takes it. A cursor naming many writer logs is folded first,
+// as a Consumer's is, by what the stream's nodes say.
+func (cl *Client) Tail(ctx context.Context, stream string, cursor Cursor) (*Tail, error) {
+	at := Cursor{}
+	for l, s := range cursor {
+		at[l] = s
+	}
+	if len(at) >= foldAt {
+		if answers, err := cl.ends(ctx, stream); err == nil {
+			fold(at, answers)
+			forget(at, rounds(at, answers, func() ([]ends, error) { return cl.ends(ctx, stream) }))
+		}
+	}
+	body, _ := json.Marshal(subscribe{Stream: stream, Cursor: at.wire()})
+	first, n := cl.preferred(stream), len(cl.links)
+	var last error
+	for i := range n {
+		t, err := cl.tailOn(ctx, (first+i)%n, stream, at, body)
+		if err == nil {
+			return t, nil
+		}
+		last = err
+	}
+	return nil, fmt.Errorf("icecore: no node took the tail of %s: %w", stream, last)
+}
+
+// tailOn opens the feed on node i, on a connection of its own, and waits for the node's
+// confirmation (an empty push) or its refusal.
+func (cl *Client) tailOn(ctx context.Context, i int, stream string, at Cursor, body []byte) (*Tail, error) {
+	c, err := cl.dial(ctx, i)
+	if err != nil {
+		return nil, err
+	}
+	sub := make(chan frame, 64)
+	c.mu.Lock()
+	id := c.nextID
+	c.nextID++
+	c.feeds[id] = sub
+	c.mu.Unlock()
+	if err := c.send(kindSubscribe, id, body); err != nil {
+		c.fail(err)
+		return nil, err
+	}
+	select {
+	case fr := <-sub:
+		if fr.kind == kindPush && len(fr.body) == 0 {
+			return &Tail{c: c, sub: sub, stream: stream, cursor: at}, nil
+		}
+		c.fail(errors.New("refused"))
+		return nil, fmt.Errorf("icecore: %s", fr.body)
+	case <-c.done:
+		return nil, c.err
+	case <-ctx.Done():
+		c.fail(ctx.Err())
+		return nil, ctx.Err()
+	}
+}
+
+// Next waits for the tail's next events past its position, per writer in sequence order, and
+// moves its position past them. An error: the tail ended (open another from Cursor), or ctx.
+func (t *Tail) Next(ctx context.Context) ([]Event, error) {
+	for {
+		var fr frame
+		select {
+		case fr = <-t.sub:
+		case <-t.c.done:
+			return nil, t.c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if fr.kind != kindPush {
+			err := fmt.Errorf("icecore: tail of %s ended: %s", t.stream, fr.body)
+			t.c.fail(err)
+			return nil, err
+		}
+		b, err := parseBatch(fr.body)
+		if err != nil {
+			t.c.fail(err)
+			return nil, err
+		}
+		l := Log{b.log.Writer, b.log.Epoch}
+		var out []Event
+		for _, e := range b.events {
+			if e.Seq >= t.cursor[l] {
+				out = append(out, e)
+			}
+		}
+		t.cursor[l] = max(t.cursor[l], b.end)
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+}
+
+// Cursor is the tail's position: past the last event Next gave, per writer log.
+func (t *Tail) Cursor() Cursor {
+	c := Cursor{}
+	for l, s := range t.cursor {
+		c[l] = s
+	}
+	return c
+}
+
+// Close ends the tail and its connection.
+func (t *Tail) Close() error {
+	t.c.fail(errors.New("closed"))
 	return nil
 }

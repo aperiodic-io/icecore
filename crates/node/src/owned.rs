@@ -13,7 +13,7 @@
 //! longer on its log), without touching the store: like a delete, a truncation is logical, and
 //! the bytes go when their segments do.
 
-use crate::summary::{Db, write};
+use crate::summary::Db;
 use anyhow::{Context, Result};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
@@ -426,7 +426,7 @@ impl Copies {
                 None => return Ok(None),
             },
         };
-        let tx = if wait { Some(write(self.db())?) } else { None };
+        let tx = if wait { Some(self.db.write()?) } else { None };
         let old = match &tx {
             Some(tx) => read(stream, tx.open_table(TABLE)?.get(stream)?)?,
             None => self.get(stream)?,
@@ -437,7 +437,7 @@ impl Copies {
             let Some(tx) = tx else { return Ok(None) };
             tx.open_table(TABLE)?
                 .insert(stream, c.encode().as_slice())?;
-            tx.commit()?;
+            self.db.durable(tx)?;
         }
         after(if r.is_ok() { &c } else { &old });
         Ok(Some(r.map(|x| (x, c))))
