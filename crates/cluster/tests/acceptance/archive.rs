@@ -297,7 +297,13 @@ pub(crate) fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
             }
         }
     }
+    // (a pack's staging file, `<name>#<n>`, is no object: the store's listing leaves it out,
+    // as a PUT cut short by a kill leaves it)
     packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack"));
+    packs.retain(|p| {
+        !p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('#'))
+    });
     packs.sort();
     let mut view: BTreeMap<LogId, (Stored, Vec<Packed>)> = BTreeMap::new();
     for (at, pack) in packs.iter().enumerate() {
@@ -353,7 +359,10 @@ pub(crate) fn chunks_in(dir: &Path) -> BTreeMap<LogId, Vec<Packed>> {
 )]
 async fn once(w: &mut Mesh) {
     let ws = w.writers.last().unwrap();
-    let batches = w.fetch(0, ws, &(0..ws.acked).collect::<Vec<_>>()).await;
+    // (from a node that runs: one may have been killed)
+    let batches = w
+        .fetch(up(w)[0], ws, &(0..ws.acked).collect::<Vec<_>>())
+        .await;
     let logical: u64 = batches.iter().map(|b| b.bytes.len() as u64).sum();
     let files: Vec<Packed> = chunks_in(&store(w)).into_values().flatten().collect();
     let stored: u64 = files.iter().map(|c| c.len).sum();
@@ -372,16 +381,71 @@ async fn once(w: &mut Mesh) {
     );
 }
 
-#[when(regex = r"^the node that archives the writer's stream is killed$")]
-async fn kill_archiver(w: &mut Mesh) {
+/// The one node that put the archive's chunks so far, by the nodes' metrics.
+async fn archiver(w: &Mesh) -> usize {
     let mut put = vec![];
     for i in 0..w.n {
         put.push(gauge(w, i, "icecore_archive_chunks_total").await);
     }
     let archiver = (0..w.n).find(|i| put[*i] > 0.0).expect("a node put chunks");
     assert_eq!(put.iter().filter(|p| **p > 0.0).count(), 1, "{put:?}");
+    archiver
+}
+
+#[when(regex = r"^the node that archives the writer's stream is killed$")]
+async fn kill_archiver(w: &mut Mesh) {
+    let archiver = archiver(w).await;
     w.kill(archiver);
     println!("      (node {archiver})");
+}
+
+/// The archiver killed (SIGKILL) as it archives the batches appended: the moment a
+/// `file://` store holds a pack of its it did not hold before the appends, or one being put
+/// (its staging file, `<name>#<n>`, beside where it goes), watched for while the writer
+/// appends and after. A staging file lasts as long as a PUT; a pack that landed stays, so
+/// the watch never misses one, and the node is killed before it has recorded or compacted it.
+#[when(
+    regex = r"^the writer appends (\d+) more batches, and the node that archives its stream is killed as it archives them$"
+)]
+async fn kill_archiver_mid_pass(w: &mut Mesh, n: u64) {
+    let archiver = archiver(w).await;
+    let (procs, dir, mine) = (w.procs.clone(), store(w), format!("-{archiver}-"));
+    let packs = move |d: &Path| {
+        let (mut dirs, mut out) = (vec![d.to_path_buf()], vec![]);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                match e.file_type().map(|t| t.is_dir()) {
+                    Ok(true) => dirs.push(e.path()),
+                    _ if name.contains(&mine) => out.push(name),
+                    _ => {}
+                }
+            }
+        }
+        out
+    };
+    let before = packs(&dir);
+    let watch = std::thread::spawn(move || {
+        let began = Instant::now();
+        // (no pause between looks: a pack's PUT to a local directory takes milliseconds)
+        while began.elapsed() < Duration::from_secs(60) {
+            let seen = packs(&dir).into_iter().find(|p| !before.contains(p));
+            if let Some(seen) = seen {
+                if let Some(mut c) = procs.lock().unwrap()[archiver].take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return Some(seen);
+            }
+        }
+        None
+    });
+    let i = w.writers.len() - 1;
+    w.append(i, n).await;
+    let seen = tokio::task::spawn_blocking(move || watch.join().unwrap());
+    let seen = seen.await.unwrap();
+    let seen = seen.unwrap_or_else(|| panic!("node {archiver} was seen putting no pack"));
+    println!("      (node {archiver}, at {seen})");
 }
 
 #[then(
@@ -946,7 +1010,13 @@ fn pack_owners(w: &Mesh) -> Vec<(PathBuf, u32)> {
             }
         }
     }
+    // (a pack's staging file, `<name>#<n>`, is no object: the store's listing leaves it out,
+    // as a PUT cut short by a kill leaves it)
     packs.retain(|p| p.components().any(|c| c.as_os_str() == "pack"));
+    packs.retain(|p| {
+        !p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('#'))
+    });
     (packs.into_iter())
         .filter_map(|p| {
             let file = p.file_name()?.to_str()?.to_string();

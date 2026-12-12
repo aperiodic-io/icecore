@@ -449,12 +449,9 @@ impl Gateway {
             return;
         }
         let per_conn = Arc::new(Semaphore::new(4096));
-        let feeds = Arc::new(Semaphore::new(MAX_FEEDS_PER_CONN));
         // a feed ends with its connection: its task is stopped when this returns, and the
         // feed's own connection to its node closes with it
-        let mut feeding = tokio::task::JoinSet::new();
-        // the open feeds of several streams, by req_id: a frame on one is a change of it
-        let mut many: HashMap<u64, mpsc::Sender<Frame>> = HashMap::new();
+        let mut feeds = icecore_node::node::Feeds::new(MAX_FEEDS_PER_CONN);
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
             // next frame is not read until then)
@@ -464,42 +461,26 @@ impl Gateway {
             };
             // (a feed's request is parsed and let go: its room with it)
             let room = room.filter(|_| !matches!(f.kind, Kind::Subscribe | Kind::SubscribeMany));
-            if f.kind == Kind::SubscribeMany
-                && let Some(c) = many.get(&f.req_id).filter(|c| !c.is_closed())
-            {
-                // (its reader waits for room: the next frame is not read until then)
-                let _ = c.send(f).await;
+            // a change of an open feed's set goes to it; a feed's request starts one, or is
+            // refused at the connection's limit (`Feeds`, as a node's)
+            let Some(f) = feeds.change(f).await else {
                 continue;
-            }
+            };
             if matches!(f.kind, Kind::Subscribe | Kind::SubscribeMany) {
-                let (gw, tx, id, who) = (self.clone(), tx.clone(), f.req_id, who.clone());
-                match feeds.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        many.retain(|_, c| !c.is_closed());
-                        let (to, changes) = mpsc::channel(4);
-                        if f.kind == Kind::SubscribeMany {
-                            many.insert(id, to);
+                let (gw, out, who) = (self.clone(), tx.clone(), who.clone());
+                let id = f.req_id;
+                feeds
+                    .start(f, &tx, |f, changes| async move {
+                        let fed = match f.kind {
+                            Kind::Subscribe => gw.feed(f, &who, &out).await,
+                            _ => gw.feed_many(f, &who, &out, changes).await,
+                        };
+                        if let Err(e) = fed {
+                            let e = Frame::new(Kind::Error, id, Bytes::from(e.to_string()));
+                            let _ = out.send(e, &mut None).await;
                         }
-                        while feeding.try_join_next().is_some() {}
-                        feeding.spawn(async move {
-                            let fed = match f.kind {
-                                Kind::Subscribe => gw.feed(f, &who, &tx).await,
-                                _ => gw.feed_many(f, &who, &tx, changes).await,
-                            };
-                            if let Err(e) = fed {
-                                let e = Frame::new(Kind::Error, id, Bytes::from(e.to_string()));
-                                let _ = tx.send(e, &mut None).await;
-                            }
-                            drop(permit);
-                        });
-                    }
-                    Err(_) => {
-                        let e =
-                            format!("more than {MAX_FEEDS_PER_CONN} live feeds on a connection");
-                        let e = Frame::new(Kind::Error, id, Bytes::from(e));
-                        let _ = tx.send(e, &mut None).await;
-                    }
-                }
+                    })
+                    .await;
                 continue;
             }
             let permit = per_conn.clone().acquire_owned().await;
@@ -692,6 +673,12 @@ impl Gateway {
                     _ => 0,
                 });
                 Ok((answer, room))
+            }
+            // an owner's request to the node that runs it: the door serves no owner (its HTTP
+            // claim does)
+            Kind::Owner => {
+                t.counts.refused.fetch_add(1, Ordering::Relaxed);
+                bail!("forbidden: an owned stream, through the gateway")
             }
             // a hello again, a replicate, anything a node says to a node
             k => {
@@ -1057,10 +1044,10 @@ mod props {
         cfg.tokens[0].append_bytes_per_s = Some(1000);
         cfg.listen_tcp = Some("127.0.0.1:0".parse().unwrap());
         let counted: crate::MakeAdmit = |_| Counted::new();
-        let (none, ..) = crate::doors(&cfg, counted).unwrap();
+        let (none, ..) = crate::doors(&cfg, counted, crate::NO_PRODUCTS).unwrap();
         assert!(none.is_none(), "no HTTP door that does not listen");
         cfg.listen_http = Some("127.0.0.1:0".parse().unwrap());
-        let (http, gw, shared) = crate::doors(&cfg, counted).unwrap();
+        let (http, gw, shared) = crate::doors(&cfg, counted, crate::NO_PRODUCTS).unwrap();
         let (http, gw) = (http.unwrap(), gw.unwrap());
         assert!(Arc::ptr_eq(&http.shared.admit, &shared.admit));
         assert!(Arc::ptr_eq(&gw.admit, &shared.admit));
@@ -1190,13 +1177,20 @@ mod props {
             let body = serde_json::to_vec(c).unwrap();
             Frame::new(Kind::Control, id, body.into()).encode_into(&mut out);
         }
+        // (and an SDK's claim of the owner a node runs: `Kind::Owner`)
+        let claim = icecore_wire::proto::OwnerReq::Claim {
+            stream: "acme/s".into(),
+            epoch: 1,
+        };
+        let body = icecore_wire::proto::encode_owner(&claim, &[]);
+        Frame::new(Kind::Owner, 6, body).encode_into(&mut out);
         let (mut cr, mut cw) = tokio::io::split(client);
         tokio::io::AsyncWriteExt::write_all(&mut cw, &out)
             .await
             .unwrap();
         let mut buf = BytesMut::new();
         let mut ids = vec![];
-        for i in 0..=asks.len() {
+        for i in 0..=asks.len() + 1 {
             let f = read_frame_max(&mut cr, &mut buf, 1 << 20)
                 .await
                 .unwrap()
@@ -1211,9 +1205,9 @@ mod props {
             ids.push(f.req_id);
         }
         ids.sort();
-        assert_eq!(ids, [2, 3, 4, 5]);
+        assert_eq!(ids, [2, 3, 4, 5, 6]);
         let refused = gw.counts("acme/").unwrap().refused.load(Ordering::Relaxed);
-        assert_eq!(refused, 4);
+        assert_eq!(refused, 5);
     }
 
     /// Why: a config that does not confine a tenant must not start a gateway: an empty token

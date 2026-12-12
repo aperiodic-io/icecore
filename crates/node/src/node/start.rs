@@ -229,7 +229,7 @@ impl LocalNode {
         // (its PUTs wait for the uploads' limit too: one for all the node's background PUTs)
         #[cfg(feature = "export")]
         if let Some(x) = exporter.as_mut() {
-            x.uploads = uploader.as_ref().and_then(|u| u.uploads.clone());
+            x.uploads = uploader.as_ref().and_then(|u| u.packer.uploads.clone());
         }
         #[cfg(not(feature = "export"))]
         let exporter: Option<()> = None;
@@ -593,6 +593,7 @@ impl LocalNode {
             committed: parking_lot::Mutex::new(committed),
             contested: Default::default(),
             hidden: AtomicUsize::new(0),
+            owners: Default::default(),
         });
         for (s, c) in &gone {
             node.gone_below(s, c, c.gone);

@@ -196,3 +196,41 @@ Feature: An owned stream has one owner, who numbers its events densely
     When agent "first" takes stream "session-9" over
     And agent "first" appends 2 events to stream "session-9"
     Then agent "first" reads every acknowledged event of stream "session-9" at its number, 2 of them
+
+  Scenario: The node running an owner is killed mid-append: the agent claims again elsewhere, and no event is lost or stored twice
+    An agent's owner runs on one node of the cluster. That node killed while the agent
+    appends, the agent does not know whether its append in flight was stored. It claims the
+    stream again, through a node up: the claim holds every acknowledged event, and its next
+    sequence number says whether that append was stored; if not, the agent sends it again
+    there.
+    Given a 3-node cluster with 1 MiB segments
+    When agent "first" takes stream "session-10" over through node 0
+    And agent "first" appends 5 events to stream "session-10"
+    And node 0 is killed while agent "first" appends 200 events to stream "session-10", and agent "first" claims it again and sends on
+    Then agent "first" reads every acknowledged event of stream "session-10" at its number, 205 of them
+
+  Scenario: The node running a takeover is killed while it brings a node up: the next claim holds every event, and fences the first
+    Given a 3-node cluster with 1 MiB segments
+    When agent "first" takes stream "session-11" over through node 1
+    And node 2 is stopped
+    And agent "first" appends 300 events of 4 KiB to stream "session-11"
+    And node 2 is started
+    And node 0 is killed while agent "second" takes stream "session-11" over through it
+    And agent "second" takes stream "session-11" over through node 1
+    Then agent "second" reads every acknowledged event of stream "session-11" at its number, 300 of them
+    And agent "first"'s next append to stream "session-11" is refused, as another owner took over
+
+  @agents @fork
+  Scenario: The node running a fork is killed while it copies: asked again through another node, the fork goes on to the same stream
+    Given a 3-node cluster with 1 MiB segments
+    When agent "writer" takes stream "big" over
+    And agent "writer" appends 1600 events of 4 KiB to stream "big"
+    And node 0 is killed while a client forks stream "big" at 1500 to stream "copy" through it
+    And a client forks stream "big" at 1500 to stream "copy" through node 1
+    Then a reader of stream "copy" reads the first 1500 events of stream "big" and the fork event
+
+  Scenario: An owner's event of 5 MiB, past what a batch in JSON held, is stored whole and read back
+    Given a 3-node cluster with 8 MiB segments
+    When agent "first" takes stream "session-12" over
+    And agent "first" appends 1 events of 5120 KiB to stream "session-12"
+    Then agent "first" reads every acknowledged event of stream "session-12" at its number, 1 of them

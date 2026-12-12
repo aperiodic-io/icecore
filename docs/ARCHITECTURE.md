@@ -1424,7 +1424,7 @@ more ([`QUICKSTART.md`](QUICKSTART.md)):
 |---|---|---|
 | TypeScript SDK | `clients/typescript` (`index.js`, declarations in `index.d.ts`) | `fetch` and a `ReadableStream`; no dependencies, no build; Node 20.16+, Deno 2.1+, Bun 1.2.6+ (the first with `process.getBuiltinModule`, which an encoder needs; not a browser: no CORS, and the key would be the page's); `epoch` and `deleted_below` as `bigint` |
 | Python SDK | `clients/python/icecore.py` | `http.client`; the standard library alone; Python 3.10+, a sync API |
-| `icecore` | `crates/gateway/src/cli.rs`, a second binary of the gateway's crate | hyper's client and tokio-rustls, both already the gateway's; `ICECORE_URL`, `ICECORE_KEY`, `ICECORE_CA` from the environment |
+| `icecore` | `crates/cli/src/lib.rs`, icecore-cli, a client of the gateway's crate | hyper's client and tokio-rustls, both already the gateway's; `ICECORE_URL`, `ICECORE_KEY`, `ICECORE_CA` from the environment |
 
 - **`append` sends an event whole; a `writer` encodes.** `Icecore.writer(stream)` in either
   SDK is its own writer log's encoder, with the Rust codec itself: as WebAssembly in
@@ -2090,15 +2090,19 @@ The release rule:
    index or manifest format cannot be rolled back this way: such a change ships in one release
    that reads it before the release that writes it, so that the release before can still be
    returned to.
-   **The exception, segment format 2: this release cannot be rolled back.** It reads
+   **The exception, segment format 2: this release cannot be rolled back.** It read
    segments of format 1 and writes format 2 (each record with its batch's accept time) from its
    first start, so once it has started on a node, the release before cannot read that node's
    data: it refuses to start, naming the segment and its format, and writes nothing. No release
    with data in service came before it. During the rollout from peer protocol 6, a node of 6
    may take a batch within 8 bytes of a segment's room that a node of this release cannot log
    (its records' header is 8 bytes longer): this release refuses that copy, so the batch stays
-   on the nodes that took it (in their segments of format 1, which still read once they are
-   upgraded), short of its copies. Only a segment size near the frame limit lets a batch come
+   on the nodes that took it (in their segments of format 1, which read once they are
+   upgraded to that release), short of its copies. A release reads the segment format it
+   writes and the one before it: from format 3, a log that still holds a segment of format 1
+   is refused at the node's start, naming the segment and its format, and writes nothing;
+   upgrade through a release that reads formats 1 and 2 and run it until retention has
+   dropped those segments (the design notes). Only a segment size near the frame limit lets a batch come
    that close to a segment's room.
 4. **Nodes before clients**, and every node before a feature of the new release is used
    (a config field, a request or a record the older nodes do not know: each is refused or

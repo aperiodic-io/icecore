@@ -4399,7 +4399,14 @@ mod model_export {
         };
         let b = Batch::encode(&log, 0, &[(1, &b"e"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
-        let u = node.uploader.as_ref().unwrap().uploads.clone().unwrap();
+        let u = node
+            .uploader
+            .as_ref()
+            .unwrap()
+            .packer
+            .uploads
+            .clone()
+            .unwrap();
         assert_eq!(u.bytes.load(Relaxed), 0);
         // (an export pass alone: no pack is put)
         node.export_pass_at(crate::store::now_ms()).await.unwrap();

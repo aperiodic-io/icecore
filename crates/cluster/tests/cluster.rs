@@ -5133,14 +5133,17 @@ mod props_move {
             let want = list(&c, &all);
             assert!(matches!(q, ControlResp::Placement { version: 1, nodes, .. } if nodes == want));
         }
-        // clients go on writing while the streams move: to the streams' new nodes
+        // clients go on writing while the streams move: to the streams' new nodes, and to the
+        // old ones they leave, which take them till they hand them off (rule `joint_fanout`)
+        let was = [0, 1, 2];
         for stream in &streams {
             for seq in 6..8 {
                 let r = mc
                     .append(seq as usize % 5, &batch(stream, seq), 2)
                     .await
                     .unwrap();
-                assert_eq!(r.ack.nodes & !mask(&placed(stream, &all)), 0, "{stream}");
+                let its = mask(&placed(stream, &all)) | mask(&placed(stream, &was));
+                assert_eq!(r.ack.nodes & !its, 0, "{stream}");
             }
         }
         settle(&nodes).await;
@@ -5204,6 +5207,37 @@ mod props_move {
             "acknowledged on {:#b}: {{0, 1, 2}} hold one copy",
             ack.nodes
         );
+    }
+
+    /// Why (Placement rule `joint_fanout`, `MC_move_fanout`): a stream moved wholly to new
+    /// nodes ({0, 1} to {2, 3}) shares none of its copies with its old nodes, and `joint_ack`
+    /// asks for `copies` of them by each list since the taking node settled. The taking node
+    /// sends the batch to the old nodes too, and they take it: the append is acknowledged on
+    /// both lists' nodes at once, with no wait for a settle. A batch the old nodes alone
+    /// confirm does not count toward `copies` by the new list (`Confine`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_moved_wholly_to_new_nodes_is_acknowledged_on_both_lists_before_any_settle() {
+        let c = cluster(4, &DOMAINS[..4]);
+        let mut nodes = vec![];
+        for i in 0..4 {
+            nodes.push(start(&c, i).await);
+        }
+        let (was, now) = ([0u32, 1], [2u32, 3]);
+        let stream = "session-0";
+        for n in &nodes {
+            assert!(n.adopt(1, list(&c, &was)).await.unwrap());
+        }
+        settle(&nodes).await;
+        for n in &nodes {
+            assert!(n.adopt(2, list(&c, &now)).await.unwrap());
+        }
+        let mc = client(&c).await;
+        let ack = (mc.append(2, &batch(stream, 0), 2).await)
+            .map(|r| r.ack)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(ack.status, AckStatus::Ok, "{ack:?}");
+        assert_eq!(ack.copies, 2, "{ack:?}");
+        assert_eq!(ack.nodes & 0b1111, 0b1111, "on {:#b}", ack.nodes);
     }
 
     /// Why (Placement rule `settle_waits`, `MC_move_end_settle_early`): a node that settled
@@ -5785,8 +5819,23 @@ mod props_move {
             (0..acked).collect::<Vec<_>>(),
             "the log a new owner reads"
         );
-        // and each of the stream's nodes holds every entry, and a reader through any node
-        // reads them all (the Jepsen suite's reads were a consumer's, through one node)
+        // and each of the stream's nodes holds every entry (a node behind is caught up by the
+        // owner's node in the background, its tries a second apart at most: `TELL_TRIES`, which
+        // a loaded runner's timeouts can stretch), and a reader through any node reads them all
+        // (the Jepsen suite's reads were a consumer's, through one node)
+        let held = |n: &Node| {
+            let store = &n.local.store;
+            (store.frontiers(Some(stream)).iter())
+                .map(|f| store.ids(&f.log, 0, usize::MAX).unwrap().len() as u64)
+                .sum::<u64>()
+        };
+        let t = std::time::Instant::now();
+        while (nodes.iter().enumerate()).any(|(i, n)| {
+            placed(stream, &all).contains(&i) && n.as_ref().is_some_and(|n| held(n) < acked)
+        }) && t.elapsed() < Duration::from_secs(60)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let mc = client(&c).await;
         let mut seen = vec![];
         for (i, n) in nodes.iter().flatten().enumerate() {
@@ -6257,50 +6306,33 @@ mod props_move {
         );
     }
 
-    /// Why: the list a node goes by decides what it stores and whom it asks, so it must be
-    /// the same after a restart, change only to a newer one, and never to one the node could
-    /// not run with.
-    /// Why: a node of the release before kept its adopted list in `placement.json`; a node of
-    /// this one keeps it in streams.redb (11). An upgrade that lost it would start the node on
-    /// its config's list and place streams where they are not. The file is carried once, and
-    /// a crash at any step of the carry (before its commit, after it, after the file's
-    /// removal) is carried again, or found done, by the next start.
+    /// Why: a node of a release before streams.redb 11 kept its adopted list in
+    /// `placement.json`, which the release before this one carried into streams.redb. A node
+    /// that still finds the file was never started by it: starting on its config's list would
+    /// place streams where they are not, so it is refused, loudly, naming the file and what to
+    /// do, and the file stays where it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_placement_file_of_the_release_before_is_carried_once_whatever_step_a_crash_stops() {
+    async fn a_placement_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept() {
         let c = cluster(5, &DOMAINS);
         let cfg = c.cfgs[0].clone();
         let a = list(&c, &[0, 1, 2, 3]);
         let file = cfg.data_dir.join("placement.json");
-        for crash in [
-            None,
-            Some("carry:before_commit"),
-            Some("carry:after_commit"),
-            Some("carry:after_remove"),
-        ] {
-            let text = {
-                let n = Node::open(cfg.clone()).await.unwrap();
-                assert!(n.adopt(2, a.clone()).await.unwrap() || n.placement().0 == 2);
-                placement_of(&cfg)
-            };
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            // (the node's data as the release before left it: no placement in streams.redb,
-            // which it rebuilds from its log, and the list in the file)
-            std::fs::remove_file(cfg.data_dir.join("streams.redb")).unwrap();
-            std::fs::write(&file, &text).unwrap();
-            if let Some(at) = crash {
-                let mut faulty = cfg.clone();
-                faulty.storage_failpoints.fail_at = Some(at);
-                let e = format!("{:#}", Node::open(faulty).await.err().unwrap());
-                assert!(e.contains(at), "{e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+        let text = {
             let n = Node::open(cfg.clone()).await.unwrap();
-            assert_eq!(n.placement(), (2, a.clone()), "{crash:?}");
-            assert!(!file.exists(), "{crash:?}: carried, and removed");
-            assert_eq!(placement_of(&cfg), text);
-        }
+            assert!(n.adopt(2, a.clone()).await.unwrap() || n.placement().0 == 2);
+            placement_of(&cfg)
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(&file, &text).unwrap();
+        let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());
+        assert!(e.contains("placement.json"), "{e}");
+        assert!(e.contains("release before this one"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
+    /// Why: the list a node goes by decides what it stores and whom it asks, so it must be
+    /// the same after a restart, change only to a newer one, and never to one the node could
+    /// not run with.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_list_a_node_adopted_survives_a_restart_and_only_a_newer_one_replaces_it() {
         let c = cluster(5, &DOMAINS);
@@ -6375,8 +6407,8 @@ mod props_move {
         assert_eq!(ends[0].1, ends[1].1, "the same list on both");
         assert_ne!(ends[0].0, ends[1].0, "one order replaced its first list");
         // a list of a format this version does not read is refused, not read as another, in
-        // streams.redb and in a placement.json of a node before it alike; so is a file that
-        // does not read at all (the node must not start on its config's list)
+        // streams.redb; a placement.json of a node before it is refused whatever it holds (the
+        // node must not start on its config's list)
         let file = cfg.data_dir.join("placement.json");
         let text = placement_of(&cfg);
         assert!(text.contains("\"format\": 4"), "{text}");
@@ -6386,9 +6418,10 @@ mod props_move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());
             assert!(e.contains(&format!("format {other}")), "{e}");
+            // (a placement.json is refused whatever it holds: this release carries none)
             std::fs::write(&file, &other_text).unwrap();
             let e = format!("{:#}", Node::open(cfg.clone()).await.err().unwrap());
-            assert!(e.contains(&format!("format {other}")), "{e}");
+            assert!(e.contains("placement.json"), "{e}");
             assert!(file.exists(), "a file refused is kept");
             std::fs::remove_file(&file).unwrap();
         }
@@ -9018,20 +9051,20 @@ mod model_accept {
         Batch::encode(&log, seq, &[(seq, b"x")]).unwrap()
     }
 
-    /// Why: a node whose log a version before segment format 2 started (its empty active
-    /// segment of format 1) keeps every batch through retention and a restart. Rolled from at
-    /// the start, that empty segment was sealed with no time of its own, and retention then
-    /// forgot a stopped writer's batches.
+    /// Why: a node whose log a version before this segment format started (its empty
+    /// active segment of format 2, the one before) keeps every batch through retention and a
+    /// restart. Rolled from at the start, that empty segment was sealed with no time of its
+    /// own, and retention then forgot a stopped writer's batches.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_log_begun_in_format_1_keeps_every_batch_through_retention_and_a_restart() {
+    async fn a_log_begun_in_the_format_before_keeps_every_batch_through_retention_and_a_restart() {
         let c = cluster(1, &["a"]);
         start(&c, 0).await.shutdown().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // (its empty active segment, as a version before format 2 wrote it)
+        // (its empty active segment, as a version of format 2 wrote it)
         let dir = c.cfgs[0].data_dir.join("log");
         let seg = dir.join("seg-0000000000000001.log");
         let mut b = std::fs::read(&seg).unwrap();
-        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        b[4..8].copy_from_slice(&2u32.to_le_bytes());
         let crc = crc32c::crc32c(&b[..32]);
         b[32..36].copy_from_slice(&crc.to_le_bytes());
         std::fs::write(&seg, &b).unwrap();

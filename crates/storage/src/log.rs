@@ -53,27 +53,26 @@ const MF_MAGIC: u32 = u32::from_le_bytes(*b"PCMF");
 const MF_VERSION: u32 = 1;
 /// A segment's format, the format of the records it holds (`record::FORMAT`): 3 holds records
 /// whose tag, the batch's identity, is 64 bits; 2 records with their batch's accept time
-///. 2 and 1 (`SEG_VERSION_V1`) are still read; a version before 3 refuses a segment of 3,
+///. 2, the format before it, is still read; a version before 3 refuses a segment of 3,
 /// loudly (its header does not match the manifest).
 const SEG_VERSION: u32 = record::FORMAT as u32;
-#[cfg(test)]
-const SEG_VERSION_V1: u32 = 1;
-/// The index file's own version, one per segment format (`idx_of`): 2 has fixed-size entries
-/// and the by-key section (a segment of format 1's); 3 each entry's accept time (format 2's);
-/// 4 a 64-bit tag (format 3's). A segment keeps its format's index, so a version before its
-/// format reads its index as it wrote it.
+/// The oldest segment format this build reads (the one before `SEG_VERSION`): a log holding a
+/// segment of a format before it (1, before an earlier change) is refused by name (`older_format`).
+const OLDEST_SEG_VERSION: u32 = 2;
+/// The index file's own version, one per segment format (`idx_of`): 3 has each entry's accept
+/// time (format 2's), 4 a 64-bit tag (format 3's). A segment keeps its format's index, so a
+/// version before its format reads its index as it wrote it. Version 2 (format 1's) is not
+/// read: as any index that does not decode, it is rebuilt from its segment, which the open
+/// refuses first (`older_format`).
 const IDX_VERSION: u32 = 4;
-const IDX_VERSION_V2: u32 = 2;
 const IDX_HEADER: usize = 40;
 const IDX_ENTRY: usize = 52;
-const IDX_ENTRY_V2: usize = 40;
 /// A sealed segment's index goes to disk this much at a time, each synced (`write_index`).
 const IDX_CHUNK: usize = if cfg!(test) { 4 << 10 } else { 4 << 20 };
 
 /// The index version and entry size of a segment of `format`.
 fn idx_of(format: u8) -> (u32, usize) {
     match format {
-        1 => (IDX_VERSION_V2, IDX_ENTRY_V2),
         2 => (3, 48),
         _ => (IDX_VERSION, IDX_ENTRY),
     }
@@ -493,10 +492,7 @@ impl DiskIdx {
                                 u32_at(e, 28) as u64
                             },
                             time_ms: u64_at(e, t),
-                            accept_ms: u64_at(
-                                e,
-                                if self.entry == IDX_ENTRY_V2 { t } else { t + 8 },
-                            ),
+                            accept_ms: u64_at(e, t + 8),
                         },
                     },
                 ))
@@ -1272,6 +1268,28 @@ fn slot_sums(b: &[u8]) -> bool {
     body.is_some_and(|body| crc32c::crc32c_append(crc32c::crc32c(&b[..20]), body) == u32_at(b, 20))
 }
 
+/// The format of a segment file's header before `OLDEST_SEG_VERSION`, its checksum holding (the
+/// layout is the same): a release before this one's wrote it, and it is refused by name
+/// (`older_format`), never read as damage, swept or dropped. Version 0 is none: damage.
+fn older_header(f: &File) -> Option<u32> {
+    let mut b = [0u8; 36];
+    f.read_exact_at(&mut b, 0).ok()?;
+    let v = u32_at(&b, 4);
+    (u32_at(&b, 0) == SEG_MAGIC
+        && (1..OLDEST_SEG_VERSION).contains(&v)
+        && crc32c::crc32c(&b[..32]) == u32_at(&b, 32))
+    .then_some(v)
+}
+
+fn older_format(id: u64, v: u32) -> Error {
+    Error::Older(format!(
+        "segment {id} is format {v}: this node reads formats {OLDEST_SEG_VERSION} to \
+         {SEG_VERSION} (a release before it wrote it): upgrade through a release that reads \
+         both (the design notes), and run it until retention has dropped the segment, then \
+         upgrade to this one"
+    ))
+}
+
 fn newer_format(what: &str, v: u32, magic: u32) -> Error {
     Error::Newer(format!(
         "{what} is format {v}: this node reads format {} (a newer release wrote it: run that \
@@ -1286,7 +1304,7 @@ fn read_seg_header(f: &File) -> Option<(u64, u64, Lsn, u8)> {
     f.read_exact_at(&mut b, 0).ok()?;
     let version = u32_at(&b, 4);
     if u32_at(&b, 0) != SEG_MAGIC
-        || !(1..=SEG_VERSION).contains(&version)
+        || !(OLDEST_SEG_VERSION..=SEG_VERSION).contains(&version)
         || crc32c::crc32c(&b[..32]) != u32_at(&b, 32)
     {
         return None;
@@ -1306,9 +1324,7 @@ fn idx_entry(b: &mut Vec<u8>, e: &IdxEntry, k: u32, entry: usize) {
         _ => b.extend_from_slice(&(e.meta.tag as u32).to_le_bytes()),
     }
     b.extend_from_slice(&e.meta.time_ms.to_le_bytes());
-    if entry != IDX_ENTRY_V2 {
-        b.extend_from_slice(&e.meta.accept_ms.to_le_bytes());
-    }
+    b.extend_from_slice(&e.meta.accept_ms.to_le_bytes());
 }
 
 /// Header (magic, version, id, generation, base LSN, n records, k keys), n entries by LSN (key
@@ -1382,7 +1398,7 @@ fn decode_index(
         return None;
     }
     let h = body.get(..IDX_HEADER)?;
-    if u32_at(h, 0) != IDX_MAGIC || !(IDX_VERSION_V2..=IDX_VERSION).contains(&u32_at(h, 4)) {
+    if u32_at(h, 0) != IDX_MAGIC || !(3..=IDX_VERSION).contains(&u32_at(h, 4)) {
         return None;
     }
     if (u64_at(h, 8), u64_at(h, 16), u64_at(h, 24)) != (id, generation, base_lsn) {
@@ -1414,7 +1430,6 @@ fn decode_index(
 /// The bytes of an entry of the index whose header is `h`.
 fn idx_entry_of(h: &[u8]) -> usize {
     match u32_at(h, 4) {
-        IDX_VERSION_V2 => IDX_ENTRY_V2,
         3 => idx_of(2).1,
         _ => IDX_ENTRY,
     }
@@ -1942,16 +1957,21 @@ impl Log {
         segment_size: u64,
     ) -> Result<(Vec<PathBuf>, u64)> {
         // Every segment file first, listed or not: nothing is swept, rebuilt or dropped in a
-        // log a newer release wrote.
+        // log a newer release wrote, or one of a format this release no longer reads.
         for e in fs::read_dir(dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let id = name
                 .strip_prefix("seg-")
                 .and_then(|s| s.strip_suffix(".log"));
-            if let Some(id) = id.and_then(|s| s.parse::<u64>().ok())
-                && let Some(v) = File::open(e.path()).ok().as_ref().and_then(newer_header)
-            {
+            let Some(id) = id.and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            let f = File::open(e.path()).ok();
+            if let Some(v) = f.as_ref().and_then(newer_header) {
                 return Err(newer_format(&format!("segment {id}"), v, SEG_MAGIC));
+            }
+            if let Some(v) = f.as_ref().and_then(older_header) {
+                return Err(older_format(id, v));
             }
         }
         let mut pool = vec![];
@@ -2121,8 +2141,8 @@ impl Log {
                 }
             };
             if m.sealed {
-                // (an index of version 2 is of a segment of format 1 alone, 3 of 2, 4 of 3:
-                // another is rebuilt from its segment)
+                // (an index of version 3 is of a segment of format 2 alone, 4 of 3: another is
+                // rebuilt from its segment)
                 let index = fs::read(idx_path(&dir, m.id)).ok().and_then(|b| {
                     let d = decode_index(&b, m.id, m.generation, m.base_lsn)?;
                     let entry = idx_entry_of(&b);
@@ -3171,7 +3191,7 @@ fn scan(
             // Short: the record runs past the end of the file
             Decoded::Short => break,
             Decoded::Invalid => {
-                stopped_on_written = w.written_at(rel, (generation, format));
+                stopped_on_written = w.written_at(rel, (generation, record::magic_of(format)));
                 break;
             }
         }
@@ -3200,9 +3220,10 @@ fn scan(
     // a record of this generation was written at x but fails validation: damage, not a clean end
     let mut dirty = x + u64::from(stopped_on_written);
     let mut pos = x + 8;
+    let magic = record::magic_of(format);
     while pos < window_end {
         let rel = w.cover_ahead(pos, window_end)?;
-        if w.written_at(rel, (generation, format)) {
+        if w.written_at(rel, (generation, magic)) {
             // zeroing a record's header is enough to make it unreadable for good
             dirty = dirty.max(pos + record::HEADER as u64);
             if let Decoded::Record { header, next, .. } = decode_in(&w.buf, rel, generation, format)
@@ -3263,9 +3284,10 @@ fn written_end(
     (generation, format): (u64, u8),
 ) -> Result<u64> {
     let mut last = pos;
+    let magic = record::magic_of(format);
     while pos < end {
         let rel = w.cover_ahead(pos, end)?;
-        if w.written_at(rel, (generation, format)) {
+        if w.written_at(rel, (generation, magic)) {
             last = pos + record::HEADER as u64;
             if let Decoded::Record { next, .. } = decode_in(&w.buf, rel, generation, format) {
                 pos += (next - rel) as u64;
@@ -3324,12 +3346,9 @@ impl Window<'_> {
     /// Bytes at `rel` start with a record header of this generation, in the segment's format
     /// (its magic: an active segment of an older format holds that format's records):
     /// something was written there.
-    fn written_at(&self, rel: usize, (generation, format): (u64, u8)) -> bool {
-        let magic = match format {
-            1 => record::MAGIC_V1,
-            2 => record::MAGIC_V2,
-            _ => record::MAGIC,
-        };
+    /// (`magic`: `record::magic_of` the segment's format, taken once before a loop over the
+    /// zeroed tail recovery walks 8 bytes at a time: the bench gate's `recover`.)
+    fn written_at(&self, rel: usize, (generation, magic): (u64, u32)) -> bool {
         let b = &self.buf[rel..];
         b.len() >= 24 && u32_at(b, 0) == magic && u64_at(b, 16) == generation
     }
@@ -3466,12 +3485,9 @@ mod tests {
             check(&header_with(SEG_MAGIC, SEG_VERSION, 3, 4, 5)),
             Some((3, 4, 5, 3))
         );
-        // (formats 1, before the accept time, and 2, before the 64-bit tag, still read: an earlier change,
-        // an earlier change)
-        assert_eq!(
-            check(&header_with(SEG_MAGIC, SEG_VERSION_V1, 3, 4, 5)),
-            Some((3, 4, 5, 1))
-        );
+        // (format 2, before the 64-bit tag, still reads: an earlier change; format 1, before the accept
+        // time, an earlier change, no more: the open refuses it by name, `props_older_format`)
+        assert_eq!(check(&header_with(SEG_MAGIC, 1, 3, 4, 5)), None);
         assert_eq!(
             check(&header_with(SEG_MAGIC, 2, 3, 4, 5)),
             Some((3, 4, 5, 2))
@@ -3571,7 +3587,7 @@ mod tests {
         for cut in [0, 10, 39, b.len() - 1] {
             assert!(decode_index(&b[..cut], 3, 4, 50).is_none(), "cut at {cut}");
         }
-        // under a valid checksum: a wrong magic or version (version 1 is the old format), an
+        // under a valid checksum: a wrong magic or version (version 1, and 2 of format 1, no more), an
         // entry or key count that lies, key runs that do not tile the section in key order
         let resealed = |at: usize, v: &[u8]| {
             let mut x = b[..b.len() - 4].to_vec();
@@ -4249,17 +4265,6 @@ mod props_segment_keys {
 mod model_format {
     use super::*;
 
-    /// Why: a segment of format 2 holds each record's accept time beside its append time.
-    /// A log of a version before it wrote format 1: it still reads, each record's accept time its
-    /// append time, and the first append rolls to a segment of format 2 (none holds both), which
-    /// keeps the accept time it was given; the format 1 segment, sealed with an index of version
-    /// 2 (one of version 3 a version before it would write again), reads the same from its index
-    /// after a restart.
-    #[test]
-    fn a_log_of_format_1_still_reads_and_appends_in_format_2() {
-        a_log_of_an_old_format_still_reads_and_appends_in_this_one(1);
-    }
-
     /// Why: a log of format 2, whose records' tags (their batches' identities) are 32
     /// bits, still reads with each tag as it was written, and appends in format 3, its 64-bit
     /// tags whole, across a restart (the Identity model's `legacy`).
@@ -4272,11 +4277,11 @@ mod model_format {
     /// two apart by what is written past the damage (`Window::written_at`). That looked for
     /// this format's record magic alone: in an active segment of an older format (a node
     /// upgraded before it rolled) no later record was seen, the damage was taken for a torn
-    /// tail, and the records after it were dropped. Of each older format, damage in a middle
-    /// group of three is refused, never truncated.
+    /// tail, and the records after it were dropped. Of the older format still read (2), damage
+    /// in a middle group of three is refused, never truncated.
     #[test]
     fn damage_followed_by_a_later_group_of_an_older_format_fails_closed() {
-        for format in [1u8, 2] {
+        for format in [2u8] {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = Config::new(dir.path());
             (cfg.segment_size, cfg.spares) = (1 << 20, 0);
@@ -4359,14 +4364,14 @@ mod model_format {
         f.write_all_at(&b, 0).unwrap();
         f.sync_data().unwrap();
         drop(f);
-        let old = |i: u64| (100 + i, if format == 1 { 100 + i } else { 1 });
+        let old = |i: u64| (100 + i, 1);
         let check = |log: &Log, lsn: Lsn, payload: &[u8], times: (u64, u64), tag: u64| {
             let r = log.reader().read(lsn).unwrap().unwrap();
             assert_eq!(&r.payload[..], payload, "{lsn}");
             assert_eq!(r.meta.tag, tag, "{lsn}");
             assert_eq!((r.meta.time_ms, r.meta.accept_ms), times, "{lsn}");
             assert_eq!(log.reader().accept_ms(lsn).unwrap(), Some(times.1));
-            // (its payload's length by its segment's header: 8 bytes fewer in format 1)
+            // (its payload's length by its segment's header: 4 bytes fewer in format 2)
             let e = &log.reader().entries(lsn, 1).unwrap()[0];
             assert_eq!(e.payload_len as usize, payload.len(), "{lsn}");
         };
@@ -4392,8 +4397,8 @@ mod model_format {
         // wrote it)
         let idx = fs::read(idx_path(dir.path(), id)).unwrap();
         assert_eq!(u32_at(&idx, 4), idx_of(format).0);
-        // (and those versions are the ones the releases of formats 1 and 2 wrote)
-        assert_eq!((idx_of(1), idx_of(2)), ((2, 40), (3, 48)));
+        // (and that version is the one the release of format 2 wrote)
+        assert_eq!(idx_of(2), (3, 48));
         for i in 0..2 {
             check(&log, base + i, b"old", old(i), 0xdead_beef + i);
         }
@@ -4468,9 +4473,9 @@ mod model_format {
         assert!(Log::open(cfg).is_ok());
     }
 
-    /// Why (an earlier change's second review): an index of version 2 holds no accept times, so it is of a
-    /// segment of format 1 alone. One beside a segment of format 2 is rebuilt from the segment,
-    /// not read as if each record's accept time were its append time.
+    /// Why: an index of version 3 holds 32-bit tags, so it is of a segment of format 2
+    /// alone. One beside a segment of format 3 is rebuilt from the segment, not read as if each
+    /// record's tag were its low 32 bits.
     #[test]
     fn an_index_whose_version_is_not_its_segment_s_is_rebuilt() {
         let dir = tempfile::tempdir().unwrap();
@@ -4478,8 +4483,7 @@ mod model_format {
         (cfg.segment_size, cfg.spares) = (1 << 20, 0);
         let mut log = Log::open(cfg.clone()).unwrap();
         let m = Meta {
-            time_ms: 9,
-            accept_ms: 5,
+            tag: u64::MAX - 1,
             ..Meta::default()
         };
         let lsn = log.append(&[(m, &b"x"[..])]).unwrap();
@@ -4487,14 +4491,16 @@ mod model_format {
         let ents = seg.entries.read().unwrap().clone();
         log.roll().unwrap();
         drop(log);
-        let idx = encode_index_as(1, seg.id, seg.generation, seg.base_lsn, &ents);
+        let idx = encode_index_as(2, seg.id, seg.generation, seg.base_lsn, &ents);
         fs::write(idx_path(dir.path(), seg.id), idx).unwrap();
         let log = Log::open(cfg).unwrap();
-        assert_eq!(log.reader().accept_ms(lsn).unwrap(), Some(5));
+        let r = log.reader();
+        r.wait_indexed();
+        assert_eq!(r.entries(lsn, 1).unwrap()[0].meta.tag, u64::MAX - 1);
     }
 
-    /// Why (an earlier change's second review): a segment's records are of its format. A record of format 1
-    /// in a segment of format 2 is no record of it (its payload would be read 8 bytes off):
+    /// Why (an earlier change's second review): a segment's records are of its format. A record of format 2
+    /// in a segment of format 3 is no record of it (its payload would be read 4 bytes off):
     /// recovery takes it as a torn tail, as any record that does not decode there.
     #[test]
     fn a_record_of_another_format_than_its_segment_s_is_none_of_it() {
@@ -4507,11 +4513,10 @@ mod model_format {
             (a.seg.id, a.seg.generation, a.seg.base_lsn)
         };
         let mut b = vec![];
-        record::encode_v1(
+        record::encode_in(
+            2,
             &mut b,
-            generation,
-            SEG_HEADER,
-            base,
+            (generation, SEG_HEADER, base),
             &Meta::default(),
             b"old",
         );
@@ -4526,11 +4531,12 @@ mod model_format {
         assert_eq!(log.next_lsn(), base, "no record");
     }
 
-    /// Why: a log of a version before format 2 whose active segment holds nothing takes
-    /// it as of format 2, in place: rolled from, it was sealed empty, with no time of its own,
-    /// and retention took that for the oldest (`model_accept`'s test of a node begun in format 1).
+    /// Why: a log of a version before this format whose active segment holds nothing
+    /// takes it as of this format, in place: rolled from, it was sealed empty, with no time of
+    /// its own, and retention took that for the oldest (`model_accept`'s test of a node begun
+    /// in format 2).
     #[test]
-    fn an_empty_segment_of_format_1_is_of_format_2_in_place() {
+    fn an_empty_segment_of_format_2_is_of_this_format_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::new(dir.path());
         (cfg.segment_size, cfg.spares) = (1 << 20, 0);
@@ -4543,7 +4549,7 @@ mod model_format {
             .id;
         let path = seg_path(dir.path(), id);
         let mut b = fs::read(&path).unwrap();
-        b[4..8].copy_from_slice(&SEG_VERSION_V1.to_le_bytes());
+        b[4..8].copy_from_slice(&OLDEST_SEG_VERSION.to_le_bytes());
         let c = crc32c::crc32c(&b[..32]);
         b[32..36].copy_from_slice(&c.to_le_bytes());
         fs::write(&path, &b).unwrap();
@@ -5362,6 +5368,92 @@ mod props_spare_cleanup {
             }
             // closed, not yet opened again (an open sweeps them)
             prop_assert_eq!(leftovers(d.path()), Vec::<String>::new());
+        }
+    }
+}
+
+#[cfg(test)]
+mod props_older_format {
+    use super::*;
+
+    fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        (fs::read_dir(dir).unwrap().flatten())
+            .map(|e| (e.path(), fs::read(e.path()).unwrap()))
+            .collect()
+    }
+
+    /// A segment header's version written as `v`, its checksum mended.
+    fn say(path: &Path, v: u32) {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 36];
+        f.read_exact_at(&mut b, 0).unwrap();
+        b[4..8].copy_from_slice(&v.to_le_bytes());
+        let c = crc32c::crc32c(&b[..32]);
+        b[32..36].copy_from_slice(&c.to_le_bytes());
+        f.write_all_at(&b, 0).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    /// Why: a log that still holds a segment of a format this release no longer reads
+    /// (format 1, before an earlier change) is refused by that format, naming the segment and what the
+    /// operator does, and nothing in it is swept, dropped or written (the format invariant:
+    /// old data reads or is refused loudly, never silently truncated). A sealed segment, the
+    /// active one, and a roll's successor the manifest does not list yet (which a torn roll's
+    /// would be dropped) alike. Version 0 is no format: damage in a listed segment. Under a
+    /// format it reads, the log opens again with every record.
+    #[test]
+    fn a_log_of_a_format_before_the_last_two_is_refused_by_name_and_left_as_it_was() {
+        for case in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config::new(dir.path());
+            (cfg.segment_size, cfg.spares) = (64 << 10, 0);
+            let mut log = Log::open(cfg.clone()).unwrap();
+            while log.segments().0.len() < 2 {
+                log.append(&[(Meta::default(), &[7u8; 8 << 10][..])])
+                    .unwrap();
+            }
+            let next = log.next_lsn();
+            drop(log);
+            let seg = |id| seg_path(dir.path(), id);
+            let last = (1..).take_while(|&id| seg(id).exists()).last().unwrap();
+            let id = match case {
+                0 => 1,
+                1 => last,
+                _ => {
+                    let mut b = seg_header(last + 1, last + 1, next);
+                    b.resize(cfg.segment_size as usize, 0);
+                    fs::write(seg(last + 1), b).unwrap();
+                    last + 1
+                }
+            };
+            say(&seg(id), 1);
+            let before = files(dir.path());
+            let e = Log::open(cfg.clone()).err().expect("format 1 opened");
+            assert!(matches!(e, Error::Older(_)), "{case}: {e}");
+            let said = format!(
+                "segment {id} is format 1: this node reads formats {OLDEST_SEG_VERSION} to \
+                 {SEG_VERSION}"
+            );
+            assert!(e.to_string().contains(&said), "{case}: {e}");
+            assert!(e.to_string().contains("upgrade through"), "{case}: {e}");
+            assert_eq!(files(dir.path()), before, "{case}");
+            // (version 0: a listed segment's is damage; a successor's, a roll torn before its
+            // header was durable, which the open drops)
+            if case < 2 {
+                say(&seg(id), 0);
+                let e = Log::open(cfg.clone()).err().expect("format 0 opened");
+                assert!(matches!(e, Error::Corrupt(_)), "{case}: {e}");
+                say(&seg(id), SEG_VERSION);
+            } else {
+                fs::remove_file(seg(id)).unwrap();
+            }
+            let log = Log::open(cfg).unwrap();
+            assert_eq!(log.next_lsn(), next, "{case}");
+            assert!(log.reader().read(0).unwrap().is_some());
         }
     }
 }

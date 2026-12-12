@@ -7797,13 +7797,13 @@ async fn consumer_while_settling(w: &mut Mesh, stream: String) {
 }
 
 /// The last writer appends `n` more batches to a stream whose old and new nodes share fewer than
-/// its copies: each is not acknowledged (Unknown, sent again as the SDKs do) till the node that
-/// takes it settles under the list (Placement rule `joint_ack`), then is; how long they waited
-/// is printed.
-#[when(regex = r"^the writer appends (\d+) more batches, waiting while the stream's nodes settle$")]
+/// its copies, while they settle: each is acknowledged at its first attempt (Placement rule
+/// `joint_fanout`: the node that takes it sends it to the nodes the stream leaves too, and
+/// `joint_ack`'s count by the old list is met with no wait for a settle).
+#[when(
+    regex = r"^the writer appends (\d+) more batches while the stream's nodes settle, each acknowledged at once$"
+)]
 async fn append_while_settling(w: &mut Mesh, n: u64) {
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(180);
     let c = w.client();
     let ws = w.writers.last_mut().unwrap();
     let mut writer = Writer::new(c, &ws.stream, &ws.name, ws.epoch, 0, ws.copies);
@@ -7813,9 +7813,8 @@ async fn append_while_settling(w: &mut Mesh, n: u64) {
         let p = payload(&ws.name, seq, ws.size);
         let invoked = clock();
         let b = writer.encode(&[(seq, &p[..])]).unwrap();
-        while let Err(e) = writer.append_encoded(&b, 1).await {
-            assert!(Instant::now() < deadline, "append {seq}: {e}");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Err(e) = writer.append_encoded(&b, 1).await {
+            panic!("append {seq} was not acknowledged while the stream's nodes settle: {e:#}");
         }
         ws.acked = writer.next_seq;
         let item = history::Item {
@@ -7830,10 +7829,6 @@ async fn append_while_settling(w: &mut Mesh, n: u64) {
             completed: clock(),
         });
     }
-    println!(
-        "{n} appends waited {:?} for the stream's nodes to settle",
-        started.elapsed()
-    );
 }
 
 #[when(regex = r"^the operator gives the list of all (\d+) nodes while node (\d+) is down$")]
@@ -8584,27 +8579,6 @@ async fn resumes_from_position(w: &mut Mesh, group: String, from: u64, to: u64, 
 
 /// The writer's batch at `seq` under its identity with other bytes: a conflict, never a duplicate.
 #[then(
-    regex = r#"^a zstd batch to stream "([\w/-]+)" with 1 copy is (refused|acknowledged) by node (\d+), which serves (nothing of it|it)$"#
-)]
-async fn zstd_batch(w: &mut Mesh, stream: String, how: String, i: usize, _serves: String) {
-    let log = LogId {
-        stream: stream.clone(),
-        writer: "zw".into(),
-        epoch: 1,
-    };
-    let b = Batch::encode_with(BatchCodec::Zstd, &log, 0, &[(1, &b""[..], &[7u8; 500][..])]);
-    let r = w.client().append(i, &b.unwrap(), 1).await;
-    let held = tenant_read(&w.client(), i, &stream).await.unwrap();
-    match how == "acknowledged" {
-        true => assert!(r.is_ok() && held == [0], "node {i}: {r:?}, holds {held:?}"),
-        false => assert!(
-            r.is_err() && held.is_empty(),
-            "node {i}: {r:?}, holds {held:?}"
-        ),
-    }
-}
-
-#[then(
     regex = r#"^a retry of batch (\d+) of stream "([\w/-]+)" with other bytes is refused by node (\d+)$"#
 )]
 async fn retry_other_bytes(w: &mut Mesh, seq: u64, stream: String, i: usize) {
@@ -8634,9 +8608,10 @@ fn on_release(w: &mut Mesh, i: usize, release: &str) {
     w.start(i);
 }
 
-/// A rollback across segment format 2: the previous release reads format 1 alone. Node
-/// `i`, restarted on it, exits, saying a segment is of format 2, and leaves every file of its
-/// data directory as it was; it is restarted on this release then.
+/// A rollback across streams.redb 12: the previous release reads its checkpoint up to 11
+/// alone. Node `i`, restarted on it, exits, saying the checkpoint is of format 12, and leaves
+/// every file of its data directory but streams.redb as it was (its log above all); it is
+/// restarted on this release then.
 #[when(
     regex = r"^node (\d+) is restarted on the previous release, which refuses its log loudly and changes nothing, and then on this release$"
 )]
@@ -8660,7 +8635,7 @@ async fn rollback_refused(w: &mut Mesh, i: usize) {
         }
         assert!(
             Instant::now() < deadline,
-            "the previous release serves a log of format 3"
+            "the previous release serves a checkpoint of format 12"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -8670,14 +8645,20 @@ async fn rollback_refused(w: &mut Mesh, i: usize) {
         "the previous release exited successfully: {log}"
     );
     assert!(
-        // (segment format 3, an earlier change: a format past 2 the previous release reads none of)
-        log.contains("is format 3: this node reads format 1"),
+        // (streams.redb 12, an earlier change: a checkpoint past 11 the previous release reads none of)
+        log.contains("the checkpoint does not decode (format 12: this node reads 4 to 11)"),
         "{log}"
     );
-    assert_eq!(
-        files_of(&dir),
-        before,
-        "the previous release changed the data directory"
+    // (but streams.redb: the previous release opens the database (redb's own recovery after
+    // the kill may write it) before it reads the checkpoint it refuses; this release opens it
+    // again after, and the steps that follow read every batch through it)
+    let after = files_of(&dir);
+    let changed: Vec<_> = (before.keys().chain(after.keys()))
+        .filter(|p| !p.ends_with("streams.redb") && before.get(*p) != after.get(*p))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the previous release changed the data directory: {changed:?}"
     );
     w.procs.lock().unwrap()[i] = None;
     w.upgraded.insert(i);
@@ -8685,26 +8666,8 @@ async fn rollback_refused(w: &mut Mesh, i: usize) {
     w.wait_ready(i).await;
 }
 
-/// The files a node of the previous release kept beside streams.redb, which this release
-/// carries into it (streams.redb 11): each node's data directory holds both, or neither.
-#[then(regex = r"^(every|no) node's data directory holds owned.redb (?:and|or) placement.json$")]
-async fn files_carried(w: &mut Mesh, which: String) {
-    for i in 0..w.procs.lock().unwrap().len() {
-        let dir = (w.root()).join(node_config(w, i).1["data_dir"].as_str().unwrap());
-        for f in ["owned.redb", "placement.json"] {
-            assert_eq!(
-                dir.join(f).exists(),
-                which == "every",
-                "node {i}: {f} in {}",
-                dir.display()
-            );
-        }
-    }
-}
-
 /// Keyed events written as a client's batches are, one batch each, in the order given: in
-/// batch format 2, which both releases take (no SDK: the previous release takes neither its
-/// zstd batches nor format 3).
+/// batch format 2, which both releases take.
 #[when(regex = r#"^a writer puts (.+) to stream "([\w/-]+)", a batch each$"#)]
 async fn puts_raw(w: &mut Mesh, kvs: String, stream: String) {
     // (an epoch of its own each step, and times in the order given: the newest by its order)
@@ -8931,8 +8894,8 @@ async fn no_audit_dropped(w: &mut Mesh) {
     }
 }
 
-/// The read an SDK of this release sends, over TCP to that node: answered as a plain read
-/// (the node in between takes no times), and a second time on the same connection.
+/// The read an SDK of this release sends, over TCP to that node: answered with its times (the
+/// node in between, of peer protocol 9, takes them), and a second time on the same connection.
 #[then(
     regex = r#"^a read of stream "([\w/-]+)" that asks for the nodes' times, sent to a node of the previous release that does not store it, is answered with every batch, twice$"#
 )]
@@ -8952,13 +8915,10 @@ async fn timed_read_through_previous(w: &mut Mesh, stream: String) {
     for round in 0..2 {
         let body = Bytes::from(serde_json::to_vec(&read).unwrap());
         let f = c.call(i, Kind::Control, body).await.unwrap();
-        assert_eq!(
-            f.kind,
-            Kind::Batches,
-            "round {round}: {}",
-            String::from_utf8_lossy(&f.body)
-        );
-        let mut body = &f.body[..];
+        assert_eq!(f.kind, Kind::TimedBatches, "round {round}");
+        let (times, all) = decode_timed_batches(f.body).unwrap();
+        assert_eq!(times.len() as u64, ws.acked, "round {round}");
+        let mut body = &all[..];
         let mut n = 0;
         while body.len() >= 4 {
             let len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;

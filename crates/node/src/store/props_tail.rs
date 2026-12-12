@@ -137,6 +137,91 @@ fn a_feed_of_one_stream_behind_the_absorbed_segments_reads_only_its_own() {
     assert_eq!(reads(&s) - n, 0, "no run of the segment an absorb is in");
 }
 
+/// Why: a feed far behind reads a segment its stream fills a read at a time. It read its
+/// stream's whole run there for each read, under the store's lock: at 256 MiB segments of one
+/// stream, each read of one slow follower held every append and every live feed of the node for
+/// 50–170 ms. It reads the segment's own index from where it is, every batch in order.
+#[test]
+fn a_feed_far_behind_in_a_segment_its_stream_fills_reads_no_run_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let id = LogId {
+        stream: "a".into(),
+        writer: "w".into(),
+        epoch: 1,
+    };
+    let mut q = 0u64;
+    while log.reader().sealed().is_empty() {
+        let b = Batch::parse(Batch::encode(&id, q, &[(q, &[7u8; 30][..])]).unwrap()).unwrap();
+        q += 1;
+        assert!(matches!(s.reserve(&b), Reserve::New));
+        let lsn = write(&mut log, &b).0;
+        s.mark_durable(&b, lsn);
+    }
+    s.absorb();
+    assert!(q > 4 * 1024, "{q} batches: more than a few reads' worth");
+    let n = s.inner.lock().reads.get();
+    let mut pos = 0;
+    let got = read_all(&s, &mut pos, Some("a"), 1000);
+    assert_eq!(s.inner.lock().reads.get() - n, 0, "a run read");
+    assert_eq!(
+        got.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        (0..q).collect::<Vec<_>>()
+    );
+}
+
+/// Why: a feed whose next segment its stream fills reads its own batches before it, as from
+/// any segment it holds few of: read as every stream's index from where it is, a read passed
+/// over others' entries and none of its own.
+#[test]
+fn a_feed_reads_its_own_batches_before_a_segment_its_stream_fills() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut log, s) = open(&dir, false);
+    let mut seq = HashMap::new();
+    let mut put = |log: &mut icecore_storage::Log, stream: &str| {
+        let id = LogId {
+            stream: stream.into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let q = seq.entry(stream.to_string()).or_insert(0u64);
+        let b = Batch::encode(&id, *q, &[(*q, &[7u8; 30][..])]).unwrap();
+        let b = Batch::parse(b).unwrap();
+        *q += 1;
+        assert!(matches!(s.reserve(&b), Reserve::New));
+        let lsn = write(log, &b).0;
+        s.mark_durable(&b, lsn);
+        lsn
+    };
+    // more than a read's entries of others, its first, then a segment of its own
+    for _ in 0..1100 {
+        put(&mut log, "z");
+    }
+    let a0 = put(&mut log, "a");
+    let sealed = log.reader().sealed().len();
+    while log.reader().sealed().len() == sealed {
+        put(&mut log, "z");
+    }
+    for _ in 0..40 {
+        put(&mut log, "a");
+    }
+    put(&mut log, "z");
+    let last = log.next_lsn();
+    while log.reader().sealed().last().unwrap().1 < last {
+        put(&mut log, "z");
+    }
+    s.absorb();
+    let (got, next) = s.tail_raw(0, Some("a"), 1 << 20).unwrap();
+    assert_eq!(got.into_iter().map(|x| x.1).collect::<Vec<_>>(), vec![0]);
+    assert!(next > a0);
+    let mut pos = next;
+    let rest = read_all(&s, &mut pos, Some("a"), 1 << 20);
+    assert_eq!(
+        rest.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        (1..41).collect::<Vec<_>>()
+    );
+}
+
 /// Why: a live follower reads its stream's batches as they come, and is past them when
 /// their segment is absorbed. Woken next, it read its stream's runs in every absorbed
 /// segment ending past where it is, the one of the batch it already had included: an

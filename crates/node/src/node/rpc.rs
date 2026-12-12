@@ -263,6 +263,13 @@ impl LocalNode {
             (Ident::Peer(..), Control::FetchLog { .. }) => self.permit(ident, need(&c))?,
             _ => self.allow(ident, need(&c))?,
         }
+        // an owner's requests to the nodes are a node's, which runs the owner (`owner`): an
+        // SDK of a version before it is refused, loudly, rather than run a second owner
+        if matches!(c, Control::Promise { .. } | Control::Own { .. })
+            && !matches!(ident, Ident::Peer(..))
+        {
+            bail!(OWNER_MOVED);
+        }
         edition_serves(Kind::Control, Some(&c), cluster)?;
         // a stream this node does not hold: one of its nodes answers, and the answer takes
         // its room here as one built here would. An owner's fetch of an owner log asks what
@@ -445,30 +452,11 @@ impl LocalNode {
                 let ack = x.replicate(batch, !handoff, (pid, inc), None).await;
                 Ok(Frame::new(Kind::Ack, id, ack.encode()))
             }
-            Kind::ReplicateMany => {
-                let Ident::Peer(pid, inc) = ident else {
-                    bail!("replicate from non-peer connection")
-                };
-                // (a hand-off's copy goes alone: its origin's bit is no peer's id here)
-                let (origin, batches) = decode_replicate_many(f.body)?;
-                anyhow::ensure!(
-                    origin == pid,
-                    "replicate origin {origin} != authenticated peer {pid}"
-                );
-                let x = self.ext().context("this node has no peers")?;
-                // each batch as a `Replicate` of it, side by side, their writes meeting in a
-                // group commit (crates/models/src/replicate_many.rs): each reserves before its
-                // first await and `join_all` polls them in order, so a second copy of a batch
-                // in the frame finds the first's reservation (`reserve_in_order`); the answer
-                // goes once each has its outcome (`answer_when_durable`)
-                let acks =
-                    (batches.into_iter()).map(|b| x.clone().replicate(b, true, (pid, inc), None));
-                // (their writes one group under write caching: `Wal::held`)
-                let acks = self.wal.held(futures::future::join_all(acks)).await;
-                Ok(Frame::new(Kind::Ack, id, encode_acks(&acks)))
-            }
-            // `ReplicateMany`'s, each batch with when its origin accepted it, or a
-            // hand-off's copy alone (its origin's `HANDOFF` bit)
+            Kind::ReplicateMany => bail!(REPLICATE_MANY_REMOVED),
+            // a peer's replicates, each batch with when its origin accepted it, as a
+            // `Replicate` of each, side by side, their writes meeting in a group commit
+            // (crates/models/src/replicate_many.rs), or a hand-off's copy alone (its origin's
+            // `HANDOFF` bit)
             Kind::ReplicateTimed => {
                 let Ident::Peer(pid, inc) = ident else {
                     bail!("replicate from non-peer connection")
@@ -502,6 +490,44 @@ impl LocalNode {
                 Ok(Frame::new(Kind::Raft, id, x.raft(pid, f.body).await?))
             }
             Kind::HashOnly => bail!(HASH_ONLY_REMOVED),
+            Kind::Owner => {
+                let (req, tail): (OwnerReq, Bytes) = decode_owner(&f.body)?;
+                if let OwnerReq::Peer { own } = req {
+                    // a coordinator's `Control::Own`, its batch after the head
+                    let Ident::Peer(..) = ident else {
+                        bail!("an owner's batch to a peer from a non-peer connection")
+                    };
+                    let Control::Own {
+                        stream,
+                        epoch,
+                        log,
+                        gone,
+                        acked,
+                        ckpt,
+                        ..
+                    } = own
+                    else {
+                        bail!("a peer's owner request is a Control::Own")
+                    };
+                    let batch = Some(tail.to_vec());
+                    let own = Control::Own {
+                        stream,
+                        epoch,
+                        log,
+                        batch,
+                        gone,
+                        acked,
+                        ckpt,
+                    };
+                    return self.serve_control(own, id, ident).await;
+                }
+                self.allow(ident, Need::Write(req.stream()))?;
+                if let OwnerReq::Fork { from, .. } = &req {
+                    self.allow(ident, Need::Read(from))?;
+                }
+                let answer = crate::owner::serve(self, req, tail).await;
+                Ok(Frame::new(Kind::Owner, id, answer))
+            }
             k => bail!("unexpected frame {k:?}"),
         }
     }
@@ -522,7 +548,12 @@ impl LocalNode {
     }
 
     /// Answers a control request `serve` has allowed.
-    async fn serve_control(self: &Arc<Self>, c: Control, id: u64, ident: Ident) -> Result<Frame> {
+    pub(super) async fn serve_control(
+        self: &Arc<Self>,
+        c: Control,
+        id: u64,
+        ident: Ident,
+    ) -> Result<Frame> {
         // a peer passed it on, and by this node's list the stream is not its own (the two
         // lists differ): an answer from here would say the stream is empty. What a peer asks
         // on its own account is answered with what is here: repair's fetches, and where the

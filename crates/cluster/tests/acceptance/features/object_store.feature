@@ -221,7 +221,8 @@ Feature: A Community node puts its streams in an object store as it takes them
 
   # The PCPK packs store is gone (the design notes, O3): a config written for it is
   # refused by name, never started as one without it. The archive, merged into the object store
-  # (U5), is read as it for one release (below), never beside it.
+  # (U5) and read as it by the release before for one release, is refused by name, in place of
+  # the object store or beside it.
   Scenario: A node is refused at its start with the packs store of a release before, with its archive beside its object store, with a tiered stream and no store, and with a store's retention for a stream not tiered
     Given nodes of the Community edition
     And a 1-node cluster with 1 MiB segments
@@ -229,21 +230,10 @@ Feature: A Community node puts its streams in an object store as it takes them
     When node 0's config names the packs store of a release before, in place of its object store
     Then node 0 refuses to start, saying "packs: the packs store is gone; name the store as object_store and the class tier: true"
     When node 0's config names the archive of a release before, beside its object store
-    Then node 0 refuses to start, saying "archive and object_store both name the store"
+    Then node 0 refuses to start, saying "archive: object_store took its place; rename the section object_store"
+    When node 0's config names the archive of a release before, in place of its object store
+    Then node 0 refuses to start, saying "archive: object_store took its place; rename the section object_store"
     When node 0's config tiers stream "logs/app" with no object store
     Then node 0 refuses to start, saying "tier: that takes retention_ms and the node's object_store"
     When node 0's config keeps stream "logs/app" in the object store for a time, and does not tier it
     Then node 0 refuses to start, saying "remote_retention_ms takes tier"
-
-  # A rolling upgrade restarts a node on the config the release before ran: its `archive` is read
-  # as the object store it now is, for one release, and the node says to rename it.
-  Scenario: A node reads the archive of a release before as its object store, and says to rename it
-    Given nodes of the Community edition
-    And a 1-node cluster with 1 MiB segments
-    And node 0 puts its streams in an object store every second
-    When node 0's config names the archive of a release before, in place of its object store
-    And node 0 is started
-    Then node 0's log says "archive: read as object_store; rename it, the next release refuses it"
-    When a writer appends 50 batches of 1000 bytes to stream "kept" with 1 copy
-    Then within 30 seconds node 0's metrics say the object store holds all it is to hold
-    And the object store's packs hold every acknowledged batch byte for byte, each once

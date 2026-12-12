@@ -3,8 +3,8 @@
 //! listens on a loopback port of its own; the door listens on `127.0.0.1:8080`, and a
 //! non-loopback address only with `--listen`. One token reaches the streams under `dev/`: the
 //! first run makes it and keeps it in `./.icecore/token`, so a restart serves the same clients.
-use crate::Config;
 use anyhow::{Context, Result};
+use icecore_gateway::Config;
 use icecore_node::node::{LocalNode, NodeConfig, TokenConfig, copies_of, private_dir, private_file};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -92,7 +92,9 @@ pub async fn start(dir: &Path, http: SocketAddr, listen: bool) -> Result<Dev> {
     let (node, gw) = configs(dir, http, at, &token, &node_token);
     let node = LocalNode::start(node).await.context("the node")?;
     drop(held);
-    let doors = crate::open(gw).await.context("the door")?;
+    let doors = icecore_gateway::open(gw, crate::PRODUCTS)
+        .await
+        .context("the door")?;
     let http = doors.http.expect("the HTTP door listens");
     Ok(Dev { node, http, token })
 }
@@ -164,7 +166,7 @@ mod props {
             prop_assert!(node.listen_tcp.is_some_and(|a| a.ip().is_loopback()));
             prop_assert!(node.data_dir.starts_with(dir));
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let checked = rt.block_on(async { crate::doors(&gw, crate::DEFAULT_ADMIT).map(|_| ()) });
+            let checked = rt.block_on(async { icecore_gateway::doors(&gw, icecore_gateway::DEFAULT_ADMIT, crate::PRODUCTS).map(|_| ()) });
             prop_assert!(checked.is_ok(), "{:?}", checked.err());
             prop_assert_eq!(gw.listen_http, Some(http));
             prop_assert_eq!(gw.listen_tcp, None);

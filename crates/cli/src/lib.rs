@@ -5,9 +5,9 @@
 //! What it prints is the door's JSON, a line each, so that a script goes on from it: `read`
 //! and `tail` print a page a line (`{"events": [...], "cursor": ...}`), and a page's cursor
 //! is what `--cursor` takes. A refusal is an error that starts with its status.
-use crate::http::percent_encode;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use icecore_gateway::http::percent_encode;
 use reqwest::{Method, StatusCode};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -354,9 +354,9 @@ impl Cli {
             Cmd::Verify { stream, digest } => {
                 let file =
                     std::fs::read(&digest).with_context(|| format!("{}", digest.display()))?;
-                let d: crate::chain::Digest = serde_json::from_slice(&file)
+                let d: icecore_gateway::chain::Digest = serde_json::from_slice(&file)
                     .with_context(|| format!("a digest in {}", digest.display()))?;
-                let mut v = crate::chain::Verifier::new(&d).map_err(anyhow::Error::msg)?;
+                let mut v = icecore_gateway::chain::Verifier::new(&d).map_err(anyhow::Error::msg)?;
                 let mut cursor = String::new();
                 loop {
                     let path = format!("{}/events?cursor={}", of(&stream), percent_encode(&cursor));
@@ -367,7 +367,7 @@ impl Cli {
                             e["writer"].as_str(),
                             e["epoch"].as_u64(),
                             e["seq"].as_u64(),
-                            crate::http::event_body(e),
+                            icecore_gateway::http::event_body(e),
                         ) else {
                             anyhow::bail!("not an event: {e}");
                         };

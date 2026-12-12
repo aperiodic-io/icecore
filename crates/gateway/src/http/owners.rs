@@ -140,7 +140,7 @@ impl<T> Owners<T> {
 /// byte, and a MiB is left for the rest of the request (its runs).
 /// Limitation: about 3.75 MiB; a binary frame for an owner's batch (`Control::Own`) if larger
 /// events are wanted.
-pub(crate) fn most_owned(stream: &str) -> usize {
+pub fn most_owned(stream: &str) -> usize {
     use icecore_wire::proto::MAX_FRAME_BYTES;
     (MAX_FRAME_BYTES - (1 << 20)) / 4 - 44 - stream.len() - OWNER.len()
 }

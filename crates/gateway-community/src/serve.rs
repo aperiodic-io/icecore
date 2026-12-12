@@ -1,9 +1,9 @@
 //! A gateway's process (`icecore-gateway-community`, and the Enterprise `icecore-gateway` of
 //! icecore-tenancy): its arguments, its doors with the tenancy it is given, and its stop.
 
-use crate::MakeAdmit;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use icecore_gateway::MakeAdmit;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -52,7 +52,7 @@ pub async fn main(name: &str, make: MakeAdmit) -> Result<()> {
             ..
         } => {
             let cfg = serde_json::from_slice(&std::fs::read(&config).context("read config")?)?;
-            crate::open_with(cfg, make).await?;
+            icecore_gateway::open_with(cfg, make, crate::PRODUCTS).await?;
         }
         _ => anyhow::bail!("give --config <file>, or run `{name} dev`"),
     }

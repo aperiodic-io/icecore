@@ -15,9 +15,6 @@
 //! - **An `Origin` not named in `Config::cors_origins` is 403**, before anything else: a page
 //!   in a browser that reaches the door is not an agent (DNS rebinding), and `*` admits none
 //!   here (`origins`).
-use crate::http::{
-    Body, Http, READ_BYTES, Refusal, Tenant, code, json as answer_json, page, refuse,
-};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -25,6 +22,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{ALLOW, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
+use icecore_gateway::http::{
+    Body, Http, READ_BYTES, Refusal, Tenant, code, json as answer_json, page, refuse,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -223,24 +223,26 @@ pub struct Mcp {
 }
 
 impl Mcp {
-    pub fn new(cfg: &crate::Config) -> Mcp {
+    pub fn new(cfg: &icecore_gateway::Config) -> Mcp {
         Mcp {
             origins: origins(&cfg.cors_origins),
         }
     }
 }
 
-impl crate::http::Adapter for Mcp {
+impl icecore_gateway::http::Adapter for Mcp {
     fn take(
         &self,
         door: &std::sync::Arc<Http>,
         req: Request<Incoming>,
-    ) -> Result<crate::http::Answer, Request<Incoming>> {
+    ) -> Result<icecore_gateway::http::Answer, Request<Incoming>> {
         if req.uri().path() != "/mcp" {
             return Err(req);
         }
         let door = door.clone();
-        Ok(Box::pin(async move { door.mcp(req).await }))
+        Ok(Box::pin(
+            async move { crate::AgentDoor(door).mcp(req).await },
+        ))
     }
 }
 
@@ -313,7 +315,7 @@ pub fn door(name: &str, args: &Value) -> Result<Door, String> {
     // longer than they store
     let stream = || {
         let s = opt::<String>(args, "stream")?.ok_or_else(|| need("stream"))?;
-        crate::http::named(s).ok_or_else(|| "stream: not a stream's name here".to_string())
+        icecore_gateway::http::named(s).ok_or_else(|| "stream: not a stream's name here".to_string())
     };
     let cursor = || Ok::<_, String>(opt::<String>(args, "cursor")?.unwrap_or_default());
     // an event's body as `event_json` says one: `text`, or `base64` if it is not UTF-8
@@ -352,7 +354,7 @@ pub fn door(name: &str, args: &Value) -> Result<Door, String> {
             stream: stream()?,
             at: opt(args, "at")?.ok_or_else(|| need("at"))?,
             to: opt::<String>(args, "to")?
-                .and_then(crate::http::named)
+                .and_then(icecore_gateway::http::named)
                 .ok_or_else(|| "to: a stream's name here is required".to_string())?,
         },
         "append_owned" => Door::AppendOwned {
@@ -431,8 +433,8 @@ pub fn step(rpc: &Rpc) -> Step {
         "resources/read" => {
             let stream = p["uri"].as_str().and_then(|u| u.strip_prefix(STREAM_URI));
             match stream
-                .and_then(crate::http::percent_decode)
-                .and_then(crate::http::named)
+                .and_then(icecore_gateway::http::percent_decode)
+                .and_then(icecore_gateway::http::named)
             {
                 Some(stream) => Step::Read(stream),
                 None => Step::Fail(Fail {
@@ -456,7 +458,7 @@ pub fn step(rpc: &Rpc) -> Step {
                 }
                 Ok(d) => Step::Door(d),
                 Err(why) => Step::Done(tool_result(Err(json!({
-                    "error": why, "code": crate::http::code::BAD_REQUEST,
+                    "error": why, "code": icecore_gateway::http::code::BAD_REQUEST,
                 })))),
             }
         }
@@ -682,13 +684,10 @@ pub fn refusal(f: &Fail) -> Value {
     json!({ "jsonrpc": "2.0", "id": f.id, "error": e })
 }
 
-impl Http {
+impl crate::AgentDoor {
     /// `/mcp` (the module's header): the Origin, the method, the tenant's token and the body,
     /// then the request, stepped (`step`) and its door request made on the tenant's behalf.
-    pub(crate) async fn mcp(
-        self: &std::sync::Arc<Self>,
-        req: Request<Incoming>,
-    ) -> Result<Response<Body>, Refusal> {
+    pub(crate) async fn mcp(&self, req: Request<Incoming>) -> Result<Response<Body>, Refusal> {
         let origin = req.headers().get(ORIGIN);
         if origin.is_some_and(|o| {
             !self
@@ -797,11 +796,13 @@ impl Http {
                         "too many waits and tails open",
                     );
                 };
-                let deadline = crate::clock::tokio_now() + Duration::from_millis(timeout_ms);
+                let deadline =
+                    icecore_gateway::clock::tokio_now() + Duration::from_millis(timeout_ms);
                 let (mut cursor, mut woke) = (cursor, false);
                 loop {
                     let (events, next) = self.read_as(tenant, &stream, &cursor, READ_BYTES).await?;
-                    let left = deadline.saturating_duration_since(crate::clock::tokio_now());
+                    let left =
+                        deadline.saturating_duration_since(icecore_gateway::clock::tokio_now());
                     if !events.is_empty() || left.is_zero() {
                         return Ok(page(&events, &next));
                     }
@@ -1101,7 +1102,7 @@ mod props {
         /// event's body as text or base64, as the door's events say it (`event_json`).
         #[test]
         fn each_tool_maps_onto_its_door_request(
-            stream in crate::http::props::stream_name(), text in ".{0,40}", bytes in proptest::collection::vec(any::<u8>(), 0..40),
+            stream in crate::stream_name(), text in ".{0,40}", bytes in proptest::collection::vec(any::<u8>(), 0..40),
             cursor in "[A-Za-z0-9_-]{0,20}", n in any::<u32>(), epoch in any::<u64>(), seq in proptest::option::of(any::<u64>()),
             wait in any::<u64>(), limit in proptest::option::of(0u32..1000),
         ) {
@@ -1153,7 +1154,7 @@ mod props {
                 prop_assert!(door(tool, &args).is_err(), "{} {}", tool, args);
             }
             // a name the door does not take, for every tool that names a stream (`named`)
-            let long = "a".repeat(crate::http::MAX_NAME + 1);
+            let long = "a".repeat(icecore_gateway::http::MAX_NAME + 1);
             for bad in ["__x", "_usage/acme", "a\0b", &long] {
                 for tool in ["append", "read", "wait", "claim", "append_owned", "digest"] {
                     let args = json!({"stream": bad, "epoch": 1, "text": "x"});
@@ -1161,7 +1162,7 @@ mod props {
                 }
             }
             // (at its bound a name is one)
-            let most = json!({"stream": "a".repeat(crate::http::MAX_NAME)});
+            let most = json!({"stream": "a".repeat(icecore_gateway::http::MAX_NAME)});
             prop_assert!(door("read", &most).is_ok());
         }
     }
@@ -1331,7 +1332,7 @@ mod props {
             json!("icecore://streams/a%00b"),
             json!(format!(
                 "icecore://streams/{}",
-                "a".repeat(crate::http::MAX_NAME + 1)
+                "a".repeat(icecore_gateway::http::MAX_NAME + 1)
             )),
         ] {
             let Step::Fail(f) = step(&rpc("resources/read", json!({"uri": uri}))) else {
@@ -1512,7 +1513,8 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    use crate::http::model::{ask_with, door, door_to, relay};
+    use crate::{door, door_to};
+    use icecore_gateway::testkit::{ask_with, relay};
     use std::net::SocketAddr;
 
     /// A modern request's headers and body.
@@ -1760,7 +1762,7 @@ mod model {
     #[tokio::test]
     async fn a_wait_ends_at_its_bound_or_when_an_event_comes() {
         let (at, _node, _dir) = door(|_| {}).await;
-        let started = crate::clock::now();
+        let started = icecore_gateway::clock::now();
         let (bad, page) = tool(
             at,
             "acme",
@@ -1773,9 +1775,9 @@ mod model {
             "{page}"
         );
         assert!(
-            crate::clock::elapsed(started) >= Duration::from_millis(300),
+            icecore_gateway::clock::elapsed(started) >= Duration::from_millis(300),
             "{:?}",
-            crate::clock::elapsed(started)
+            icecore_gateway::clock::elapsed(started)
         );
         let cursor = page["cursor"].clone();
         let waiting = tokio::spawn(async move {
@@ -1783,16 +1785,16 @@ mod model {
             tool(at, "acme", "wait", args).await
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let started = crate::clock::now();
+        let started = icecore_gateway::clock::now();
         let (status, _) =
             ask_with(at, "POST", "/v1/streams/acme/w/events", "acme", "", b"news").await;
         assert_eq!(status, 200);
         let (bad, page) = waiting.await.unwrap();
         assert!(!bad && page["events"][0]["text"] == "news", "{page}");
         assert!(
-            crate::clock::elapsed(started) < Duration::from_secs(10),
+            icecore_gateway::clock::elapsed(started) < Duration::from_secs(10),
             "{:?}",
-            crate::clock::elapsed(started)
+            icecore_gateway::clock::elapsed(started)
         );
     }
 
@@ -1851,11 +1853,11 @@ mod model {
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         relay.abort();
-        let started = crate::clock::now();
+        let started = icecore_gateway::clock::now();
         let (bad, said) = waiting.await.unwrap();
         assert!(bad, "{said}");
         assert_eq!(said["code"], code::BAD_GATEWAY, "{said}");
-        let took = crate::clock::elapsed(started);
+        let took = icecore_gateway::clock::elapsed(started);
         assert!(took < Duration::from_secs(20), "{took:?}");
     }
 

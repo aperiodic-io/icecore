@@ -1,15 +1,14 @@
 package icecore
 
 // Owned streams: one owner per stream gives its events dense sequence numbers, and an owner
-// that takes over fences the one it supersedes, which stops at its next batch. A port of the
-// Rust SDK's owner (clients/rust/src/owned.rs), which is the reference; the protocol is
-// icecore's crates/models/src/owned.rs (`OwnedStreams`): Takeover is its `Promise` and `Own`
-// actions, Append its `Append` and `Adopt`; each node's side is icecore_node::owned::Copy.
+// that takes over fences the one it supersedes, which stops at its next batch.
 //
-// An owner talks to each of the stream's nodes itself. Its log is runs of (owner epoch, first
-// sequence number): the log of the copy it took over, cut where that copy held it, then its
-// own epoch's. A batch is acknowledged once a majority of the stream's nodes hold the log
-// through it.
+// The owner runs on a node (icecore's complexity audit S5): an Owner asks one node of the
+// cluster for each operation (frame kind 19, Kind::Owner), and that node runs the owned
+// protocol with the stream's nodes for it (icecore_node::owner; the model is icecore's
+// crates/models/src/owner_rpc.rs). The node holds the owner under its claim's epoch: one that
+// restarted, or another node, holds none, and answers reclaim: the caller takes over again
+// (Own), which fences the old claim. As the Rust SDK's owner (clients/rust/src/owned.rs).
 
 import (
 	"bytes"
@@ -18,15 +17,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 // ownerWriter is the writer of an owned stream's logs (proto's OWNER): one log an owner epoch.
 const ownerWriter = "__owner"
+
+// kindOwner is an owned stream's request to the node that runs its owner, and its answer: a
+// JSON head after its length (uint32, little endian), then raw bytes (proto's encode_owner).
+const kindOwner = 19
 
 // A Refused's kinds (proto's Refused).
 const (
@@ -52,120 +53,17 @@ func (r *Refused) Error() string {
 	return "icecore: not a log of the owner's"
 }
 
-// UnmarshalJSON reads serde's form: {"fenced":9}, {"deleted":7} or "malformed".
-func (r *Refused) UnmarshalJSON(b []byte) error {
-	var m map[string]uint64
-	if json.Unmarshal(b, &r.Kind) == nil && r.Kind == RefusedMalformed {
-		return nil
-	}
-	if json.Unmarshal(b, &m) == nil && len(m) == 1 {
-		for k, e := range m {
-			if k == RefusedFenced || k == RefusedDeleted {
-				r.Kind, r.Epoch = k, e
-				return nil
-			}
-		}
-	}
-	return fmt.Errorf("icecore: a refusal of %s", b)
+// OwnerAnswer is the node's answer that is neither a refusal at a majority nor a fork's:
+// Code "reclaim" (the node holds no owner of the claim: take over again), "seq_mismatch" (the
+// owner's next sequence number is At), "unknown" (the outcome is not known: take over again,
+// and read).
+type OwnerAnswer struct {
+	Code string
+	At   uint64
+	Why  string
 }
 
-// notTaken is the error of an append fewer than need of the stream's nodes took: a refusal only
-// when every node refused it or was sent nothing (down: notSent), and one refused, for then
-// none holds it and no takeover can keep it. A node that took it, or was sent it and did not
-// answer, may hold it, and a newer owner's takeover may take that copy as the best and
-// acknowledge it: the outcome is unknown (RefusedNotAcked, crates/models/src/owned.rs, rule
-// refuse_unheld; found by the Jepsen suite; Rust's not_taken).
-func notTaken(why []*Refused, unsent, nodes, got, need int) error {
-	if len(why) > 0 && len(why)+unsent == nodes {
-		return refused(why, got, need)
-	}
-	return fmt.Errorf("icecore: %d of the %d nodes needed took the log, %d of %d refused it: outcome unknown", got, need, len(why), nodes)
-}
-
-// refused is a node's refusal at a majority as its error: of several, a delete before a fence,
-// and the newer epoch of two.
-func refused(why []*Refused, got, need int) error {
-	rank := func(r *Refused) [2]uint64 {
-		switch r.Kind {
-		case RefusedDeleted:
-			return [2]uint64{2, r.Epoch}
-		case RefusedFenced:
-			return [2]uint64{1, r.Epoch}
-		}
-		return [2]uint64{}
-	}
-	var worst *Refused
-	for _, r := range why {
-		if a, b := rank(r), worst; b == nil || a[0] > rank(b)[0] || a[0] == rank(b)[0] && a[1] >= rank(b)[1] {
-			worst = r
-		}
-	}
-	if worst == nil {
-		return fmt.Errorf("icecore: %d of the %d nodes needed answered", got, need)
-	}
-	return fmt.Errorf("icecore: %d of the %d nodes needed: %w", got, need, worst)
-}
-
-// nodeCopy is a node's copy as it answered: its index, its runs, how far it holds them.
-type nodeCopy struct {
-	node int
-	log  [][2]uint64
-	held uint64
-	ckpt *uint64
-}
-
-// best is the copy an owner takes over from: the one whose log is of the newest owner, then
-// the one that holds it furthest (model rule `stamp_epoch`: by the epoch of the log a copy
-// took, not by its last entry's writer). The log's epoch is that of its last run starting at
-// or below what the copy holds (rule `rank_held`): a copy that took a newer owner's runs and
-// holds less than their inherited prefix ranks by the run it holds to, never above an older
-// copy holding an acknowledged entry.
-func best(copies []nodeCopy) *nodeCopy {
-	key := func(c *nodeCopy) [2]uint64 {
-		for i := len(c.log) - 1; i >= 0; i-- {
-			if c.log[i][1] <= c.held {
-				return [2]uint64{c.log[i][0], c.held}
-			}
-		}
-		return [2]uint64{0, c.held}
-	}
-	var b *nodeCopy
-	for i := range copies {
-		c := &copies[i]
-		if b == nil || key(c)[0] > key(b)[0] || key(c)[0] == key(b)[0] && key(c)[1] >= key(b)[1] {
-			b = c
-		}
-	}
-	return b
-}
-
-// fromZero is whether a copy's runs are a log of the owner's: none, or the first from 0 (else
-// runOf finds no run below it). One that is not is passed over as malformed, never taken over.
-func fromZero(log [][2]uint64) bool { return len(log) == 0 || log[0][1] == 0 }
-
-// runs is the owner's log: the copy's runs cut where it holds them, then epoch's.
-func runs(c nodeCopy, epoch uint64) [][2]uint64 {
-	var log [][2]uint64
-	for _, r := range c.log {
-		if r[1] < c.held {
-			log = append(log, r)
-		}
-	}
-	return append(log, [2]uint64{epoch, c.held})
-}
-
-// runOf is the epoch of the run that holds seq, and where that run ends.
-func runOf(log [][2]uint64, seq uint64) (uint64, uint64) {
-	for i := len(log) - 1; i >= 0; i-- {
-		if log[i][1] <= seq {
-			if i+1 < len(log) {
-				return log[i][0], log[i+1][1]
-			}
-			return log[i][0], ^uint64(0)
-		}
-	}
-	panic("icecore: a log starts at 0")
-}
+func (a *OwnerAnswer) Error() string { return "icecore: " + a.Code + ": " + a.Why }
 
 // OwnedEvent is an event an owner appends: its time in µs and its payload.
 type OwnedEvent struct {
@@ -173,122 +71,138 @@ type OwnedEvent struct {
 	Payload []byte
 }
 
-// Owner is a stream's owner, at one epoch. Not for concurrent use.
+// Owner is a stream's owner, at one epoch, on the node that runs it. Not for concurrent use.
 type Owner struct {
 	cl     *Client
+	node   int
 	stream string
 	epoch  uint64
-	log    [][2]uint64
 	len    uint64
-	// how far each of the client's nodes holds the log, and how many make a majority of the
-	// stream's nodes
-	held []uint64
-	need int
+	ckpt   *uint64
 	// an append's outcome is unknown: the owner takes no other until it takes over again
 	poisoned bool
-	// how much of its log the owner knows acknowledged, which it tells the nodes with every
-	// request (Control::Own's acked): they serve readers that far (model rule
-	// `reads_committed`). Below len only while a takeover is not yet held by a majority.
-	acked uint64
-	// the stream's latest checkpoint the owner knows acknowledged (F1-4), told with every
-	// request (Control::Own's ckpt, model rule `ckpt_acked`), and the node that handed it at
-	// the takeover, which keeps it (-1: the owner's own, which every node of its log holds)
-	ckpt     *uint64
-	ckptNode int
+}
+
+// ownerResp is proto's OwnerResp.
+type ownerResp struct {
+	Is    string  `json:"is"`
+	Epoch uint64  `json:"epoch"`
+	Len   uint64  `json:"len"`
+	Ckpt  *uint64 `json:"ckpt"`
+	Seq   uint64  `json:"seq"`
+	Owns  bool    `json:"owns"`
+	Whole bool    `json:"whole"`
+	Code  string  `json:"code"`
+	At    uint64  `json:"at"`
+	Why   string  `json:"why"`
+	raw   json.RawMessage
+}
+
+// encodeOwner is proto's encode_owner: head's JSON after its length, then tail.
+func encodeOwner(head any, tail []byte) []byte {
+	j, _ := json.Marshal(head)
+	b := binary.LittleEndian.AppendUint32(nil, uint32(len(j)))
+	return append(append(b, j...), tail...)
+}
+
+// decodeOwner is proto's decode_owner: the head and the tail, refused if cut short.
+func decodeOwner(b []byte) (ownerResp, []byte, error) {
+	var r ownerResp
+	if len(b) < 4 {
+		return r, nil, errors.New("icecore: an owner's frame cut short")
+	}
+	n := uint64(binary.LittleEndian.Uint32(b))
+	if 4+n > uint64(len(b)) {
+		return r, nil, errors.New("icecore: an owner's frame cut short")
+	}
+	if err := json.Unmarshal(b[4:4+n], &r); err != nil {
+		return r, nil, err
+	}
+	r.raw = b[4 : 4+n]
+	return r, b[4+n:], nil
+}
+
+// refusal is r's refusal as an error (nil: none): a *Refused for a node's refusal at a
+// majority, a *ForkRefused for a fork's, an *OwnerAnswer for any other.
+func (r ownerResp) refusal() error {
+	if r.Is != "refused" {
+		return nil
+	}
+	switch r.Code {
+	case RefusedFenced, RefusedDeleted:
+		return fmt.Errorf("icecore: %s: %w", r.Why, &Refused{Kind: r.Code, Epoch: r.At})
+	case RefusedMalformed:
+		return fmt.Errorf("icecore: %s: %w", r.Why, &Refused{Kind: r.Code})
+	case ForkNotOwned, ForkBeyondEnd, ForkConflict, ForkExists:
+		return fmt.Errorf("icecore: %s: %w", r.Why, &ForkRefused{Kind: r.Code, Len: r.At})
+	}
+	return &OwnerAnswer{Code: r.Code, At: r.At, Why: r.Why}
+}
+
+// owner sends node req (with tail) and reads its answer: its head and tail, or its refusal.
+func (cl *Client) owner(ctx context.Context, node int, req any, tail []byte) (ownerResp, []byte, error) {
+	body := encodeOwner(req, tail)
+	f, err := cl.call(ctx, node, kindOwner, body)
+	// (its node down: the next that takes the dial holds no owner of the claim, and says
+	// whether a newer claim fenced it, or to claim again; nothing is stored)
+	for i := 1; i < len(cl.addrs) && errors.As(err, new(notSent)); i++ {
+		f, err = cl.call(ctx, (node+i)%len(cl.addrs), kindOwner, body)
+	}
+	if err != nil {
+		return ownerResp{}, nil, err
+	}
+	if f.kind != kindOwner {
+		return ownerResp{}, nil, fmt.Errorf("icecore: unexpected frame kind %d: %s", f.kind, f.body)
+	}
+	r, t, err := decodeOwner(f.body)
+	if err == nil {
+		err = r.refusal()
+	}
+	return r, t, err
+}
+
+// ownerOnce sends req to the first node from the stream's preferred one that takes the dial
+// (one that cannot be dialled was sent nothing), and reads its answer, with the node.
+func (cl *Client) ownerOnce(ctx context.Context, stream string, req any) (int, ownerResp, error) {
+	start, n := cl.preferred(stream), len(cl.addrs)
+	var err error
+	for i := range n {
+		node := (start + i) % n
+		var r ownerResp
+		r, _, err = cl.owner(ctx, node, req, nil)
+		if !errors.As(err, new(notSent)) {
+			return node, r, err
+		}
+	}
+	return 0, ownerResp{}, err
 }
 
 // Own takes stream over at a new epoch, the wall clock in nanoseconds (Rust's Client::own).
+// A claim no node answered (its node gone mid-claim) is claimed again, newer: a newer claim
+// fences whatever the lost one did (crates/models/src/owner_rpc.rs, Claim).
 func (cl *Client) Own(ctx context.Context, stream string) (*Owner, error) {
-	return cl.Takeover(ctx, stream, epochNow())
+	for tries := len(cl.addrs); ; tries-- {
+		o, err := cl.Takeover(ctx, stream, epochNow())
+		if err == nil || tries <= 1 || ctx.Err() != nil || errors.As(err, new(*Refused)) || errors.As(err, new(*OwnerAnswer)) {
+			return o, err
+		}
+	}
 }
 
-// Takeover takes stream over at epoch, above every owner before it. A majority of the
-// stream's nodes must promise (model rule `majority_tail`): the owner takes the best of their
-// copies, and makes a majority hold it as its own log before it returns. Refused (a *Refused
-// of kind fenced) if a majority promised a newer owner, of kind deleted if the stream is
-// deleted below epoch; a door's refusal of the request (the gateway serves no owner) is said
-// as it is.
+// Takeover takes stream over at epoch, above every owner before it, on the node that runs it:
+// a majority of the stream's nodes must promise, and hold the owner's log before it returns.
+// Refused (a *Refused of kind fenced) if a majority promised a newer owner, of kind deleted if
+// the stream is deleted below epoch; a door's refusal of the request is said as it is.
 func (cl *Client) Takeover(ctx context.Context, stream string, epoch uint64) (*Owner, error) {
-	_, r, err := cl.control(ctx, 0, control{Op: "nodes", Stream: stream})
-	if err == nil && r.Op != "nodes" {
-		err = fmt.Errorf("icecore: unexpected %s response", r.Op)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("icecore: no node said which nodes the stream has: %w", err)
-	}
-	need := len(r.Nodes)/2 + 1
-	promise, _ := json.Marshal(ownReq{Op: "promise", Stream: stream, Epoch: epoch})
-	answers, _, err := cl.copies(ctx, promise)
+	req := map[string]any{"op": "claim", "stream": stream, "epoch": epoch}
+	node, r, err := cl.ownerOnce(ctx, stream, req)
 	if err != nil {
 		return nil, err
 	}
-	var cs []nodeCopy
-	var why []*Refused
-	for n, a := range answers {
-		switch {
-		case a == nil:
-		case a.Refused != nil:
-			why = append(why, a.Refused)
-		case !fromZero(a.Log):
-			why = append(why, &Refused{Kind: RefusedMalformed})
-		default:
-			cs = append(cs, nodeCopy{n, a.Log, a.Held, a.Ckpt})
-		}
+	if r.Is != "claimed" {
+		return nil, fmt.Errorf("icecore: unexpected %s answer", r.Is)
 	}
-	if len(cs) < need {
-		return nil, refused(why, len(cs), need)
-	}
-	// (every node: one down now takes the log when it is back)
-	o := &Owner{cl: cl, stream: stream, epoch: epoch, held: make([]uint64, len(cl.addrs)), need: need, ckptNode: -1}
-	// the copy taken is now the owner's log: a majority takes it, with what it lacks of it. A
-	// node that missed a delete hands over what the delete forgot, which the nodes that have it
-	// refuse: the copies that name a log below the floor they refuse by are passed over, and
-	// the best of the others taken (model rule `delete_refuses`)
-	floor := uint64(0)
-	for {
-		var live []nodeCopy
-	copies:
-		for _, c := range cs {
-			for _, r := range c.log {
-				if r[0] < floor {
-					continue copies
-				}
-			}
-			live = append(live, c)
-		}
-		var b nodeCopy
-		if c := best(live); c != nil {
-			b = *c
-		}
-		o.log, o.len = runs(b, epoch), b.held
-		// the latest checkpoint a copy handed over, and its node (the model's `Promise`: a
-		// node's is acknowledged, so the owner's log holds it)
-		o.ckpt, o.ckptNode = nil, -1
-		for _, c := range live {
-			if c.ckpt != nil && *c.ckpt < o.len && (o.ckpt == nil || *c.ckpt > *o.ckpt) {
-				o.ckpt, o.ckptNode = c.ckpt, c.node
-			}
-		}
-		synced, deleted := 0, floor
-		for i := range o.held {
-			h, err := o.sync(ctx, i, b.node)
-			var r *Refused
-			if err == nil && h >= o.len {
-				synced++
-			} else if errors.As(err, &r) && r.Kind == RefusedDeleted {
-				deleted = max(deleted, r.Epoch)
-			}
-		}
-		if synced >= need {
-			o.acked = o.len
-			o.tell()
-			return o, nil
-		}
-		if deleted <= floor {
-			return nil, fmt.Errorf("icecore: %d of the %d nodes needed took the log", synced, need)
-		}
-		floor = deleted
-	}
+	return &Owner{cl: cl, node: node, stream: stream, epoch: epoch, len: r.Len, ckpt: r.Ckpt}, nil
 }
 
 func (o *Owner) Epoch() uint64 { return o.epoch }
@@ -297,11 +211,10 @@ func (o *Owner) Epoch() uint64 { return o.epoch }
 func (o *Owner) Len() uint64 { return o.len }
 
 // Append appends events at the next sequence numbers: the first of them, once a majority of
-// the stream's nodes hold the log through it. An append every node refused or could not be
-// dialled for (a newer owner promised them, or the stream was deleted; a node down) is refused
-// (a *Refused) and stores nothing a reader will read. Any other failure, one node's refusal
-// among them while another took the batch or was sent it and did not answer, is an outcome not
-// known, which leaves the owner to take over again (a new Owner).
+// the stream's nodes hold the log through it. A refused append (a *Refused: a newer owner, a
+// delete) stores nothing a reader will read. Any other failure (the node lost, an outcome it
+// does not know) is an outcome not known, which leaves the owner to take over again (a new
+// Owner), and read.
 func (o *Owner) Append(ctx context.Context, events []OwnedEvent) (uint64, error) {
 	return o.append(ctx, events, false)
 }
@@ -347,9 +260,8 @@ func ParseControlEvent(payload []byte) (ControlEvent, bool) {
 }
 
 // Checkpoint appends a checkpoint of state (JSON) at time timeUs, as Append does: once
-// acknowledged it is the stream's latest, which the owner tells the nodes with its next request
-// (model rule `ckpt_acked`): each keeps the log from it (`keep_checkpoint`), and a takeover is
-// handed it (ReadCheckpoint). Its sequence number.
+// acknowledged it is the stream's latest, which a takeover is handed (ReadCheckpoint), and
+// retention keeps the stream from it. Its sequence number.
 func (o *Owner) Checkpoint(ctx context.Context, timeUs uint64, state json.RawMessage) (uint64, error) {
 	p, err := json.Marshal(map[string]any{"type": "checkpoint", "state": state})
 	if err != nil {
@@ -374,402 +286,111 @@ func (o *Owner) CheckpointSeq() (uint64, bool) {
 	return *o.ckpt, true
 }
 
-// ReadCheckpoint is the stream's latest checkpoint the owner knows, read (ok false: none): from
-// the node that handed it over at the takeover, which keeps it, or for the owner's own from a
-// node of its log.
-func (o *Owner) ReadCheckpoint(ctx context.Context) (seq uint64, state json.RawMessage, ok bool, err error) {
-	k, ok := o.CheckpointSeq()
-	if !ok {
-		return 0, nil, false, nil
+// controlAnswer is proto's OwnerResp::Control: the latest checkpoint (its number and state)
+// and the last event if a handoff (its number, from, to, note).
+type controlAnswer struct {
+	Ckpt    *[2]json.RawMessage `json:"ckpt"`
+	Handoff *[4]json.RawMessage `json:"handoff"`
+}
+
+func (o *Owner) control(ctx context.Context) (controlAnswer, error) {
+	var c controlAnswer
+	req := map[string]any{"op": "control", "stream": o.stream, "epoch": o.epoch}
+	r, _, err := o.cl.owner(ctx, o.node, req, nil)
+	if err == nil {
+		err = json.Unmarshal(r.raw, &c)
 	}
-	e, err := o.eventAt(ctx, o.ckptNode, k)
-	if err != nil {
+	return c, err
+}
+
+// ReadCheckpoint is the stream's latest checkpoint the owner knows, read (ok false: none).
+func (o *Owner) ReadCheckpoint(ctx context.Context) (seq uint64, state json.RawMessage, ok bool, err error) {
+	c, err := o.control(ctx)
+	if err != nil || c.Ckpt == nil {
 		return 0, nil, false, err
 	}
-	c, isCkpt := ParseControlEvent(e)
-	if e == nil || !isCkpt || c.Type != "checkpoint" {
-		return 0, nil, false, fmt.Errorf("icecore: no checkpoint at %d", k)
+	if err := json.Unmarshal(c.Ckpt[0], &seq); err != nil {
+		return 0, nil, false, err
 	}
-	return k, c.State, true, nil
+	return seq, c.Ckpt[1], true, nil
 }
 
 // LastHandoff is the stream's last event if it is a handoff and retention left it (ok false:
 // none). A handoff followed by any event is no longer the last word.
 func (o *Owner) LastHandoff(ctx context.Context) (seq uint64, h ControlEvent, ok bool, err error) {
-	if o.len == 0 {
-		return 0, ControlEvent{}, false, nil
-	}
-	e, err := o.eventAt(ctx, -1, o.len-1)
-	if err != nil {
+	c, err := o.control(ctx)
+	if err != nil || c.Handoff == nil {
 		return 0, ControlEvent{}, false, err
 	}
-	h, ok = ParseControlEvent(e)
-	return o.len - 1, h, ok && h.Type == "handoff", nil
-}
-
-// eventAt is the payload of the log's event at seq (nil: retention took it), from node (-1: a
-// node that holds the log through its end).
-func (o *Owner) eventAt(ctx context.Context, node int, seq uint64) ([]byte, error) {
-	for i, h := range o.held {
-		if node < 0 && h >= o.len {
-			node = i
+	h.Type = "handoff"
+	for i, to := range []any{&seq, &h.FromEpoch, &h.To, &h.Note} {
+		if err := json.Unmarshal(c.Handoff[i], to); err != nil {
+			return 0, ControlEvent{}, false, err
 		}
 	}
-	if node < 0 {
-		return nil, errors.New("icecore: no node holds the log")
-	}
-	got, err := o.fetch(ctx, node, seq, 1, true)
-	if err != nil {
-		return nil, err
-	}
-	for _, b := range got {
-		for _, e := range b.events {
-			if e.Seq == seq {
-				return e.Payload, nil
-			}
-		}
-	}
-	return nil, nil
+	return seq, h, true, nil
 }
 
 func (o *Owner) append(ctx context.Context, events []OwnedEvent, ckpt bool) (uint64, error) {
 	if o.poisoned {
 		return 0, errors.New("icecore: an earlier append's outcome is unknown: take over again")
 	}
-	seq := o.len
 	ps := make([]pending, len(events))
 	for i, e := range events {
 		ps[i] = pending{time: e.TimeUs, payload: e.Payload}
 	}
-	b, err := encodeBatch(logID{o.stream, ownerWriter, o.epoch}, seq, ps, Uncompressed)
+	b, err := encodeBatch(logID{o.stream, ownerWriter, o.epoch}, o.len, ps, Uncompressed)
 	if err != nil {
 		return 0, err
 	}
-	end := seq + uint64(len(events))
-	// (a refusal of the request is said as itself, unless a majority took the batch all the same)
-	answers, errs, err := o.cl.copies(ctx, o.own(b))
-	got, why, unsent := 0, []*Refused(nil), 0
-	for i, a := range answers {
-		var ns notSent
-		switch {
-		case a == nil:
-			if errors.As(errs[i], &ns) {
-				unsent++
-			}
-		case a.Refused != nil:
-			why = append(why, a.Refused)
-		default:
-			o.held[i] = a.Held
-			if a.Held >= end {
-				got++
-			}
-		}
+	// (the number it expects: a batch sent again after a lost answer is stored there or not
+	// at all, icecore's crates/models/src/owner_rpc.rs rule expect_seq)
+	req := map[string]any{"op": "append", "stream": o.stream, "epoch": o.epoch, "expect": o.len, "ckpt": ckpt}
+	o.poisoned = true
+	r, _, err := o.cl.owner(ctx, o.node, req, b)
+	var answer *OwnerAnswer
+	switch {
+	case errors.As(err, &answer) && answer.Code != "unknown", errors.As(err, new(*Refused)):
+		// (refused: nothing stored, and the claim is over)
+		o.poisoned = false
+		return 0, err
+	case err != nil:
+		return 0, err
+	case r.Is != "stored":
+		return 0, fmt.Errorf("icecore: unexpected %s answer", r.Is)
 	}
-	// a node behind (down for a while) takes what it lacks from one that holds it
-	if got < o.need {
-		from := -1
-		for i, h := range o.held {
-			if h >= end {
-				from = i
-				break
-			}
-		}
-		for i := 0; from >= 0 && i < len(o.held); i++ {
-			if o.held[i] < end {
-				if h, err := o.sync(ctx, i, from); err == nil && h >= end {
-					got++
-				}
-			}
-		}
-	}
-	if got < o.need {
-		o.poisoned = true
-		if err != nil {
-			return 0, err
-		}
-		return 0, notTaken(why, unsent, len(o.held), got, o.need)
-	}
-	o.len, o.acked = end, end
+	o.len, o.poisoned = r.Seq+uint64(len(events)), false
 	if ckpt {
-		o.ckpt, o.ckptNode = &seq, -1
+		seq := r.Seq
+		o.ckpt = &seq
 	}
-	o.tell()
-	return seq, nil
+	return r.Seq, nil
 }
 
-// Read is the log's events from sequence number from, at most about maxBytes of them, from a
-// node that holds the log through its end.
+// Read is the log's events from sequence number from, at most about maxBytes of them.
 func (o *Owner) Read(ctx context.Context, from uint64, maxBytes uint32) ([]Event, error) {
-	node := -1
-	for i, h := range o.held {
-		if h >= o.len {
-			node = i
-			break
-		}
+	req := map[string]any{"op": "read", "stream": o.stream, "epoch": o.epoch, "from": from, "max_bytes": maxBytes}
+	_, tail, err := o.cl.owner(ctx, o.node, req, nil)
+	if err != nil || len(tail) == 0 {
+		return nil, err
 	}
-	if node < 0 {
-		return nil, errors.New("icecore: no node holds the log")
+	b, err := parseBatch(tail)
+	if err != nil {
+		return nil, err
 	}
-	var out []Event
-	bytes := 0
-	for seq := from; seq < o.len; {
-		// (from the batch that holds seq: from may be inside one, and its events before from
-		// are let go)
-		got, err := o.fetch(ctx, node, seq, maxBytes, true)
-		if err != nil {
-			return nil, err
-		}
-		if len(got) == 0 {
-			return nil, fmt.Errorf("icecore: node %d holds nothing at %d", node, seq)
-		}
-		for _, b := range got {
-			bytes += len(b.raw)
-			for _, e := range b.events {
-				if e.Seq >= from {
-					out = append(out, e)
-				}
-			}
-			seq = b.end
-		}
-		if bytes >= int(maxBytes) {
-			break
-		}
-	}
-	return out, nil
+	return b.events, nil
 }
 
-// ownReq is Control::Promise and Control::Own as JSON.
-type ownReq struct {
-	Op     string      `json:"op"`
-	Stream string      `json:"stream"`
-	Epoch  uint64      `json:"epoch"`
-	Log    [][2]uint64 `json:"log,omitempty"`
-	Batch  numbers     `json:"batch,omitempty"`
-	Acked  uint64      `json:"acked,omitempty"` // (serde's default 0 when absent)
-	Gone   uint64      `json:"gone,omitempty"`
-	Ckpt   *uint64     `json:"ckpt,omitempty"` // (F1-4; serde's default None when absent)
-}
-
-// numbers is bytes as serde's Vec<u8>: an array of numbers.
-type numbers []byte
-
-func (b numbers) MarshalJSON() ([]byte, error) {
-	out := make([]byte, 0, 2+4*len(b))
-	out = append(out, '[')
-	for i, x := range b {
-		if i > 0 {
-			out = append(out, ',')
-		}
-		out = strconv.AppendUint(out, uint64(x), 10)
-	}
-	return append(out, ']'), nil
-}
-
-// fetchLog is Control::FetchLog as JSON.
-type fetchLog struct {
-	Op  string `json:"op"`
-	Log struct {
-		Stream string `json:"stream"`
-		Writer string `json:"writer"`
-		Epoch  uint64 `json:"epoch"`
-	} `json:"log"`
-	FromSeq  uint64 `json:"from_seq"`
-	MaxBytes uint32 `json:"max_bytes"`
-	// End is the end of what sync takes what the node lacks below as gone.
-	End uint64 `json:"end"`
-}
-
-// own is the owner's Control::Own, with batch if any.
-func (o *Owner) own(batch []byte) []byte {
-	b, _ := json.Marshal(ownReq{Op: "own", Stream: o.stream, Epoch: o.epoch, Log: o.log, Batch: batch, Acked: o.acked, Ckpt: o.ckpt})
-	return b
-}
-
-// tell tells every node what the owner knows acknowledged, in the background: the next request
-// carries it too, but an owner that goes idle would otherwise leave its last append unread.
-func (o *Owner) tell() {
-	cl, own := o.cl, o.own(nil)
-	go func() {
-		for n := range cl.addrs {
-			_, _ = cl.ask(cl.ctx, n, own)
-		}
-	}()
-}
-
-// toldWait is the longest Told waits for the nodes to answer (Rust's TOLD_WAIT).
+// toldWait is the longest Told waits for the nodes to answer (the node waits it).
 const toldWait = 500 * time.Millisecond
 
-// Told tells every node what the owner knows acknowledged, as Append does in the background,
-// and waits for them to answer: once it returns, a reader of each node that answered reads
-// through the owner's last append (one that did not hears it with the owner's next request).
-// Best effort: it waits toldWait at most. Its error is ctx's (Rust's Owner::told).
+// Told tells every node what the owner knows acknowledged, and waits for them to answer: once
+// it returns, a reader of each node that answered reads through the owner's last append. Best
+// effort: it waits toldWait at most. Its error is ctx's (Rust's Owner::told).
 func (o *Owner) Told(ctx context.Context) error {
-	wait, cancel := context.WithTimeout(ctx, toldWait)
-	defer cancel()
-	own := o.own(nil)
-	var wg sync.WaitGroup
-	for n := range o.cl.addrs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = o.cl.ask(wait, n, own)
-		}()
-	}
-	wg.Wait()
+	req := map[string]any{"op": "current", "stream": o.stream, "epoch": o.epoch, "told": true}
+	_, _, _ = o.cl.owner(ctx, o.node, req, nil)
 	return ctx.Err()
-}
-
-// ask sends node a request a copy answers.
-func (cl *Client) ask(ctx context.Context, node int, body []byte) (*controlResp, error) {
-	f, err := cl.call(ctx, node, kindControl, body)
-	if err != nil {
-		return nil, err
-	}
-	var r controlResp
-	if f.kind != kindControlResp {
-		return nil, fmt.Errorf("icecore: unexpected frame kind %d", f.kind)
-	}
-	if err := json.Unmarshal(f.body, &r); err != nil {
-		return nil, err
-	}
-	if r.Op != "copy" {
-		return nil, fmt.Errorf("icecore: unexpected %s response", r.Op)
-	}
-	return &r, nil
-}
-
-// copies asks every node at once: each one's copy as it answered (nil: no answer, or not one
-// of the stream's), each one's error, and the request's own refusal (a door's, a token's), said as it is, not as
-// nodes that did not answer.
-func (cl *Client) copies(ctx context.Context, body []byte) ([]*controlResp, []error, error) {
-	out := make([]*controlResp, len(cl.addrs))
-	errs := make([]error, len(cl.addrs))
-	var wg sync.WaitGroup
-	for n := range cl.addrs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			out[n], errs[n] = cl.ask(ctx, n, body)
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil && strings.Contains(err.Error(), "forbidden") {
-			return out, errs, err
-		}
-	}
-	return out, errs, nil
-}
-
-// fetched is a batch of the log as a node sent it.
-type fetched struct {
-	raw []byte
-	*batch
-}
-
-// fetchBound is the epoch of the run that holds seq, and where a fetch from it ends: the run's
-// end, no further than len, where the log is acknowledged (the owner's own run has no end, and
-// past len is an append whose outcome is unknown).
-func fetchBound(log [][2]uint64, len, seq uint64) (uint64, uint64) {
-	epoch, end := runOf(log, seq)
-	return epoch, min(end, len)
-}
-
-// fetch is the batches of the log from seq that node from holds, up to their run's end or len:
-// from the one that holds seq if holding, else from the first that starts at seq or past it.
-func (o *Owner) fetch(ctx context.Context, from int, seq uint64, maxBytes uint32, holding bool) ([]fetched, error) {
-	if seq < o.log[0][1] { // (a log handed over by a copy need not start at 0: runOf has no run)
-		return nil, fmt.Errorf("icecore: %d is below the log, which starts at %d", seq, o.log[0][1])
-	}
-	epoch, end := fetchBound(o.log, o.len, seq)
-	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes, End: end}
-	req.Log.Stream, req.Log.Writer, req.Log.Epoch = o.stream, ownerWriter, epoch
-	body, _ := json.Marshal(req)
-	f, err := o.cl.call(ctx, from, kindControl, body)
-	if err != nil {
-		return nil, err
-	}
-	if f.kind != kindBatches {
-		return nil, fmt.Errorf("icecore: %s", f.body)
-	}
-	var out []fetched
-	for b := f.body; len(b) >= 4; {
-		n := int(binary.LittleEndian.Uint32(b))
-		if len(b)-4 < n {
-			return nil, errors.New("icecore: truncated batches")
-		}
-		x, err := parseBatch(b[4 : 4+n])
-		if err != nil {
-			return nil, err
-		}
-		// (the node answers from the batch that holds seq)
-		if (holding && x.end > seq || !holding && x.first >= seq) && x.end <= end {
-			out = append(out, fetched{b[4 : 4+n], x})
-		}
-		b = b[4+n:]
-	}
-	return out, nil
-}
-
-// sync has node i take the owner's log (model `Adopt`), and each batch it lacks of it, from
-// node from: how far it then holds the log.
-func (o *Owner) sync(ctx context.Context, i, from int) (uint64, error) {
-	r, err := o.cl.ask(ctx, i, o.own(nil))
-	if err != nil {
-		return 0, err
-	}
-	if r.Refused != nil {
-		return 0, r.Refused
-	}
-	held := r.Held
-	for held < o.len {
-		got, err := o.fetch(ctx, from, held, 1<<20, false)
-		if err != nil {
-			return 0, err
-		}
-		// what node from lacks from held on (of the run, or up to the first batch it has)
-		// went with its retention, as it holds the log past it: gone at node i too (model
-		// `skip_trimmed`; else a node down while the others' retention ran is never brought up)
-		_, first := fetchBound(o.log, o.len, held)
-		if len(got) > 0 {
-			first = got[0].first
-		}
-		if first > held {
-			req := ownReq{Op: "own", Stream: o.stream, Epoch: o.epoch, Log: o.log, Acked: o.acked, Gone: first, Ckpt: o.ckpt}
-			body, _ := json.Marshal(req)
-			r, err := o.cl.ask(ctx, i, body)
-			if err != nil {
-				return 0, err
-			}
-			if r.Refused != nil {
-				return 0, r.Refused
-			}
-			if r.Held < first {
-				return 0, fmt.Errorf("icecore: node %d took nothing at %d", i, held)
-			}
-			held = r.Held
-			continue
-		}
-		for _, b := range got {
-			// (one it holds past a gap: the append that found it behind sent it)
-			if b.end <= held {
-				continue
-			}
-			r, err := o.cl.ask(ctx, i, o.own(b.raw))
-			if err != nil {
-				return 0, err
-			}
-			if r.Refused != nil {
-				return 0, r.Refused
-			}
-			if r.Held < b.end {
-				return 0, fmt.Errorf("icecore: node %d took nothing at %d", i, held)
-			}
-			held = r.Held
-		}
-	}
-	o.held[i] = held
-	return held, nil
 }
 
 // A ForkRefused's kinds (Rust's owned::ForkRefused; the gateway's 409 codes).
@@ -817,206 +438,24 @@ func forkEvent(from string, at uint64) []byte {
 	return append(b, `","type":"fork"}`...)
 }
 
-// forkBatchBytes is the bytes of the events a fork copies at most in one append (Rust's
-// FORK_BATCH_BYTES).
-const forkBatchBytes = 256 << 10
-
-// Fork forks owned stream from at sequence number at to owned stream to (Rust's Client::fork
-// and owned::fork; the model is icecore's crates/models/src/fork.rs, Forks): to reads as from's
-// first at events, times and bytes alike, then forkEvent at at. It returns to's owner, at the
-// wall clock's epoch, whose events go on at at+1; nil and no error if to already is this fork
-// whole (a retry after it finished), whose owner keeps it. Asked again after a fork cut short,
-// it goes on from where the copy got to. Refused (a *ForkRefused) before anything is taken
-// over. Not cancel-safe midway: a ctx cancelled while it copies leaves to claimed with part of
-// the copy and no fork event, which readers read and the next Fork of (from, at, to) goes on
-// from.
+// Fork forks owned stream from at sequence number at to owned stream to (Rust's Client::fork;
+// the model is icecore's crates/models/src/fork.rs, Forks): a node copies from's first at
+// events into to, times and bytes alike, then the fork event at at. It returns to's owner, at
+// the wall clock's epoch, whose events go on at at+1; nil and no error if to already is this
+// fork whole (a retry after it finished), whose owner keeps it. Asked again after a fork cut
+// short, it goes on from where the copy got to. Refused (a *ForkRefused) before anything is
+// taken over.
 func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (*Owner, error) {
-	owned := func(stream string) ([]nodeCopy, error) {
-		req, _ := json.Marshal(map[string]string{"op": "owned", "stream": stream})
-		answers, _, err := cl.copies(ctx, req)
-		var cs []nodeCopy
-		for n, a := range answers {
-			if a != nil && a.Refused == nil && fromZero(a.Log) {
-				cs = append(cs, nodeCopy{n, a.Log, a.Held, a.Ckpt})
-			}
-		}
-		return cs, err
-	}
-	// A owned, and held as far as at by a node: else refused before anything is read
-	cs, err := owned(from)
-	if err != nil {
+	epoch := epochNow()
+	req := map[string]any{"op": "fork", "from": from, "at": at, "to": to, "epoch": epoch}
+	node, r, err := cl.ownerOnce(ctx, to, req)
+	switch {
+	case err != nil:
 		return nil, err
+	case r.Is != "forked":
+		return nil, fmt.Errorf("icecore: unexpected %s answer", r.Is)
+	case r.Whole:
+		return nil, nil
 	}
-	isOwned, held := false, uint64(0)
-	for _, c := range cs {
-		isOwned = isOwned || len(c.log) > 0
-		held = max(held, c.held)
-	}
-	if !isOwned {
-		return nil, &ForkRefused{Kind: ForkNotOwned}
-	}
-	if at > held {
-		return nil, &ForkRefused{Kind: ForkBeyondEnd, Len: held}
-	}
-	fork := forkEvent(from, at)
-	// Start(c): B as its readers read it, against A, before anything is claimed (rules
-	// `check_prefix`, `committed_only`, `hide_superseded`)
-	a, b := cl.seqs(from), cl.seqs(to)
-	k := uint64(0)
-	// step compares B's event k with A's (none at at): done once it is this fork's event
-	step := func(e Event) (bool, error) {
-		var x *Event
-		if k < at {
-			if x, err = a.next(ctx); err != nil {
-				return false, err
-			} else if x == nil {
-				return false, &ForkRefused{Kind: ForkBeyondEnd, Len: k}
-			}
-		}
-		switch {
-		case x != nil && x.EventTimeUs == e.EventTimeUs && bytes.Equal(x.Payload, e.Payload):
-		case x == nil && bytes.Equal(e.Payload, fork):
-			return true, nil
-		case k == 0:
-			return false, &ForkRefused{Kind: ForkExists}
-		default:
-			return false, &ForkRefused{Kind: ForkConflict}
-		}
-		k++
-		return false, nil
-	}
-	for {
-		e, err := b.next(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if e == nil {
-			break
-		}
-		if done, err := step(*e); done || err != nil {
-			return nil, err
-		}
-	}
-	if b.plain {
-		return nil, &ForkRefused{Kind: ForkExists}
-	}
-	// what B's best copy holds past what its readers read (an owner's appends no reader was
-	// told of yet), compared as well before anything is claimed
-	if cs, err = owned(to); err != nil {
-		return nil, err
-	}
-	if c := best(cs); c != nil && len(c.log) > 0 {
-		peek := &Owner{cl: cl, stream: to, log: c.log, len: c.held}
-		for k < c.held {
-			got, err := peek.fetch(ctx, c.node, k, 1<<20, false)
-			if err != nil {
-				return nil, err
-			}
-			if len(got) == 0 {
-				return nil, fmt.Errorf("icecore: node %d holds nothing of %s at %d", c.node, to, k)
-			}
-			for _, f := range got {
-				for _, e := range f.events {
-					if done, err := step(e); done || err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-	}
-	o, err := cl.Own(ctx, to)
-	if err != nil {
-		return nil, err
-	}
-	// B's owner holds what was compared, no more and no less: an append past the look (a
-	// writer's, raced) is no fork's, and the next ask compares it
-	if o.Len() != k {
-		return nil, fmt.Errorf("icecore: %s changed as it was compared: ask again", to)
-	}
-	// Copy(c): A's events from B's length (rule `resume_len`), a batch an append; fenced by a
-	// newer claim of B (rule `fence`)
-	for k < at {
-		var batch []OwnedEvent
-		size := 0
-		for k+uint64(len(batch)) < at {
-			e, err := a.peek(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if e == nil || len(batch) > 0 && size+len(e.Payload) > forkBatchBytes {
-				break
-			}
-			size += len(e.Payload)
-			batch = append(batch, OwnedEvent{e.EventTimeUs, e.Payload})
-			_, _ = a.next(ctx)
-		}
-		if len(batch) == 0 {
-			return nil, &ForkRefused{Kind: ForkBeyondEnd, Len: k}
-		}
-		if _, err := o.Append(ctx, batch); err != nil {
-			return nil, err
-		}
-		k += uint64(len(batch))
-	}
-	// Finish(c): the fork event at at (rule `stop_at`)
-	if _, err := o.Append(ctx, []OwnedEvent{{uint64(time.Now().UnixMicro()), fork}}); err != nil {
-		return nil, err
-	}
-	return o, nil
-}
-
-// aheadBytes is the bytes of an owned stream's events a reader holds ahead of the next sequence
-// number before it gives up (Rust's AHEAD_BYTES).
-// Limitation: 64 MiB, as Rust's; read the logs in the order of the runs if a fork needs more.
-const aheadBytes = 64 << 20
-
-// seqs is an owned stream's events by sequence number from 0, as its readers read them (Rust's
-// Seqs). plain: it holds a writer's events too.
-type seqs struct {
-	c     *Consumer
-	at    uint64
-	ahead map[uint64]Event
-	bytes int
-	done  bool
-	plain bool
-}
-
-func (cl *Client) seqs(stream string) *seqs {
-	return &seqs{c: cl.ConsumerAt(stream, Cursor{}), ahead: map[uint64]Event{}}
-}
-
-// peek is the next event, nil once the readers read no further.
-func (s *seqs) peek(ctx context.Context) (*Event, error) {
-	for _, ok := s.ahead[s.at]; !s.done && !ok; _, ok = s.ahead[s.at] {
-		evs, err := s.c.Poll(ctx, 1<<20)
-		if err != nil {
-			return nil, err
-		}
-		s.done = len(evs) == 0
-		for _, e := range evs {
-			if e.Writer != ownerWriter {
-				s.plain = true
-			} else if e.Seq >= s.at {
-				s.bytes += len(e.Payload)
-				s.ahead[e.Seq] = e
-			}
-		}
-		if s.bytes > aheadBytes {
-			return nil, fmt.Errorf("icecore: read %d bytes ahead of %d", s.bytes, s.at)
-		}
-	}
-	if e, ok := s.ahead[s.at]; ok {
-		return &e, nil
-	}
-	return nil, nil
-}
-
-func (s *seqs) next(ctx context.Context) (*Event, error) {
-	e, err := s.peek(ctx)
-	if e != nil {
-		delete(s.ahead, s.at)
-		s.at++
-		s.bytes -= len(e.Payload)
-	}
-	return e, err
+	return &Owner{cl: cl, node: node, stream: to, epoch: epoch, len: r.Len}, nil
 }

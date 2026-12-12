@@ -1,0 +1,28 @@
+[package]
+name = "icecore-cli"
+description = "The tenant's command (`icecore`): the gateway's HTTP door from a shell"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "icecore"
+path = "src/main.rs"
+
+[dependencies]
+icecore-gateway = { path = "../gateway" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

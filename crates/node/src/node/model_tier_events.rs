@@ -60,7 +60,13 @@ async fn a_tier_session_s_events_are_rebuilt_from_the_object_store() {
     }
     node.upload_pass().await.unwrap();
     // held whole on the node, an event asks the store nothing
-    node.uploader.as_ref().unwrap().faults.lock().get_down = true;
+    node.uploader
+        .as_ref()
+        .unwrap()
+        .packer
+        .faults
+        .lock()
+        .get_down = true;
     let f = ask(
         &node,
         &Control::ReadEvent {
@@ -71,7 +77,13 @@ async fn a_tier_session_s_events_are_rebuilt_from_the_object_store() {
     .await
     .unwrap();
     assert!(f.body[..] == events[7][..]);
-    node.uploader.as_ref().unwrap().faults.lock().get_down = false;
+    node.uploader
+        .as_ref()
+        .unwrap()
+        .packer
+        .faults
+        .lock()
+        .get_down = false;
     node.apply_retention_at(crate::store::now_ms() + 2 * AGE)
         .await
         .unwrap();
@@ -83,7 +95,7 @@ async fn a_tier_session_s_events_are_rebuilt_from_the_object_store() {
         assert_eq!(f.kind, Kind::Batches, "{seq}: {:?}", f.body);
         assert!(f.body[..] == events[seq as usize][..], "{seq}");
     }
-    node.uploader.as_ref().unwrap().faults.lock().down = true;
+    node.uploader.as_ref().unwrap().packer.faults.lock().down = true;
     let e = ask(
         &node,
         &Control::ReadEvent {
@@ -96,9 +108,15 @@ async fn a_tier_session_s_events_are_rebuilt_from_the_object_store() {
     assert!(format!("{e:#}").contains("try again"), "{e:#}");
     // deleted, it is gone, and the store is not asked (its packs may be gone already)
     node.delete_stream("acme/s0").await.unwrap_err();
-    node.uploader.as_ref().unwrap().faults.lock().down = false;
+    node.uploader.as_ref().unwrap().packer.faults.lock().down = false;
     node.delete_stream("acme/s0").await.unwrap();
-    node.uploader.as_ref().unwrap().faults.lock().get_down = true;
+    node.uploader
+        .as_ref()
+        .unwrap()
+        .packer
+        .faults
+        .lock()
+        .get_down = true;
     let f = ask(
         &node,
         &Control::ReadEvent {
@@ -111,7 +129,13 @@ async fn a_tier_session_s_events_are_rebuilt_from_the_object_store() {
     assert_eq!(f.kind, Kind::ControlResp, "{:?}", f.body);
     // a log at the floor's epoch is not deleted (`Store::floor`: below it): its events
     // off the disk are read from the store
-    node.uploader.as_ref().unwrap().faults.lock().get_down = false;
+    node.uploader
+        .as_ref()
+        .unwrap()
+        .packer
+        .faults
+        .lock()
+        .get_down = false;
     let floor = node.delete_stream("acme/s0").await.unwrap();
     let after = LogId {
         epoch: floor,

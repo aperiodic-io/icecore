@@ -345,7 +345,7 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let ask = async |node: &Arc<LocalNode>, c: Control| {
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-        node.handle(Frame::new(Kind::Control, 1, body), Ident::Client)
+        node.handle(Frame::new(Kind::Control, 1, body), who(&c))
             .await
             .unwrap();
     };
@@ -394,8 +394,8 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
         LocalNode::start(community(d.path())).await.err().unwrap()
     );
     assert!(e.contains("owned") && e.contains("streams.redb"), "{e}");
-    // (a rebuild of a node of the release before, whose fences are in its owned.redb:
-    // carried, and the node starts)
+    // (a rebuild beside an owned.redb, the fences of a node before streams.redb 11: refused
+    // too, naming it, and kept; this release carries none)
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_file(d.path().join("n/streams.redb"));
     let old = redb::Database::create(d.path().join("n/owned.redb")).unwrap();
@@ -408,9 +408,15 @@ async fn a_rebuild_that_finds_owner_batches_and_no_copies_is_refused() {
     }
     tx.commit().unwrap();
     drop(old);
-    let node = LocalNode::start(community(d.path())).await.unwrap();
-    assert!(!d.path().join("n/owned.redb").exists());
-    node.shutdown().await;
+    let e = format!(
+        "{:#}",
+        LocalNode::start(community(d.path())).await.err().unwrap()
+    );
+    assert!(
+        e.contains("owned.redb") && e.contains("release before this one"),
+        "{e}"
+    );
+    assert!(d.path().join("n/owned.redb").exists());
 }
 
 #[tokio::test]
@@ -422,7 +428,7 @@ async fn a_node_on_its_own_serves_an_owner() {
     let d = tempfile::tempdir().unwrap();
     let ask = async |node: &Arc<LocalNode>, c: Control| {
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-        let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+        let f = node.handle(Frame::new(Kind::Control, 1, body), who(&c));
         match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
             ControlResp::Copy {
                 fence,
@@ -549,7 +555,15 @@ async fn ask_as(node: &Arc<LocalNode>, c: &Control, ident: Ident) -> Result<Fram
     node.handle(Frame::new(Kind::Control, 1, body), ident).await
 }
 async fn ask(node: &Arc<LocalNode>, c: Control) -> Frame {
-    ask_as(node, &c, Ident::Client).await.unwrap()
+    ask_as(node, &c, who(&c)).await.unwrap()
+}
+/// Who asks `c`: an owner's `Promise` and `Own` come from a peer, the node that runs the owner
+/// (`owner`; a client's are refused, `OWNER_MOVED`), anything else from a client.
+fn who(c: &Control) -> Ident {
+    match c {
+        Control::Promise { .. } | Control::Own { .. } => Ident::Peer(9, 0),
+        _ => Ident::Client,
+    }
 }
 /// (epoch, seq) of each batch of a frame of batches.
 fn ids(mut b: Bytes) -> Vec<(u64, u64)> {
@@ -1009,7 +1023,7 @@ async fn readers_read_an_owned_stream_only_as_far_as_its_owner_said() {
     };
     let ask = async |node: &Arc<LocalNode>, c: Control| {
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-        let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+        let f = node.handle(Frame::new(Kind::Control, 1, body), who(&c));
         f.await.unwrap()
     };
     let own = |epoch, log: &[(u64, u64)], b: Option<&Bytes>, acked| Control::Own {
@@ -1153,7 +1167,7 @@ async fn an_owned_stream_numbers_on_past_what_retention_took() {
     let node = LocalNode::start(community(d.path())).await.unwrap();
     let ask = async |c: Control| {
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-        let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+        let f = node.handle(Frame::new(Kind::Control, 1, body), who(&c));
         match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
             ControlResp::Copy { held, refused, .. } => (held, refused),
             r => panic!("{r:?}"),
@@ -1214,7 +1228,7 @@ async fn a_node_counts_a_new_log_held_afresh_not_from_where_it_held_the_last() {
     let s = || "session".to_string();
     let ask = async |c: Control| {
         let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-        let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+        let f = node.handle(Frame::new(Kind::Control, 1, body), who(&c));
         match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
             ControlResp::Copy { held, refused, .. } => (held, refused),
             r => panic!("{r:?}"),
@@ -1285,7 +1299,7 @@ async fn owned_node(
 
 async fn ask_copy(node: &Arc<LocalNode>, c: Control) -> (u64, Option<Refused>) {
     let body = Bytes::from(serde_json::to_vec(&c).unwrap());
-    let f = node.handle(Frame::new(Kind::Control, 1, body), Ident::Client);
+    let f = node.handle(Frame::new(Kind::Control, 1, body), who(&c));
     match serde_json::from_slice(&f.await.unwrap().body).unwrap() {
         ControlResp::Copy { held, refused, .. } => (held, refused),
         r => panic!("{r:?}"),

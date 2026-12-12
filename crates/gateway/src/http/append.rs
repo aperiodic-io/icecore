@@ -203,7 +203,7 @@ impl Http {
     /// rate (`admit`), and the room for requests (`room`), and metered as its append. Where
     /// it was stored (`writer`, `epoch`, `seq`). For the door's other routes: the proxy,
     /// MCP, OTLP, fork, digest and Durable Streams.
-    pub(crate) async fn append_as(
+    pub async fn append_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -217,7 +217,7 @@ impl Http {
     /// what it inflates to, for its spans), taking none again: holding the request's while it
     /// waited for a span's, two requests each waited for the other's (`MC_door_room_extra_
     /// after`).
-    pub(crate) async fn append_as_held(
+    pub async fn append_as_held(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -230,7 +230,7 @@ impl Http {
     /// As `append_as`, on `tenant`'s behalf but not within its scope: for a stream the door
     /// writes for a request its caller checked (`crate::a2a`'s inbox, which an agent's clients
     /// write to through their tasks and do not read).
-    pub(crate) async fn append_for(
+    pub async fn append_for(
         &self,
         tenant: &Tenant,
         stream: &str,

@@ -52,14 +52,12 @@ const (
 	// this client does not open); 7, a read may ask for its batches' node times (kindTimedBatches);
 	// 8, a position says its record's order (newestPosition); 9, a commit says its generation
 	// and a position answers it (the Resume model's rule A, Rewind); 10, a status names at most
-	// STATUS_LOGS logs and says how many there are (this client reads no status)
-	peerProtocol = 10
-	// the oldest it takes: a node of 6 speaks every kind this client sends, and answers a read
-	// that asks for times without them, taken by the consumer's clock (counted, DedupUntimed),
-	// and a node of 6 or 7 a position without its order, ranked below one with it
-	// (newestPosition), as icecore's OLDEST_PEER_PROTOCOL (a Latest answer without the order, of
-	// a node before 5, is still taken alone: mergeLatest)
-	oldestPeerProtocol = 6
+	// STATUS_LOGS logs and says how many there are (this client reads no status); 11, an owned
+	// stream's operation is one kindOwner request (owned.go)
+	peerProtocol = 11
+	// the oldest it takes, the release before's: a node of 9 speaks every kind this client
+	// sends, as icecore's OLDEST_PEER_PROTOCOL; one of 8 or below is refused (ErrOldProtocol)
+	oldestPeerProtocol = 9
 
 	// the most appends one AppendMany frame carries, as icecore's MAX_PARTS_PER_FRAME: a node
 	// refuses a frame of more
@@ -458,11 +456,9 @@ func decodeTimedBatches(b []byte) ([]uint64, []byte, error) {
 
 // subscribeMany is a change of a feed of several streams' set: removes first.
 // subscribe opens a feed of one stream from a cursor (icecore's `proto::Subscribe`).
-// `from_start` false: what a node before protocol 6 asks for beside a cursor.
 type subscribe struct {
-	Stream    string      `json:"stream"`
-	Cursor    *wireCursor `json:"cursor"`
-	FromStart bool        `json:"from_start"`
+	Stream string      `json:"stream"`
+	Cursor *wireCursor `json:"cursor"`
 }
 
 type subscribeMany struct {

@@ -92,12 +92,26 @@ fn batch(stream: &str, epoch: u64, seq: u64) -> Bytes {
     Batch::encode(&log, seq, &[(seq, format!("{epoch}/{seq}").as_bytes())]).unwrap()
 }
 
-async fn ask(
-    mc: &MeshClient,
-    n: usize,
-    c: Control,
-) -> (u64, Vec<(u64, u64)>, u64, Option<Refused>) {
-    match mc.control(n, &c).await.unwrap() {
+/// Node `n`'s answer to an owner's request `c`, asked as a peer (a coordinator) asks it: a
+/// client's is refused since the owner runs on a node (`OWNER_MOVED`).
+async fn ask(cl: &Cluster, n: usize, c: Control) -> (u64, Vec<(u64, u64)>, u64, Option<Refused>) {
+    let addr: icecore_cluster::transport::Addr = format!("tcp://{}", cl.cfgs[n].listen_tcp.unwrap())
+        .parse()
+        .unwrap();
+    let conn = icecore_cluster::transport::connect(&addr, PATIENCE)
+        .await
+        .unwrap();
+    let hello = Hello {
+        token: "t".into(),
+        node_id: Some(((n + 1) % 3) as u32),
+        incarnation: Some(1),
+        protocol: Some(PEER_PROTOCOL),
+    };
+    let hello = Bytes::from(serde_json::to_vec(&hello).unwrap());
+    conn.call(Kind::Hello, hello, PATIENCE).await.unwrap();
+    let body = Bytes::from(serde_json::to_vec(&c).unwrap());
+    let f = conn.call(Kind::Control, body, PATIENCE).await.unwrap();
+    match serde_json::from_slice(&f.body).unwrap() {
         ControlResp::Copy {
             fence,
             log,
@@ -106,6 +120,40 @@ async fn ask(
             ..
         } => (fence, log, held, refused),
         r => panic!("{c:?}: {r:?}"),
+    }
+}
+
+/// A client's owner requests, since the owner runs on a node.
+mod props_owner_moved {
+    use super::*;
+
+    /// Why: an owner's requests to the nodes are a node's (`icecore_node::owner`): a client's
+    /// `Promise` or `Own` (an SDK of a version before it, which ran the owner itself) is refused,
+    /// loudly, as forbidden, and fences nothing; a peer's is taken.
+    #[test]
+    fn a_client_s_promise_is_refused_as_an_sdk_to_upgrade() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = cluster().await;
+            let promise = |epoch| Control::Promise {
+                stream: "old/s".into(),
+                epoch,
+            };
+            let e = c.mc.control(0, &promise(5)).await.unwrap_err();
+            let said = format!("{e:#}");
+            assert!(
+                said.contains("forbidden") && said.contains("upgrade the SDK"),
+                "{said}"
+            );
+            assert_eq!(
+                ask(&c, 0, promise(1)).await.3,
+                None,
+                "a client's promise fenced"
+            );
+            for n in &c.nodes {
+                n.shutdown().await;
+            }
+        });
     }
 }
 
@@ -187,7 +235,7 @@ async fn walk(c: &Cluster, steps: Vec<Step>) -> Result<(), TestCaseError> {
         match st {
             Step::Promise(o, n) => {
                 let got = ask(
-                    &c.mc,
+                    c,
                     n,
                     Control::Promise {
                         stream: stream.clone(),
@@ -236,7 +284,7 @@ async fn walk(c: &Cluster, steps: Vec<Step>) -> Result<(), TestCaseError> {
                     acked: 0,
                     ckpt: None,
                 };
-                let got = ask(&c.mc, n, own).await;
+                let got = ask(c, n, own).await;
                 let r = &mut refs[n];
                 let want = match r.copy.accept(o, &runs, r.floor) {
                     // (the log is taken, the batch refused)
@@ -382,11 +430,11 @@ fn a_restarted_node_keeps_its_fence() {
             stream: "o/r".into(),
             epoch,
         };
-        assert_eq!(ask(&c.mc, 1, promise(4)).await.3, None);
+        assert_eq!(ask(&c, 1, promise(4)).await.3, None);
         c.nodes[1].shutdown().await;
         c.nodes[1] = Node::open(c.cfgs[1].clone()).await.unwrap();
         c.nodes[1].spawn_listeners().await.unwrap();
-        assert_eq!(ask(&c.mc, 1, promise(3)).await.3, Some(Refused::Fenced(4)));
+        assert_eq!(ask(&c, 1, promise(3)).await.3, Some(Refused::Fenced(4)));
         let own = Control::Own {
             stream: "o/r".into(),
             epoch: 3,
@@ -397,7 +445,7 @@ fn a_restarted_node_keeps_its_fence() {
             ckpt: None,
         };
         assert_eq!(
-            ask(&c.mc, 1, own).await,
+            ask(&c, 1, own).await,
             (4, vec![], 0, Some(Refused::Fenced(4)))
         );
     });
@@ -434,33 +482,27 @@ fn a_copy_that_took_a_newer_log_without_its_prefix_never_outranks_an_acknowledge
         };
         // owner 1, promised by A and B: seq 0 at A and B (acknowledged), seq 1 at B
         for n in [a, b] {
-            assert_eq!(ask(&c.mc, n, promise(1)).await.3, None);
+            assert_eq!(ask(&c, n, promise(1)).await.3, None);
         }
-        assert_eq!(ask(&c.mc, a, own(1, vec![(1, 0)], Some((1, 0)))).await.2, 1);
-        assert_eq!(ask(&c.mc, b, own(1, vec![(1, 0)], Some((1, 0)))).await.2, 1);
-        assert_eq!(ask(&c.mc, b, own(1, vec![(1, 0)], Some((1, 1)))).await.2, 2);
+        assert_eq!(ask(&c, a, own(1, vec![(1, 0)], Some((1, 0)))).await.2, 1);
+        assert_eq!(ask(&c, b, own(1, vec![(1, 0)], Some((1, 0)))).await.2, 1);
+        assert_eq!(ask(&c, b, own(1, vec![(1, 0)], Some((1, 1)))).await.2, 2);
         // owner 2, promised by A and B: B's copy is the best, 2 long (seq 1 inherited)
         for n in [a, b] {
-            assert_eq!(ask(&c.mc, n, promise(2)).await.3, None);
+            assert_eq!(ask(&c, n, promise(2)).await.3, None);
         }
         // owner 3 is promised by B, handed (owner 1's log, 2)
-        let (_, log_b, held_b, r) = ask(&c.mc, b, promise(3)).await;
+        let (_, log_b, held_b, r) = ask(&c, b, promise(3)).await;
         assert_eq!((log_b.clone(), held_b, r), (vec![(1, 0)], 2, None));
         // owner 2 brings A up: its log first (`Owner::sync`), and then its source is gone
-        let (_, log_a, held_a, r) = ask(&c.mc, a, own(2, vec![(1, 0), (2, 2)], None)).await;
+        let (_, log_a, held_a, r) = ask(&c, a, own(2, vec![(1, 0), (2, 2)], None)).await;
         assert_eq!(r, None);
         assert_eq!((log_a, held_a), (vec![(1, 0), (2, 2)], 1));
         // owner 1, never fenced at C, writes seq 0 and 1 there: seq 1 acknowledged (B, C)
-        assert_eq!(
-            ask(&c.mc, cc, own(1, vec![(1, 0)], Some((1, 0)))).await.2,
-            1
-        );
-        assert_eq!(
-            ask(&c.mc, cc, own(1, vec![(1, 0)], Some((1, 1)))).await.2,
-            2
-        );
+        assert_eq!(ask(&c, cc, own(1, vec![(1, 0)], Some((1, 0)))).await.2, 1);
+        assert_eq!(ask(&c, cc, own(1, vec![(1, 0)], Some((1, 1)))).await.2, 2);
         // owner 3 is promised by A: a majority (A, B); it takes the best copy as `best` does
-        let (_, log_a3, held_a3, r) = ask(&c.mc, a, promise(3)).await;
+        let (_, log_a3, held_a3, r) = ask(&c, a, promise(3)).await;
         assert_eq!(r, None);
         let rank = |log: &[(u64, u64)]| log.last().map_or(0, |r| r.0);
         let best = [(rank(&log_b), held_b), (rank(&log_a3), held_a3)]
@@ -663,7 +705,13 @@ mod model_owner {
                         // (the newest, with a node down: a majority is up, and it may still
                         // be refused only once poisoned by an earlier unknown)
                         Err(e) => {
-                            prop_assert!(superseded || e.to_string().contains("unknown"), "{:#}", e)
+                            // (or its node down or restarted since: it claims again)
+                            let lost = e.reclaim();
+                            prop_assert!(
+                                superseded || lost || e.to_string().contains("unknown"),
+                                "{:#}",
+                                e
+                            )
                         }
                     }
                 }
@@ -790,7 +838,10 @@ mod model_owner {
         rt.block_on(async {
             let mut c = cluster().await;
             let stream = "probe/s";
-            let mut o = Owner::takeover(c.mc.clone(), stream, 1).await.unwrap();
+            // (run by node 1, which stays up)
+            let mut o = Owner::takeover_on(c.mc.clone(), 1, stream, 1)
+                .await
+                .unwrap();
             c.nodes[0].shutdown().await;
             let p = Bytes::from_static(b"0");
             let seq = o.append(&[(0, &p)]).await.unwrap();
@@ -827,7 +878,10 @@ mod model_owner {
         rt.block_on(async {
             let mut c = cluster().await;
             let stream = "catchup/s";
-            let mut o = Owner::takeover(c.mc.clone(), stream, 1).await.unwrap();
+            // (run by node 1, which stays up)
+            let mut o = Owner::takeover_on(c.mc.clone(), 1, stream, 1)
+                .await
+                .unwrap();
             c.nodes[0].shutdown().await;
             let mut want = BTreeMap::new();
             for n in 0..3000u64 {
@@ -841,14 +895,13 @@ mod model_owner {
                 let p = Bytes::from(format!("{n}"));
                 want.insert(o.append(&[(n, &p)]).await.unwrap(), p);
             }
-            use std::sync::atomic::Ordering::SeqCst;
-            let live = o.catch_ups();
+            let live = |c: &Cluster| c.nodes[1].local.owners.catch_ups();
             let end = std::time::Instant::now() + Duration::from_secs(2);
-            while live.load(SeqCst) > 1 {
+            while live(&c) > 1 {
                 assert!(
                     std::time::Instant::now() < end,
                     "{} catch-ups at once",
-                    live.load(SeqCst)
+                    live(&c)
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -865,9 +918,13 @@ mod model_owner {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // (a newer claim drops the owner on its node)
             drop(o);
+            let _o = Owner::takeover_on(c.mc.clone(), 1, stream, 2)
+                .await
+                .unwrap();
             let end = std::time::Instant::now() + Duration::from_secs(3);
-            while live.load(SeqCst) > 0 {
+            while live(&c) > 0 {
                 assert!(
                     std::time::Instant::now() < end,
                     "a catch-up outlives its owner"
@@ -1009,7 +1066,7 @@ mod model_owner {
             acked,
             ckpt: None,
         };
-        let (_, _, held, refused) = ask(&c.mc, 0, own).await;
+        let (_, _, held, refused) = ask(c, 0, own).await;
         assert_eq!(refused, None);
         held
     }
@@ -1236,7 +1293,10 @@ mod model_owner_read {
                 }
             };
             let stream = "loser/s";
-            let mut a = Owner::takeover(c.mc.clone(), stream, 1).await.unwrap();
+            // (run by node 0, which takes its batch alone; the next owner by node 1, which stays up)
+            let mut a = Owner::takeover_on(c.mc.clone(), 0, stream, 1)
+                .await
+                .unwrap();
             a.append(&[(0, b"a0")]).await.unwrap();
             // (only node 0 takes the old owner's next batch: refused, at a minority)
             c.nodes[1].shutdown().await;
@@ -1246,7 +1306,9 @@ mod model_owner_read {
             c.nodes[2] = restart(&mut c, 2).await;
             // (a new owner from the other two, which never saw it)
             c.nodes[0].shutdown().await;
-            let mut b = Owner::takeover(c.mc.clone(), stream, 2).await.unwrap();
+            let mut b = Owner::takeover_on(c.mc.clone(), 1, stream, 2)
+                .await
+                .unwrap();
             b.append(&[(0, b"b1")]).await.unwrap();
             c.nodes[0] = restart(&mut c, 0).await;
             // (node 0 brought up to the new owner's log: with node 2 down, it is needed)
@@ -1371,7 +1433,7 @@ mod model_fork {
     use super::*;
     use icecore_client::owned::{ForkRefused, Owner, fork_event};
 
-    /// `owned::fork`, charged nothing.
+    /// `owned::fork`, its owner.
     async fn fork(
         cl: &icecore_client::Client,
         from: &str,
@@ -1379,7 +1441,7 @@ mod model_fork {
         to: &str,
         epoch: u64,
     ) -> icecore_client::Result<Option<Owner>> {
-        icecore_client::owned::fork(cl, from, at, to, epoch, |_, _| async { Ok(()) }).await
+        Ok(icecore_client::owned::fork(cl, from, at, to, epoch).await?.0)
     }
     use std::collections::BTreeMap;
 
@@ -1693,7 +1755,7 @@ mod model_fork {
                 Some(ForkRefused::Exists)
             );
             let copies = ask(
-                &c.mc,
+                c,
                 0,
                 Control::Owned {
                     stream: "fr/plain".into(),
@@ -1722,7 +1784,7 @@ mod model_fork {
             // owner's `acked` not sent): B is no fork, and its owner is not fenced
             for n in 0..3 {
                 ask(
-                    &c.mc,
+                    c,
                     n,
                     Control::Promise {
                         stream: "fr/untold".into(),
@@ -1739,14 +1801,14 @@ mod model_fork {
                     acked: 0,
                     ckpt: None,
                 };
-                assert_eq!(ask(&c.mc, n, own).await.2, 1);
+                assert_eq!(ask(c, n, own).await.2, 1);
             }
             assert_eq!(
                 refused(fork(&cl, a_name, 2, "fr/untold", 2).await),
                 Some(ForkRefused::Exists)
             );
             let (fence, ..) = ask(
-                &c.mc,
+                c,
                 0,
                 Control::Owned {
                     stream: "fr/untold".into(),
@@ -1762,7 +1824,7 @@ mod model_fork {
             );
             assert!(t.elapsed() < Duration::from_secs(5));
             let copies = ask(
-                &c.mc,
+                c,
                 0,
                 Control::Owned {
                     stream: "fr/far".into(),
@@ -1809,7 +1871,7 @@ mod model_fork {
                 let b = Batch::encode(&log, 0, &evs).unwrap();
                 for n in 0..3 {
                     ask(
-                        &c.mc,
+                        c,
                         n,
                         Control::Promise {
                             stream: stream.into(),
@@ -1826,7 +1888,7 @@ mod model_fork {
                         acked: 0,
                         ckpt: None,
                     };
-                    assert_eq!(ask(&c.mc, n, own).await.2, evs.len() as u64);
+                    assert_eq!(ask(c, n, own).await.2, evs.len() as u64);
                 }
             };
             let a_ev = |i: usize| (i as u64, events[i].to_vec());
@@ -1844,7 +1906,7 @@ mod model_fork {
             .await;
             assert!(fork(&cl, a_name, 2, "fu/whole", 2).await.unwrap().is_none());
             let (fence, ..) = ask(
-                &c.mc,
+                c,
                 0,
                 Control::Owned {
                     stream: "fu/whole".into(),
@@ -1949,6 +2011,211 @@ mod model_fork {
         fn forks_keep_the_models_invariants(at in 0u64..4, steps in prop::collection::vec(step(), 1..16)) {
             let (rt, c) = shared();
             rt.block_on(walk(c, at, steps))?;
+        }
+    }
+}
+
+/// The owner on a node against `OwnerRpc` (crates/models/src/owner_rpc.rs): a client claims
+/// through any node, its node is killed or restarted, a request is given up on mid-flight, and
+/// the client claims again through another node and sends again at the number it expected.
+mod model_owner_rpc {
+    use super::*;
+    use icecore_client::owned::Owner;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// The client claims through node `n` (the model's `Claim`).
+        Claim(usize),
+        /// A rival claims through node `n` (`Rival`), which fences the client.
+        Rival(usize),
+        /// The client's next event (`Send`, `Serve`, `Commit`), or given up on after so many
+        /// ms (`Lost`: it may still be stored).
+        Append(Option<u64>),
+        /// Node `n` killed, or the one down started again (`Crash`, `Restart`).
+        Kill(usize),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            2 => (0usize..3).prop_map(Step::Claim),
+            1 => (0usize..3).prop_map(Step::Rival),
+            6 => prop::option::weighted(0.2, 0u64..4).prop_map(Step::Append),
+            2 => (0usize..4).prop_map(Step::Kill),
+        ]
+    }
+
+    static CASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    async fn walk(c: &mut Cluster, steps: Vec<Step>) -> Result<(), TestCaseError> {
+        let stream = format!(
+            "rpc/{}",
+            CASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let fail = |e: icecore_client::Error| TestCaseError::fail(format!("{e:#}"));
+        let (mut epoch, mut down, mut n) = (0u64, None::<usize>, 0u64);
+        // the client's owner, the events acknowledged to it, refused to it, and the one whose
+        // outcome it does not know (its number and bytes)
+        let mut client: Option<Owner> = None;
+        let mut acked: BTreeMap<u64, Bytes> = BTreeMap::new();
+        let mut refused: Vec<Bytes> = vec![];
+        let mut unknown: Option<(u64, Bytes)> = None;
+        let up = |down: Option<usize>, i: usize| Some(i) != down;
+        for st in steps {
+            match st {
+                Step::Claim(i) | Step::Rival(i) if up(down, i) => {
+                    epoch += 1;
+                    let o = Owner::takeover_on(c.mc.clone(), i, &stream, epoch).await;
+                    let o = o.map_err(fail)?;
+                    // NoLostAck, OkIsAcked: the claim holds each acknowledged event at its number
+                    let log: BTreeMap<u64, Bytes> = o
+                        .read(0, u32::MAX)
+                        .await
+                        .map_err(fail)?
+                        .into_iter()
+                        .collect();
+                    for (seq, p) in &acked {
+                        prop_assert_eq!(log.get(seq), Some(p), "seq {} lost", seq);
+                    }
+                    // OnceOnly, RefusedNotAcked
+                    let mut seen = std::collections::BTreeSet::new();
+                    for p in log.values() {
+                        prop_assert!(seen.insert(p.clone()), "{:?} stored twice", p);
+                        prop_assert!(!refused.contains(p), "{:?} refused, and stored", p);
+                    }
+                    if matches!(st, Step::Rival(_)) {
+                        // (its events are none of the client's: they take what the log holds)
+                        acked = log;
+                        continue;
+                    }
+                    // the claim's next number says whether the event in doubt was stored
+                    // (rule `expect_seq`): at its number, or nowhere
+                    if let Some((at, p)) = unknown.take() {
+                        match log.get(&at) {
+                            Some(q) if *q == p => {
+                                acked.insert(at, p);
+                            }
+                            _ => prop_assert!(!log.values().any(|q| *q == p), "{:?} elsewhere", p),
+                        }
+                    }
+                    acked = log;
+                    client = Some(o);
+                }
+                Step::Append(giving_up) => {
+                    let Some(o) = client.as_mut().filter(|_| unknown.is_none()) else {
+                        continue;
+                    };
+                    n += 1;
+                    let p = Bytes::from(format!("e{n}"));
+                    let at = o.len();
+                    let r = match giving_up {
+                        Some(ms) => {
+                            let events = [(n, &p[..])];
+                            let append = o.append(&events);
+                            match tokio::time::timeout(Duration::from_millis(ms), append).await {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    unknown = Some((at, p));
+                                    client = None;
+                                    continue;
+                                }
+                            }
+                        }
+                        None => o.append(&[(n, &p)]).await,
+                    };
+                    match r {
+                        Ok(seq) => {
+                            prop_assert_eq!(seq, at);
+                            acked.insert(seq, p);
+                        }
+                        Err(e) if e.downcast_ref::<icecore_cluster::proto::Refused>().is_some() => {
+                            refused.push(p);
+                            client = None;
+                        }
+                        Err(_) => {
+                            unknown = Some((at, p));
+                            client = None;
+                        }
+                    }
+                }
+                Step::Kill(i) => {
+                    if let Some(d) = down.take() {
+                        c.nodes[d] = Node::open(c.cfgs[d].clone()).await.unwrap();
+                        c.nodes[d].spawn_listeners().await.unwrap();
+                    } else if i < 3 {
+                        c.nodes[i].shutdown().await;
+                        down = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(d) = down {
+            c.nodes[d] = Node::open(c.cfgs[d].clone()).await.unwrap();
+            c.nodes[d].spawn_listeners().await.unwrap();
+        }
+        Ok(())
+    }
+
+    /// Why: the model's counterexamples, each a rule of the coordinator's: a node holding no
+    /// owner of the claim (restarted) answers `reclaim`, never serves (`no_resume`); a request
+    /// given up on mid-flight is stored at its number or nowhere (`expect_seq`); a fenced
+    /// client's event is refused and never stored (`fence`, `unknown_not_refused`).
+    #[test]
+    fn a_coordinator_restarted_or_given_up_on_loses_and_doubles_nothing() {
+        use self::Step::*;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut c = cluster().await;
+            for steps in [
+                vec![
+                    Claim(0),
+                    Append(None),
+                    Kill(0),
+                    Append(None),
+                    Kill(0),
+                    Claim(1),
+                    Append(None),
+                ],
+                vec![Claim(1), Append(Some(0)), Claim(2), Append(None)],
+                vec![
+                    Claim(0),
+                    Append(None),
+                    Rival(1),
+                    Append(None),
+                    Claim(2),
+                    Append(None),
+                ],
+                vec![
+                    Claim(2),
+                    Kill(1),
+                    Append(Some(1)),
+                    Kill(3),
+                    Claim(0),
+                    Append(None),
+                ],
+            ] {
+                walk(&mut c, steps.clone())
+                    .await
+                    .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+            }
+            for n in &c.nodes {
+                n.shutdown().await;
+            }
+        });
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
+        #[test]
+        fn owners_on_nodes_keep_the_models_invariants(steps in prop::collection::vec(step(), 1..20)) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let mut c = cluster().await;
+                let r = walk(&mut c, steps).await;
+                for n in &c.nodes { n.shutdown().await; }
+                r
+            })?;
         }
     }
 }

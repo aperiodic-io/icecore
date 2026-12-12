@@ -30,9 +30,16 @@ impl Node {
         };
         batch.accept_ms = accept;
         // (the Placement model in crates/models/src/mesh_b.rs, Confine: the peer's list of nodes is not this node's)
-        if !self.holds(&batch.id.log.stream) {
+        // (and rule `joint_fanout`: by a list since this node settled, `Node::takes`)
+        if !self.takes(&batch.id.log.stream) {
             ack.status = AckStatus::Unknown;
             return ack;
+        }
+        // (one it takes by an earlier list alone is one it hands off again, though it handed the
+        // stream off before: `hand_off` goes by `leaving`, and the model's Release by what the
+        // node holds, whenever)
+        if !self.holds(&batch.id.log.stream) {
+            self.leaving.lock().insert(batch.id.log.stream.to_string());
         }
         ack.crc = ack_crc(batch.ident()); // the origin compares identities, not the rewritten bytes' CRC
         #[cfg(feature = "agents")]
@@ -249,15 +256,24 @@ impl Node {
         if submitted.is_some() {
             self.track(&batch, targets.iter().map(|p| 1 << p.cfg.id).sum());
         }
-        if targets.len() == 2 {
-            let domain = self.members().domain.clone();
-            let mut it = targets.into_iter();
-            let (p0, p1) = (it.next().unwrap(), it.next().unwrap());
-            let (b_me, b0, b1) = three_domain_bits(&domain, &p0.cfg.domain, &p1.cfg.domain);
-            let (id, end) = (batch.id.clone(), batch.end_seq());
-            let accept = batch.accept_ms.unwrap_or(0);
-            let peer_fut = |p: Arc<Peer>, bytes: Bytes| {
-                let (node, id) = (self.clone(), id.clone());
+        // (one fan-out for any number of peers: polled here until the reply, its stragglers
+        // spawned after it, as `Fanout` counts them)
+        // the stream's nodes by each list since this node settled too (rule `joint_fanout`):
+        // their copies count toward `joint`, not toward `copies` by its list (`Confine`): no
+        // domain bit
+        let also = self.fan_also(&batch.id.log.stream, &targets);
+        let mut domains = vec![self.members().domain.clone()];
+        domains.extend(targets.iter().map(|p| p.cfg.domain.clone()));
+        let mut bits = domain_bits(&domains);
+        bits.extend(also.iter().map(|_| 0));
+        let (id, end) = (batch.id.clone(), batch.end_seq());
+        let accept = batch.accept_ms.unwrap_or(0);
+        let mut peers: FuturesUnordered<BoxFuture<'static, (u32, u64, Result<Ack>)>> = targets
+            .into_iter()
+            .chain(also)
+            .zip(&bits[1..])
+            .map(|(p, &bit)| {
+                let (node, id, bytes) = (self.clone(), id.clone(), batch.bytes.clone());
                 Box::pin(async move {
                     let t = crate::clock::now();
                     let inc = node.asker_of(p.cfg.id);
@@ -268,244 +284,85 @@ impl Node {
                     if r.as_ref().is_ok_and(|a| a.confirms(crc, p.cfg.id)) {
                         node.acked_by(p.cfg.id, inc, &id, end);
                     }
-                    r
-                })
-            };
-            let mut r0_fut = peer_fut(p0.clone(), batch.bytes.clone());
-            let mut r1_fut = peer_fut(p1.clone(), batch.bytes.clone());
-            let (mut r0_done, mut r1_done) = (false, false);
-            let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
-            fan.joint = self.joint(&batch.id.log.stream, copies);
-            let (mut reply, mut tail): (Option<(Ack, bool)>, _) = (None, None);
-            {
-                let mut local_fut = std::pin::pin!(self.local_or(&batch, submitted, early));
-                let mut local_done = false;
-                while !local_done || !r0_done || !r1_done {
-                    enum Ev {
-                        L(Result<Local>),
-                        R(u32, u8, Result<Ack>),
-                    }
-                    let ev = tokio::select! {
-                        r = &mut local_fut, if !local_done => { local_done = true; Ev::L(r) }
-                        r = &mut r0_fut, if !r0_done => { r0_done = true; Ev::R(p0.cfg.id, b0, r) }
-                        r = &mut r1_fut, if !r1_done => { r1_done = true; Ev::R(p1.cfg.id, b1, r) }
-                    };
-                    let said = match ev {
-                        Ev::L(r) => {
-                            if matches!(r, Ok(Local::Stored)) {
-                                self.local.count(&batch.id.log.stream, |c| {
-                                    c.appended_events += batch.kept();
-                                    c.appended_bytes += batch.bytes.len() as u64;
-                                });
-                            }
-                            fan.on_local(r, b_me)
-                        }
-                        Ev::R(pid, dom, r) => {
-                            if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                                self.confirmed(&batch.id, 1 << pid);
-                            }
-                            fan.on_remote(pid, dom, r)
-                        }
-                    };
-                    if let Some(a) = said {
-                        reply.get_or_insert(a);
-                    }
-                    // (answered before its copies end only with room for what they hold)
-                    if reply.is_some() && {
-                        tail = tail.or_else(|| self.tail_room(batch.bytes.len()));
-                        tail.is_some()
-                    } {
-                        break;
-                    }
-                }
-            }
-            let out = reply.unwrap_or_else(|| fan.finish_unknown());
-            // (acknowledged: this node keeps and serves it whatever a peer holds, the model's
-            // `ack_settles`; the review of an earlier change, M3)
-            let acked = out.0.is_success();
-            if acked {
-                self.acked_here(&batch.id);
-            }
-            if fan.peer_conflict && !acked {
-                self.local.contest(&batch);
-            }
-            if r0_done && r1_done && !fan.peer_conflict {
-                self.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
-            } else {
-                let node = self.clone();
-                tokio::spawn(async move {
-                    let _tail = tail;
-                    let (a0, a1) = tokio::join!(
-                        async { if r0_done { None } else { Some(r0_fut.await) } },
-                        async { if r1_done { None } else { Some(r1_fut.await) } },
-                    );
-                    for (pid, dom, res) in [(p0.cfg.id, b0, a0), (p1.cfg.id, b1, a1)] {
-                        if let Some(r) = res {
-                            if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
-                                node.confirmed(&batch.id, 1 << pid);
-                            }
-                            let _ = fan.on_remote(pid, dom, r);
-                        }
-                    }
-                    node.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
-                    if fan.peer_conflict && !acked {
-                        node.contested(&batch).await;
-                    }
-                });
-            }
-            return out;
-        }
-        let (tx, rx) = oneshot::channel::<(Ack, bool)>();
-        let node = self.clone();
-        let domain = self.members().domain.clone();
-        let joint = self.joint(&batch.id.log.stream, copies);
-        tokio::spawn(async move {
-            enum R {
-                Local(Result<Local>),
-                Remote(u32, String, Result<Ack>),
-            }
-            let mut futs = FuturesUnordered::new();
-            {
-                let node = node.clone();
-                let batch = batch.clone();
-                futs.push(Box::pin(async move {
-                    R::Local(node.local_or(&batch, submitted, early).await)
-                })
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send>>);
-            }
-            for p in targets {
-                let node = node.clone();
-                let (bytes, accept) = (batch.bytes.clone(), batch.accept_ms.unwrap_or(0));
-                let (id, end) = (batch.id.clone(), batch.end_seq());
-                futs.push(Box::pin(async move {
-                    let t = crate::clock::now();
-                    let inc = node.asker_of(p.cfg.id);
-                    let r = node.replicate_to(&p, &bytes, accept).await;
-                    if r.as_ref().is_ok_and(|a| a.is_success()) {
-                        p.replicate.observe_since(t);
-                    }
-                    if r.as_ref().is_ok_and(|a| a.confirms(crc, p.cfg.id)) {
-                        node.acked_by(p.cfg.id, inc, &id, end);
-                    }
-                    R::Remote(p.cfg.id, p.cfg.domain.clone(), r)
-                }));
-            }
-            let mut domains = HashSet::new();
-            let mut nodes = 0u32;
-            let mut mine = false; // this node holds it
-            let mut held = false; // and had it already
-            let mut tx = Some(tx);
-            // its ack once it has its copies, sent with room for what the rest hold
-            let (mut ok, mut tail) = (None, None);
-            // a peer holds other bytes under the batch's identity
-            let mut peer_conflict = false;
-            let mut acked = false;
-            while let Some(r) = futs.next().await {
-                match r {
-                    R::Local(Ok(l @ (Local::Stored | Local::Duplicate))) => {
-                        if let Local::Stored = l {
-                            node.local.count(&batch.id.log.stream, |c| {
+                    (p.cfg.id, bit, r)
+                }) as BoxFuture<'static, _>
+            })
+            .collect();
+        let mut fan = Fanout::new(self.local.cfg.id, copies, crc);
+        fan.joint = self.joint(&batch.id.log.stream, copies);
+        let (mut reply, mut tail): (Option<(Ack, bool)>, _) = (None, None);
+        {
+            let mut local_fut = std::pin::pin!(self.local_or(&batch, submitted, early));
+            let mut local_done = false;
+            while !local_done || !peers.is_empty() {
+                let said = tokio::select! {
+                    r = &mut local_fut, if !local_done => {
+                        local_done = true;
+                        if matches!(r, Ok(Local::Stored)) {
+                            self.local.count(&batch.id.log.stream, |c| {
                                 c.appended_events += batch.kept();
                                 c.appended_bytes += batch.bytes.len() as u64;
                             });
                         }
-                        (mine, held) = (true, matches!(l, Local::Duplicate));
-                        domains.insert(domain.clone());
-                        nodes |= 1 << node.local.cfg.id;
+                        fan.on_local(r, bits[0])
                     }
-                    R::Local(Ok(
-                        l @ (Local::Conflict(_) | Local::Expired(_) | Local::Closed(_)),
-                    )) => {
-                        let status = match &l {
-                            Local::Closed(_) => AckStatus::Rejected,
-                            _ => AckStatus::Conflict,
-                        };
-                        if let Local::Conflict(e) | Local::Expired(e) | Local::Closed(e) = l {
-                            tracing::debug!("append refused: {e}");
+                    Some((pid, bit, r)) = peers.next(), if !peers.is_empty() => {
+                        if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
+                            self.confirmed(&batch.id, 1 << pid);
                         }
-                        if let Some(tx) = tx.take() {
-                            let ack = Ack {
-                                status,
-                                copies: 0,
-                                nodes: 0,
-                                crc: ack_crc(crc),
-                            };
-                            let _ = tx.send((ack, false));
-                        }
+                        fan.on_remote(pid, bit, r)
                     }
-                    R::Local(Err(e)) => tracing::warn!("local store failed: {e}"),
-                    R::Remote(pid, domain, Ok(a)) if a.confirms(crc, pid) => {
-                        node.confirmed(&batch.id, 1 << pid);
-                        domains.insert(domain);
-                        nodes |= 1 << pid;
-                    }
-                    R::Remote(pid, _, Ok(a)) => {
-                        if a.status == AckStatus::Conflict {
-                            if !acked {
-                                node.local.contest(&batch);
-                            }
-                            peer_conflict = true;
-                        }
-                        tracing::debug!("peer {pid} did not confirm: {a:?}")
-                    }
-                    R::Remote(pid, _, Err(e)) => {
-                        tracing::debug!("peer {pid} replicate failed: {e}")
-                    }
-                }
-                // the accepting node's own copy is always one of them: reads here see the batch
-                // right after the ack, and dedup's ordering argument holds (see begin_local)
-                if domains.len() >= copies as usize
-                    && nodes & (1 << node.local.cfg.id) != 0
-                    && joint_met(&joint, nodes)
-                    && tx.is_some()
-                {
-                    // acknowledged at its copies, whenever room lets the ack go (once: this arm
-                    // runs again for each copy that comes while the ack waits for room)
-                    if !acked {
-                        acked = true;
-                        node.acked_here(&batch.id);
-                    }
-                    let ack = Ack {
-                        status: AckStatus::Ok,
-                        copies: domains.len() as u8,
-                        nodes,
-                        crc: ack_crc(crc),
-                    };
-                    ok = Some((ack, held));
-                    // Early completion; remaining copies finish in this task.
-                    tail = tail.or_else(|| node.tail_room(batch.bytes.len()));
-                    if tail.is_some() {
-                        let _ = tx.take().map(|tx| tx.send(ok.take().unwrap()));
-                    }
-                }
-            }
-            if let Some(tx) = tx.take() {
-                let unknown = Ack {
-                    status: AckStatus::Unknown,
-                    copies: domains.len() as u8,
-                    nodes,
-                    crc: ack_crc(crc),
                 };
-                let _ = tx.send(ok.unwrap_or((unknown, false)));
+                if let Some(a) = said {
+                    reply.get_or_insert(a);
+                }
+                // (a peer's Conflict with no ack yet hides it from readers at once, till the
+                // ack or a majority settles it: `contest`, the model's `conflict_stops`)
+                if fan.peer_conflict && !reply.as_ref().is_some_and(|r| r.0.is_success()) {
+                    self.local.contest(&batch);
+                }
+                // (answered before its copies end only with room for what they hold)
+                if reply.is_some() && {
+                    tail = tail.or_else(|| self.tail_room(batch.bytes.len()));
+                    tail.is_some()
+                } {
+                    break;
+                }
             }
-            drop(tail);
-            // its attempts are over: what is left unconfirmed counts (unless this node does not
-            // hold it, and it is not this node's to count)
-            node.confirmed(&batch.id, if mine { 0 } else { u32::MAX });
-            match (peer_conflict, acked) {
-                // (acknowledged after a peer's Conflict hid it: served again)
-                (true, true) => node.local.settle(&batch.id),
-                (true, false) => node.contested(&batch).await,
-                _ => {}
-            }
-        });
-        let lost = Ack {
-            status: AckStatus::Unknown,
-            copies: 0,
-            nodes: 0,
-            crc: ack_crc(crc),
-        };
-        rx.await.unwrap_or((lost, false))
+        }
+        let out = reply.unwrap_or_else(|| fan.finish_unknown());
+        // (acknowledged: this node keeps and serves it whatever a peer holds, the model's
+        // `ack_settles`; the review of an earlier change, M3)
+        let acked = out.0.is_success();
+        if acked {
+            self.acked_here(&batch.id);
+        }
+        // (acknowledged after a peer's Conflict hid it: served again on the spot, `ack_settles`)
+        if fan.peer_conflict && acked {
+            self.local.settle(&batch.id);
+        }
+        if peers.is_empty() && !fan.peer_conflict {
+            self.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+        } else {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let _tail = tail;
+                while let Some((pid, bit, r)) = peers.next().await {
+                    if r.as_ref().is_ok_and(|a| a.confirms(crc, pid)) {
+                        node.confirmed(&batch.id, 1 << pid);
+                    }
+                    let _ = fan.on_remote(pid, bit, r);
+                }
+                node.confirmed(&batch.id, if fan.mine { 0 } else { u32::MAX });
+                match (fan.peer_conflict, acked) {
+                    // (acknowledged after a peer's Conflict: served again, `ack_settles`)
+                    (true, true) => node.local.settle(&batch.id),
+                    (true, false) => node.contested(&batch).await,
+                    _ => {}
+                }
+            });
+        }
+        out
     }
 
     /// Room among the bytes of copies that go on after their ack (`tail`) for a batch of `len`.
@@ -632,8 +489,7 @@ impl Node {
                 continue; // (`forget_gone`'s)
             };
             let inc = self.asker_of(p.cfg.id);
-            let _ = self.peer_client(p).await; // (what it speaks: a peer that was down)
-            let (kind, body) = replicate_one(p, self.local.cfg.id, &b);
+            let (kind, body) = replicate_one(self.local.cfg.id, &b);
             let Ok(f) = self.peer_raw(p, kind, body).await else {
                 return;
             };
@@ -684,9 +540,6 @@ impl Node {
     }
 }
 
-/// One batch's replicate to `p` from `origin`: with when it was accepted (`Kind::ReplicateTimed`)
-/// to a peer of protocol 7 when it is known, else `Kind::Replicate`. After `peer_client`:
-/// what the peer speaks is known once its link is up.
 /// Whether the confirmed `nodes` meet each list's count (Placement rule `joint_ack`).
 fn joint_met(joint: &[(u32, u32)], nodes: u32) -> bool {
     joint
@@ -694,33 +547,23 @@ fn joint_met(joint: &[(u32, u32)], nodes: u32) -> bool {
         .all(|&(of, need)| (nodes & of).count_ones() >= need)
 }
 
-pub(super) fn replicate_one(p: &Peer, origin: u32, b: &Batch) -> (Kind, Bytes) {
-    match b
-        .accept_ms
-        .filter(|_| p.speaks.load(Ordering::Relaxed) >= TIMED_PROTOCOL)
-    {
-        Some(t) => (
-            Kind::ReplicateTimed,
-            encode_replicate_timed(origin, [(&b.bytes, t)]),
-        ),
-        None => (Kind::Replicate, encode_replicate(origin, &b.bytes)),
-    }
+/// One batch's replicate to a peer, with its accept time (0: none, accepted there as repair
+/// takes it).
+pub(super) fn replicate_one(origin: u32, b: &Batch) -> (Kind, Bytes) {
+    let t = b.accept_ms.unwrap_or(0);
+    let body = encode_replicate_timed(origin, [(&b.bytes, t)]);
+    (Kind::ReplicateTimed, body)
 }
 
-/// Assigns each distinct failure domain among `(me, d0, d1)` a unique bit in `1 | 2 | 4`.
-fn three_domain_bits(me: &str, d0: &str, d1: &str) -> (u8, u8, u8) {
-    let b0 = if d0 == me { 1 } else { 2 };
-    let b1 = if d1 == me {
-        1
-    } else if d1 == d0 {
-        b0
-    } else {
-        4
-    };
-    (1, b0, b1)
+/// Each node's failure domain as a bit: the bit of the first of `domains` that names it (at
+/// most 33: `peers_of` caps a cluster at 32 nodes).
+fn domain_bits(domains: &[String]) -> Vec<u64> {
+    let first = |d: &String| domains.iter().position(|e| e == d).unwrap_or(0);
+    domains.iter().map(|d| 1 << first(d)).collect()
 }
 
-/// Quorum state machine for the inline 2-peer replication fan-out.
+/// Quorum state machine of an append's fan-out (`append_timed`): its copies counted by
+/// failure domain (`domain_bits`) and by node.
 struct Fanout {
     my_id: u32,
     copies: u8,
@@ -728,7 +571,7 @@ struct Fanout {
     /// must confirm too (Placement rule `joint_ack`: `Node::joint`).
     joint: Vec<(u32, u32)>,
     crc: u64,
-    domains: u8,
+    domains: u64,
     nodes: u32,
     mine: bool,
     held: bool,
@@ -750,7 +593,7 @@ impl Fanout {
         }
     }
 
-    fn on_local(&mut self, res: Result<Local>, dom_bit: u8) -> Option<(Ack, bool)> {
+    fn on_local(&mut self, res: Result<Local>, dom_bit: u64) -> Option<(Ack, bool)> {
         match res {
             Ok(l @ (Local::Stored | Local::Duplicate)) => {
                 (self.mine, self.held) = (true, matches!(l, Local::Duplicate));
@@ -783,7 +626,7 @@ impl Fanout {
         }
     }
 
-    fn on_remote(&mut self, pid: u32, dom_bit: u8, res: Result<Ack>) -> Option<(Ack, bool)> {
+    fn on_remote(&mut self, pid: u32, dom_bit: u64, res: Result<Ack>) -> Option<(Ack, bool)> {
         match res {
             Ok(a) if a.confirms(self.crc, pid) => {
                 self.domains |= dom_bit;
@@ -848,10 +691,11 @@ mod model_fanout {
         LocalExpired,
         LocalClosed,
         LocalErr,
-        Peer(usize, u8), // (0 or 1, 0=confirm, 1=conflict, 2=other_ack, 3=err)
+        Peer(usize, u8), // (its index, 0=confirm, 1=conflict, 2=other_ack, 3=err)
     }
 
-    fn step_strat() -> impl Strategy<Value = (Step, Step, Step)> {
+    /// The local write's step and one per peer (`peers` of them), in an arrival order.
+    fn steps(peers: usize) -> impl Strategy<Value = Vec<Step>> {
         let local = prop_oneof![
             Just(Step::LocalStored),
             Just(Step::LocalDuplicate),
@@ -860,39 +704,36 @@ mod model_fanout {
             Just(Step::LocalClosed),
             Just(Step::LocalErr),
         ];
-        (local, 0u8..4, 0u8..4).prop_map(|(l, p0, p1)| (l, Step::Peer(0, p0), Step::Peer(1, p1)))
+        (local, prop::collection::vec(0u8..4, peers))
+            .prop_map(|(l, ps)| {
+                let peers = ps.into_iter().enumerate().map(|(i, k)| Step::Peer(i, k));
+                std::iter::once(l).chain(peers).collect::<Vec<_>>()
+            })
+            .prop_shuffle()
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
-        /// Why: the inline 2-peer fan-out state machine (`Fanout` + `three_domain_bits`)
-        /// replaces `FuturesUnordered` + `HashSet<String>` on 3-node appends. It must produce
-        /// the exact same `(Ack, held)` reply, early-return trigger, `mine`, and `peer_conflict`
-        /// flags as the `HashSet<&str>` reference model for every arrival order, domain layout,
-        /// and copy count.
+        /// Why: one fan-out (`Fanout` + `domain_bits`) serves every append, of any number of
+        /// peers. It must produce the exact same `(Ack, held)` reply, early-return trigger,
+        /// `mine`, and `peer_conflict` flags as a `HashSet<&str>` reference model, which counts
+        /// failure domains by name, for every arrival order, domain layout, peer count and
+        /// copy count.
         #[test]
-        fn inline_two_peer_fanout_agrees_with_reference_model(
-            (l, p0, p1) in step_strat(),
-            perm in 0usize..6,
-            copies in 1u8..=3,
-            doms in (0u8..3, 0u8..3, 0u8..3),
-            my_id in 0u32..4,
+        fn the_fanout_agrees_with_reference_model(
+            (seq, doms) in (0usize..=5).prop_flat_map(|n| (steps(n), prop::collection::vec(0u8..3, n + 1))),
+            copies in 1u8..=4,
+            my_id in 0u32..8,
         ) {
             let names = ["d0", "d1", "d2"];
-            let (me_d, d0, d1) = (names[doms.0 as usize], names[doms.1 as usize], names[doms.2 as usize]);
-            let (id0, id1) = ((my_id + 1) % 4, (my_id + 2) % 4);
+            let domains: Vec<String> = doms.iter().map(|&d| names[d as usize].to_string()).collect();
+            let me_d = domains[0].as_str();
+            let ids: Vec<u32> = (1..domains.len() as u32).map(|i| (my_id + i) % 8).collect();
             let ident = 0x1234_5678_9abc_def0u64;
             let crc = ack_crc(ident);
 
-            let orders = [
-                [0, 1, 2], [0, 2, 1], [1, 0, 2],
-                [1, 2, 0], [2, 0, 1], [2, 1, 0],
-            ];
-            let items = [l, p0, p1];
-            let seq = orders[perm].map(|i| items[i].clone());
-
-            // Reference model (mirrors the general HashSet<String> loop)
+            // Reference model (a set of the domains' names)
             let mut ref_domains: HashSet<&str> = HashSet::new();
             let mut ref_nodes = 0u32;
             let mut ref_mine = false;
@@ -901,7 +742,8 @@ mod model_fanout {
             let mut ref_reply: Option<(Ack, bool)> = None;
 
             // System under test
-            let (b_me, b0, b1) = three_domain_bits(me_d, d0, d1);
+            let bits = domain_bits(&domains);
+            let b_me = bits[0];
             let mut sut = Fanout::new(my_id, copies, ident);
             let mut sut_reply: Option<(Ack, bool)> = None;
 
@@ -955,7 +797,7 @@ mod model_fanout {
                         }
                     }
                     Step::Peer(idx, kind) => {
-                        let (pid, pdom, pbit) = if idx == 0 { (id0, d0, b0) } else { (id1, d1, b1) };
+                        let (pid, pdom, pbit) = (ids[idx], domains[idx + 1].as_str(), bits[idx + 1]);
                         let res = match kind {
                             0 => Ok(Ack { status: AckStatus::Ok, copies: 1, nodes: 1 << pid, crc }),
                             1 => Ok(Ack { status: AckStatus::Conflict, copies: 0, nodes: 0, crc }),
@@ -1007,6 +849,16 @@ mod model_fanout {
         }
     }
 
+    /// Why: a domain's bit is its first node's, so two nodes of one domain count as one copy,
+    /// and 32 nodes of 32 domains fit.
+    #[test]
+    fn a_domain_is_one_bit_however_many_nodes_it_has() {
+        let d = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(domain_bits(&d(&["a", "b", "a", "c", "b"])), [1, 2, 1, 8, 2]);
+        let many: Vec<String> = (0..32).map(|i| i.to_string()).collect();
+        assert_eq!(domain_bits(&many)[31], 1 << 31);
+    }
+
     #[test]
     fn fanout_bitmask_updates_are_idempotent() {
         let crc = 0xdead_beef;
@@ -1043,8 +895,7 @@ mod props {
     /// `finish_local` polled alongside the peers' replies), so peers can confirm enough copies
     /// while the local write is pending. With this node's group commit held, its peers hold
     /// the batch and confirm it, and the append still waits; once the write is durable it is
-    /// acknowledged with this node among its nodes. Two nodes take the general fan-out, three
-    /// the inline one (`Fanout`). This pins the append schedule step F of
+    /// acknowledged with this node among its nodes, with one peer or two (`Fanout`). This pins the append schedule step F of
     /// the design notes keeps across the split into `icecore-node` and `icecore-cluster`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::await_holding_lock)] // (the held commit is the test: the WAL thread waits)
@@ -1123,8 +974,8 @@ mod props {
     /// ack, each holding the batch's bytes until its peer answers or its deadline passes
     /// (`rpc::deadline`: time, and a batch's time grows with its size). Those bytes are held
     /// within `inflight_bytes` (`Node::tail`): with no room, the append waits for its copies
-    /// before it is acknowledged, as it would without the early ack. Two silent peers, the
-    /// inline fan-out (`Fanout`), and one, the general one.
+    /// before it is acknowledged, as it would without the early ack. Two silent peers,
+    /// and one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn copies_after_the_ack_hold_their_bytes_within_inflight_bytes() {
         // peers that take the hello and never answer a replicate
@@ -1256,19 +1107,14 @@ mod props {
                                 Kind::Hello => {
                                     (Kind::Ack, PEER_PROTOCOL.to_le_bytes().to_vec().into())
                                 }
-                                Kind::ReplicateMany | Kind::ReplicateTimed => {
+                                Kind::ReplicateTimed => {
                                     let a = Ack {
                                         status: AckStatus::Conflict,
                                         copies: 0,
                                         nodes: 0,
                                         crc: 0,
                                     };
-                                    let n = match f.kind {
-                                        Kind::ReplicateMany => {
-                                            decode_replicate_many(f.body).unwrap().1.len()
-                                        }
-                                        _ => decode_replicate_timed(f.body).unwrap().1.len(),
-                                    };
+                                    let n = decode_replicate_timed(f.body).unwrap().1.len();
                                     (Kind::Ack, encode_acks(&vec![a; n]))
                                 }
                                 Kind::Control => {
@@ -1333,5 +1179,134 @@ mod props {
             };
             assert_eq!(short, (want, false));
         });
+    }
+
+    /// Why: a batch an earlier attempt left hidden (a peer's Conflict and no majority to yield
+    /// to: `contested`) that a retry then has acknowledged, one peer confirming and the other
+    /// still holding other bytes, is served again at its ack (the model's `ack_settles`): a
+    /// reader reads an acknowledged batch, and the batches after it, at once, not at the next
+    /// contested pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hidden_batch_acked_beside_a_peer_s_conflict_is_served_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.peers = vec![peer(1, Some(true), 0).await, peer(2, Some(false), 0).await];
+        (c.target_copies, c.segment_size) = (2, 1 << 20);
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, &b"ours"[..])]).unwrap();
+        // (the attempt before: its peer's Conflict hid it, and no majority answered)
+        node.local.contest(&Batch::parse(bytes.clone()).unwrap());
+        assert_eq!(node.local.hidden_end(&log), 0);
+        let targets = node.members().peers.clone();
+        assert_eq!(targets.len(), 2);
+        let (ack, _) = node.append_timed(2, bytes, targets).await;
+        assert_eq!(ack.status, AckStatus::Ok);
+        // (the conflicting peer's answer may come after the ack: settled once it has)
+        for _ in 0..500 {
+            if node.local.hidden_end(&log) == u64::MAX {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            node.local.hidden_end(&log),
+            u64::MAX,
+            "acknowledged, still hidden"
+        );
+    }
+
+    /// Why (the model's `conflict_stops`, then `ack_settles`): a peer's Conflict before the ack
+    /// hides the batch from readers at once; the ack that comes after (another peer confirms)
+    /// serves it again as it is answered, while a third copy is still out: a reader reads what
+    /// its writer was told is stored, not once the slowest peer answers or times out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_a_conflict_hid_is_served_at_its_ack_while_a_copy_is_still_out() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.peers = vec![
+            peer(1, Some(false), 0).await,
+            peer(2, Some(true), 300).await,
+            peer(3, None, 0).await,
+        ];
+        (c.target_copies, c.segment_size, c.rpc_timeout_ms) = (2, 1 << 20, 20_000);
+        let node = Node::open(c).await.unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        let bytes = Batch::encode(&log, 0, &[(0, &b"ours"[..])]).unwrap();
+        let targets = node.members().peers.clone();
+        assert_eq!(targets.len(), 3);
+        let (n, b) = (node.clone(), bytes.clone());
+        let append = tokio::spawn(async move { n.append_timed(2, b, targets).await });
+        for _ in 0..200 {
+            if node.local.hidden_end(&log) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(node.local.hidden_end(&log), 0, "hidden at the Conflict");
+        let (ack, _) = append.await.unwrap();
+        assert_eq!(ack.status, AckStatus::Ok);
+        assert_eq!(
+            node.local.hidden_end(&log),
+            u64::MAX,
+            "acknowledged, still hidden while peer 3 is out"
+        );
+    }
+
+    /// A peer that answers every replicate `ok` (Ok, or Conflict), after `delay_ms`; `None`:
+    /// never (it takes the hello alone).
+    async fn peer(id: u32, ok: Option<bool>, delay_ms: u64) -> PeerConfig {
+        {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    tokio::spawn(async move {
+                        let mut buf = BytesMut::new();
+                        while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
+                            let body = match (f.kind, ok) {
+                                (Kind::Hello, _) => PEER_PROTOCOL.to_le_bytes().to_vec().into(),
+                                (Kind::ReplicateTimed, None) => continue,
+                                (Kind::ReplicateTimed, Some(ok)) => {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    let (_, bs) = decode_replicate_timed(f.body).unwrap();
+                                    let acks: Vec<Ack> = bs
+                                        .into_iter()
+                                        .map(|(_, b)| Ack {
+                                            status: match ok {
+                                                true => AckStatus::Ok,
+                                                false => AckStatus::Conflict,
+                                            },
+                                            copies: ok as u8,
+                                            nodes: (ok as u32) << id,
+                                            crc: ack_crc(Batch::parse(b).unwrap().ident()),
+                                        })
+                                        .collect();
+                                    encode_acks(&acks)
+                                }
+                                _ => Bytes::new(),
+                            };
+                            let mut out = BytesMut::new();
+                            Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
+                            s.write_all(&out).await.unwrap();
+                        }
+                    });
+                }
+            });
+            PeerConfig {
+                id,
+                domain: ["", "b", "c", "d"][id as usize].into(),
+                addr: format!("tcp://{at}").parse().unwrap(),
+            }
+        }
     }
 }

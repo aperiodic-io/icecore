@@ -17,6 +17,8 @@ pub use start::*;
 mod append;
 mod delete;
 mod feed;
+mod feeds;
+pub use feeds::Feeds;
 mod listen;
 mod metrics;
 mod ownership;
@@ -134,6 +136,7 @@ pub fn kind_edition(k: Kind) -> Edition {
         | Kind::SubscribeMany
         | Kind::AppendMany
         | Kind::HashOnly
+        | Kind::Owner
         | Kind::Push => Edition::Community,
     }
 }
@@ -388,6 +391,14 @@ pub mod ext {
             c: Control,
             ident: Ident,
         ) -> BoxFuture<'static, Result<ControlResp>>;
+        /// The cluster's nodes by its list, this one among them: those an owner on this node
+        /// asks (`owner::Mesh`).
+        fn members(&self) -> Vec<u32>;
+        /// Peer `id`'s answer to an owner's request `c` (`owner::Mesh::call`): a
+        /// `Control::Own` with its batch in binary to a peer that speaks `OWNER_PROTOCOL`
+        /// (`OwnerReq::Peer`), else in JSON. An error that is `NotSent`: the peer could not be
+        /// dialled, and was sent nothing.
+        fn peer_owner(self: Arc<Self>, id: u32, c: Control) -> BoxFuture<'static, Result<Frame>>;
         /// Restores a batch whose copy here (at `lsn`) does not read, from a peer.
         fn restore(self: Arc<Self>, id: BatchId, lsn: u64) -> BoxFuture<'static, Result<()>>;
         /// A batch was logged in place of another (the archive takes note).
@@ -619,6 +630,8 @@ pub struct LocalNode {
     /// How many of `contested`'s entries are hidden, changed under its lock: 0, the normal
     /// state, lets a read skip the lock (`hidden_end`, `owner_ends`).
     hidden: AtomicUsize,
+    /// The owners of owned streams this node runs for clients (`Kind::Owner`, `owner`).
+    pub owners: crate::owner::Owners,
 }
 
 impl LocalNode {
@@ -641,6 +654,33 @@ impl LocalNode {
     /// The copies the node's own records are acknowledged at.
     fn majority(&self) -> u8 {
         self.ext().map_or(1, |x| x.majority())
+    }
+
+    /// The nodes an owner on this node asks (`owner::Mesh`): the cluster's, or this one alone.
+    pub(crate) fn members(&self) -> Vec<u32> {
+        self.ext()
+            .map_or_else(|| vec![self.cfg.id], |x| x.members())
+    }
+
+    /// Node `id`'s answer to an owner's request (`owner::Mesh::call`): this node's own, as a
+    /// peer's request is answered, or a peer's.
+    pub(crate) async fn owner_call(self: &Arc<Self>, id: u32, c: Control) -> Result<Frame> {
+        if id == self.cfg.id {
+            return self
+                .serve_control(c, 0, Ident::Peer(id, self.incarnation))
+                .await;
+        }
+        // (no peers: nothing was sent)
+        let x = (self.ext()).ok_or_else(|| {
+            icecore_wire::client::NotSent(anyhow::anyhow!("this node has no peers"))
+        })?;
+        x.peer_owner(id, c).await
+    }
+
+    /// What a reader of this node reads (`c`, a read: a fork's, `owner::fork`).
+    #[cfg(feature = "agents")]
+    pub(crate) async fn owner_read(self: &Arc<Self>, c: Control) -> Result<Frame> {
+        self.serve_control(c, 0, Ident::Client).await
     }
 }
 
@@ -956,11 +996,15 @@ pub fn encode_position(generation: u64, cursor: &[(String, u64, u64)]) -> Vec<u8
     serde_json::to_vec(&r).expect("a position encodes")
 }
 
-/// A position record's `Position`, of format 0 or 1.
+/// A position record's `Position`, of format 1. One of format 0 (a bare cursor, written by a
+/// node or a client before rule A) is refused, naming it: until 1.0 a node reads the
+/// formats of its release and the one before alone.
 pub fn decode_position(p: &[u8]) -> Result<Position> {
-    if let Ok(cursor) = serde_json::from_slice::<Vec<(String, u64, u64)>>(p) {
-        return Ok((0, cursor));
-    }
+    anyhow::ensure!(
+        serde_json::from_slice::<Vec<(String, u64, u64)>>(p).is_err(),
+        "a position of format 0 (a cursor alone, before an earlier change): this node reads format \
+         {POSITION_FORMAT}; commit the group's position again through a node of this release"
+    );
     let r: Ranked = serde_json::from_slice(p)?;
     anyhow::ensure!(
         r.v == POSITION_FORMAT,

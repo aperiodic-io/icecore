@@ -234,14 +234,7 @@ impl LocalNode {
         let per_conn = Arc::new(Semaphore::new(4096));
         // live feeds are not requests: each is a task that walks the node's log for as long as
         // its connection lives, so a connection carries a bounded number of them
-        let feeds = Arc::new(Semaphore::new(MAX_FEEDS_PER_CONN));
-        // a feed ends with its connection: its task is stopped when this returns, not when it
-        // next has a batch to send (a feed of an idle stream would never find out, and one
-        // carried for another node would keep that node's feed too)
-        let mut feeding = tokio::task::JoinSet::new();
-        // the feeds of several streams open on this connection, by req_id: a change of one's set
-        // is sent on its req_id (`Kind::SubscribeMany`)
-        let mut many: HashMap<u64, mpsc::Sender<Frame>> = HashMap::new();
+        let mut feeds = Feeds::new(MAX_FEEDS_PER_CONN);
         let mut draining = self.draining.subscribe();
         loop {
             // (room for a frame's bytes before they are read: its sender waits for it, and the
@@ -276,51 +269,21 @@ impl LocalNode {
                     admitted.admit(13 + f.body.len() + raw).await
                 }
             };
-            if f.kind == Kind::SubscribeMany {
-                many.retain(|_, c| !c.is_closed());
-                if let Some(changes) = many.get(&f.req_id) {
-                    // (its feed reads them in order; one that ended takes none)
-                    let _ = changes.send(f).await;
-                    continue;
-                }
-                let (node, tx, id) = (self.clone(), tx.clone(), f.req_id);
-                match feeds.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        while feeding.try_join_next().is_some() {}
-                        let (changes, rx) = mpsc::channel(16);
-                        many.insert(id, changes);
-                        feeding.spawn(async move {
-                            node.many_feed(f, ident, tx, rx).await;
-                            drop(permit);
-                        });
-                    }
-                    Err(_) => {
-                        let e =
-                            format!("more than {MAX_FEEDS_PER_CONN} live feeds on a connection");
-                        let _ = tx
-                            .send(Frame::new(Kind::Error, id, Bytes::from(e)), &mut None)
-                            .await;
-                    }
-                }
+            // a change of an open feed's set goes to it; a feed's request starts one, or is refused
+            // at the connection's limit (`Feeds`, as the gateway's)
+            let Some(f) = feeds.change(f).await else {
                 continue;
-            }
-            if f.kind == Kind::Subscribe {
-                let (node, tx, id) = (self.clone(), tx.clone(), f.req_id);
-                match feeds.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        while feeding.try_join_next().is_some() {} // (those that ended)
-                        feeding.spawn(async move {
-                            node.push_loop(f, ident, tx).await;
-                            drop(permit);
-                        });
-                    }
-                    Err(_) => {
-                        let e =
-                            format!("more than {MAX_FEEDS_PER_CONN} live feeds on a connection");
-                        let e = Frame::new(Kind::Error, id, Bytes::from(e));
-                        let _ = tx.send(e, &mut None).await;
-                    }
-                }
+            };
+            if matches!(f.kind, Kind::Subscribe | Kind::SubscribeMany) {
+                let (node, out) = (self.clone(), tx.clone());
+                feeds
+                    .start(f, &tx, |f, changes| async move {
+                        match f.kind {
+                            Kind::SubscribeMany => node.many_feed(f, ident, out, changes).await,
+                            _ => node.push_loop(f, ident, out).await,
+                        }
+                    })
+                    .await;
                 continue;
             }
             let Ok(permit) = per_conn.clone().acquire_owned().await else {
@@ -345,8 +308,8 @@ impl LocalNode {
         // a drain closes the connection once what it took is answered and written: the writer
         // ends with the last sender, the requests' (its feeds end here)
         if *draining.borrow() {
-            drop((tx, many));
-            feeding.shutdown().await;
+            drop(tx);
+            feeds.shutdown().await;
             let _ = writer.await;
             // (and what the client sent since is read and let go, a second at most, its end
             // of the socket closed by now: a socket closed with bytes unread is reset, and the

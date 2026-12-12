@@ -55,9 +55,8 @@ const COMPACT: TableDefinition<&str, &[u8]> = TableDefinition::new("compact");
 /// 8: the checkpoint has what deletes doom (`Checkpoint::doomed`, the residue), and a writer
 /// log out of order its highest LSN (`LogSum::top`: what a delete of it dooms).
 /// 9: a writer log has the newest append time of its batches (`LogSum::newest`: a seek to a
-/// later time skips it); before 9 it is its segments' newest times (`rebuilt_newest`). Read,
-/// not written (`encode_stream`): a node rolled back to the release before reads every
-/// summary, and no log's time is worth that.
+/// later time skips it); before 9 it is its segments' newest times (`rebuilt_newest`). Written
+/// from 12 on (`encode_stream`).
 /// 10: the database has the tables `REMOTE` and `PACK_NAMES` (the chunks the object store
 /// holds, `tier`), whose values are of 10 on. A summary of 10 is one of 9, and none is written.
 /// 11: the database has the owned streams' copies (`owned::TABLE`, which were `owned.redb`) and
@@ -349,25 +348,11 @@ fn open_in(b: &[u8], versions: std::ops::RangeInclusive<u8>) -> Option<(u8, R<'_
     versions.contains(&v).then_some((v, R(rest)))
 }
 
-/// Written as the oldest version that says it all (4: none retired; 6: no log with a range dropped apart from the rest; 7: no log out of order with
-/// its top known): the releases before read it, so a node can be rolled back to them while
-/// its logs need nothing newer. Never 9: what it adds, a log's own newest time, is rebuilt
-/// from 8 (`rebuilt_newest`).
+/// Written as this version (`VERSION`), whatever it holds: until 1.0 a node reads the summaries
+/// of its release and the one before (4, 6, 7, 8 as that wrote them), and the release before
+/// refuses this one's database by its checkpoint already.
 pub fn encode_stream(s: &StreamSum) -> Vec<u8> {
-    let gone = s.logs.iter().any(|l| !l.gone.is_empty());
-    let top = s.logs.iter().any(|l| l.top > 0);
-    encode_stream_as(
-        s,
-        if top {
-            8
-        } else if gone {
-            7
-        } else if s.retired {
-            6
-        } else {
-            4
-        },
-    )
+    encode_stream_as(s, VERSION)
 }
 
 /// The summary as `version` wrote it (the tests' older versions; a field a version did not
@@ -872,8 +857,23 @@ impl Db {
         &self.s().db
     }
 
-    /// Carries a file of a node before version 11 into the database, once (`owned::Copies::open`,
-    /// icecore-cluster's placement): `put` writes what it held in one durable commit, then the
+    /// The list of nodes a cluster adopted, as icecore-cluster encodes it (`set_placement`).
+    pub fn placement(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let tx = self.redb().begin_read()?;
+        let got = tx.open_table(META)?.get(PLACEMENT)?;
+        Ok(got.map(|v| v.value().to_vec()))
+    }
+
+    /// Stores the list of nodes a cluster adopted, durably before it returns.
+    pub fn set_placement(&self, b: &[u8]) -> anyhow::Result<()> {
+        self.fault("placement:write").map_err(anyhow::Error::msg)?;
+        let tx = self.write()?;
+        tx.open_table(META)?.insert(PLACEMENT, b)?;
+        Ok(self.durable(tx)?)
+    }
+
+    /// Carries a file of a node before version 12 into the database, once (a compacted stream's
+    /// snapshot, `compact/<hex>.snap`): `put` writes what it held in one durable commit, then the
     /// file is removed and its directory synced (Directory entries are durable). A crash before
     /// the removal finds the file again at the next start, which writes the same again.
     pub(crate) fn carry(
@@ -893,30 +893,6 @@ impl Db {
         std::fs::File::open(dir)?.sync_all()?;
         tracing::info!("{} carried into the streams database", file.display());
         Ok(())
-    }
-
-    /// The list of nodes a cluster adopted, as icecore-cluster encodes it (`set_placement`).
-    pub fn placement(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        let tx = self.redb().begin_read()?;
-        let got = tx.open_table(META)?.get(PLACEMENT)?;
-        Ok(got.map(|v| v.value().to_vec()))
-    }
-
-    /// Stores the list of nodes a cluster adopted, durably before it returns.
-    pub fn set_placement(&self, b: &[u8]) -> anyhow::Result<()> {
-        self.fault("placement:write").map_err(anyhow::Error::msg)?;
-        let tx = self.write()?;
-        tx.open_table(META)?.insert(PLACEMENT, b)?;
-        Ok(self.durable(tx)?)
-    }
-
-    /// `set_placement` of `b`, which `file` (a `placement.json` of a node before 11) held, then
-    /// the file removed (`carry`).
-    pub fn carry_placement(&self, file: &std::path::Path, b: &[u8]) -> anyhow::Result<()> {
-        self.carry(file, |tx| {
-            tx.open_table(META)?.insert(PLACEMENT, b)?;
-            Ok(())
-        })
     }
 
     /// A compacted stream's snapshot (`node::encode_snapshot`), if one was written.
@@ -1492,12 +1468,6 @@ mod props {
         #[test]
         fn a_summary_round_trips_and_damage_is_refused(s in stream()) {
             let b = encode_stream(&s);
-            prop_assert_eq!(decode_stream(&b), Some(read_as(s.clone())));
-            for d in damaged(&b) {
-                prop_assert_eq!(decode_stream(&d), None);
-            }
-            // version 9, which no release writes yet, reads as it was written
-            let b = encode_stream_as(&s, 9);
             prop_assert_eq!(decode_stream(&b), Some(s));
             for d in damaged(&b) {
                 prop_assert_eq!(decode_stream(&d), None);
@@ -1513,40 +1483,20 @@ mod props {
             }
         }
 
-        /// Why: a node is rolled back to the release before it (docs/ARCHITECTURE.md,
-        /// "Upgrading and rolling back"), which reads summaries and checkpoints up to version
-        /// 4. What version 4 can say is written as version 4: a stream with no log retired,
-        /// and a checkpoint with nothing doomed (whose format did not change at 5, 6 or 7);
-        /// none is version 5 (a log packed, which nothing is since the packs store went), one
-        /// with retired logs is version 6, and those the releases before refuse loudly.
-        /// Likewise each version for what it can say: only a log that dropped a range below its
-        /// floor (`Log::gone`) makes a summary version 7, and a log out of order with its top
-        /// known (`LogSum::top`) version 8, as a checkpoint with something doomed is; nothing
-        /// version 9 (a log's newest time, `LogSum::newest`, is rebuilt from 8: a two-writer
-        /// rollback in features/upgrade.feature found every such stream refused). The
-        /// checkpoint is the exception: 11 always (`encode_checkpoint`).
+        /// Why: until 1.0 a node reads the summaries of its release and the one before, and the
+        /// release before refuses this one's database already (its checkpoint, 12): a summary is
+        /// written as this version whatever it holds, a log's newest time with it (no rebuild
+        /// from its segments' at the next start), and one of 4, 6, 7 or 8 as the release before
+        /// wrote it still reads (`summaries_of_version_4_still_read_and_older_or_another_is_refused`).
         #[test]
-        fn what_version_4_can_say_is_written_as_version_4(s in stream(), c in checkpoint()) {
-            let mut plain = StreamSum { retired: false, ..s.clone() };
-            plain.logs.iter_mut().for_each(|l| (l.gone, l.top) = (vec![], 0));
-            prop_assert_eq!(encode_stream(&plain), encode_stream_as(&plain, 4));
-            let gone = s.logs.iter().any(|l| !l.gone.is_empty());
-            let top = s.logs.iter().any(|l| l.top > 0);
-            let v = if top {
-                8
-            } else if gone {
-                7
-            } else if s.retired {
-                6
-            } else {
-                4
-            };
-            prop_assert_eq!(encode_stream(&s)[0], v);
-            if !gone && !top {
-                prop_assert_eq!(encode_stream(&s), encode_stream_as(&s, v));
-            }
-            // (the checkpoint alone is written as 11, whatever it says: a release before 11
-            // must refuse a database whose owned streams and placement it would not find)
+        fn a_summary_is_written_as_this_version_with_its_newest_times(s in stream(), c in checkpoint()) {
+            let mut s = s;
+            s.logs.iter_mut().for_each(|l| l.newest = l.newest.max(1));
+            let b = encode_stream(&s);
+            prop_assert_eq!(b[0], VERSION);
+            prop_assert_eq!(decode_stream(&b), Some(s.clone()));
+            // (the checkpoint is written as this version too: a release before it must refuse
+            // a database whose owned streams, placement and snapshots it would not find)
             prop_assert_eq!(encode_checkpoint(&c)[0], VERSION);
             prop_assert_eq!(decode_checkpoint(&encode_checkpoint(&c)), Some(c.clone()));
             let none = Checkpoint { doomed: vec![], residue: 0, ..c };
@@ -1745,7 +1695,7 @@ mod props {
             prop_assert_eq!(db.checkpoint().unwrap(), Some(c));
             let mut seen = vec![];
             db.each(|k, s| seen.push((k.to_string(), s))).unwrap();
-            prop_assert_eq!(seen, names.into_iter().zip(ss.into_iter().map(read_as)).collect::<Vec<_>>());
+            prop_assert_eq!(seen, names.into_iter().zip(ss).collect::<Vec<_>>());
         }
     }
 

@@ -57,6 +57,12 @@ impl ext::Ext for Fake {
     fn holds(&self, _: &str) -> bool {
         true
     }
+    fn members(&self) -> Vec<u32> {
+        vec![0]
+    }
+    fn peer_owner(self: Arc<Self>, _: u32, _: Control) -> BoxFuture<'static, Result<Frame>> {
+        Box::pin(async { bail!("no peers") })
+    }
     fn majority(&self) -> u8 {
         1
     }

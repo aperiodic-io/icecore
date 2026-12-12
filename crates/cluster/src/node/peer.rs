@@ -17,11 +17,11 @@ pub(super) struct Peer {
     pub(super) replicate: Histogram,
     /// What repair fetched from it.
     pub(super) fetched_bytes: AtomicU64,
-    /// Replicates waiting for its next `ReplicateMany` frame, and how many senders have a frame
+    /// Replicates waiting for its next `ReplicateTimed` frame, and how many senders have a frame
     /// out (`replicate_to`, at most `replicate_frames_in_flight`).
     pub(super) waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
-    /// The peer protocol its last hello answer said (`dial`; 0: none yet): from 7, replicates
-    /// carry their batches' accept times (`Kind::ReplicateTimed`).
+    /// The peer protocol its last hello answer said (`dial`; 0: none yet): from 11, an owner's
+    /// `Control::Own` with its batch goes as `Kind::Owner` (`OWNER_PROTOCOL`).
     pub(super) speaks: std::sync::atomic::AtomicU32,
 }
 
@@ -29,7 +29,7 @@ pub(super) struct Peer {
 pub(super) type Waiting = (Bytes, u64, oneshot::Sender<Result<Ack>>);
 
 impl Node {
-    /// One batch's replicate to `p`, and its ack: in the next `ReplicateMany` frame to it, with
+    /// One batch's replicate to `p`, and its ack: in the next `ReplicateTimed` frame to it, with
     /// every replicate waiting when that frame goes (crates/models/src/replicate_many.rs).
     pub(super) async fn replicate_to(
         self: &Arc<Self>,
@@ -101,36 +101,11 @@ impl Node {
                 MAX_PARTS_PER_FRAME,
             );
         }
-        // (with each batch's accept time to a peer of protocol 7, which logs it with it: the
-        // Replicate model's frame either way)
-        let _ = self.peer_client(p).await; // (what it speaks, once its link is up)
-        let (kind, body) = match p.speaks.load(Ordering::Relaxed) >= TIMED_PROTOCOL {
-            true => {
-                let parts = group.iter().map(|(b, t, _)| (b, *t));
-                (
-                    Kind::ReplicateTimed,
-                    encode_replicate_timed(self.local.cfg.id, parts),
-                )
-            }
-            false => {
-                let parts = group.iter().map(|(b, ..)| b);
-                (
-                    Kind::ReplicateMany,
-                    encode_replicate_many(self.local.cfg.id, parts),
-                )
-            }
-        };
-        let mut answer = self.peer_call(p, kind, body).await;
-        // (a peer replaced since by one of a version before 7 drops a kind it cannot read:
-        // once its link says so, the frame again without times, an earlier change's second review)
-        if answer.is_err() && kind == Kind::ReplicateTimed {
-            let _ = self.peer_client(p).await;
-            if p.speaks.load(Ordering::Relaxed) < TIMED_PROTOCOL {
-                let parts = group.iter().map(|(b, ..)| b);
-                let body = encode_replicate_many(self.local.cfg.id, parts);
-                answer = self.peer_call(p, Kind::ReplicateMany, body).await;
-            }
-        }
+        // (with each batch's accept time, which the peer logs it with: the Replicate model's
+        // frame)
+        let parts = group.iter().map(|(b, t, _)| (b, *t));
+        let body = encode_replicate_timed(self.local.cfg.id, parts);
+        let answer = self.peer_call(p, Kind::ReplicateTimed, body).await;
         // ack i is batch i's, and an answer that is not one ack each fails them all (the
         // model's `ack_per_batch`): each is then retried alone by its client
         match answer.and_then(|f| decode_acks(f.body, group.len())) {
@@ -257,7 +232,7 @@ impl Node {
         let hello = Bytes::from(serde_json::to_vec(&hello)?);
         let speaks = c.call(Kind::Hello, hello, timeout).await?;
         let speaks = peer_protocol(&speaks.body).with_context(|| format!("peer {}", p.cfg.id))?;
-        p.speaks.store(speaks, Ordering::Relaxed);
+        p.speaks.store(speaks, std::sync::atomic::Ordering::Relaxed);
         Ok(c)
     }
 
@@ -571,7 +546,7 @@ mod props {
     }
 }
 
-/// The origin's side of `Kind::ReplicateMany` (crates/models/src/replicate_many.rs), against a
+/// The origin's side of `Kind::ReplicateTimed` (crates/models/src/replicate_many.rs), against a
 /// scripted peer over TCP: its reference is that replicate i is answered by ack i of its frame.
 #[cfg(test)]
 #[cfg(feature = "enterprise")]
@@ -583,7 +558,7 @@ mod model_replicate_many {
     use std::collections::HashMap;
     use tokio::io::AsyncWriteExt;
 
-    /// How the scripted peer answers each `ReplicateMany`.
+    /// How the scripted peer answers each `ReplicateTimed`.
     #[derive(Clone, Copy, Debug)]
     enum Fault {
         None,
@@ -593,7 +568,7 @@ mod model_replicate_many {
         Close,
     }
 
-    /// The peer: it answers a hello with `protocol` (an empty body for 0), and a `ReplicateMany`, each of the first `hold` once `gate` gives it a permit, by `fault`
+    /// The peer: it answers a hello with `protocol` (an empty body for 0), and a `ReplicateTimed`, each of the first `hold` once `gate` gives it a permit, by `fault`
     /// with each batch's scripted status. It records each frame's kind and batch count.
     async fn peer(
         protocol: u32,
@@ -627,17 +602,12 @@ mod model_replicate_many {
                             let body = match f.kind {
                                 Kind::Hello if protocol == 0 => Bytes::new(),
                                 Kind::Hello => Bytes::copy_from_slice(&protocol.to_le_bytes()),
-                                // (a peer of protocol 7 is sent each batch's accept time)
-                                Kind::ReplicateMany | Kind::ReplicateTimed => {
-                                    let bs = match f.kind {
-                                        Kind::ReplicateMany => {
-                                            decode_replicate_many(f.body).unwrap().1
-                                        }
-                                        _ => (decode_replicate_timed(f.body).unwrap().1)
+                                Kind::ReplicateTimed => {
+                                    let bs: Vec<Bytes> =
+                                        (decode_replicate_timed(f.body).unwrap().1)
                                             .into_iter()
                                             .map(|(_, b)| b)
-                                            .collect(),
-                                    };
+                                            .collect();
                                     let nth = {
                                         let mut g = seen.lock();
                                         g.push((f.kind, bs.len()));
@@ -673,69 +643,9 @@ mod model_replicate_many {
         at
     }
 
-    /// Why (an earlier change's second review): a peer replaced since its link last said protocol 7 by a node
-    /// of 6 drops a `ReplicateTimed` frame, a kind it cannot read. The frame goes again without
-    /// times once its new link says 6, and every replicate in it is answered, not failed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_frame_a_peer_replaced_by_an_older_one_cannot_read_goes_again_without_times() {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            for n in 0.. {
-                let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let (mut r, mut w) = s.into_split();
-                    let mut buf = BytesMut::new();
-                    while let Ok(Some(f)) = read_frame(&mut r, &mut buf).await {
-                        let body = match f.kind {
-                            Kind::Hello => {
-                                Bytes::copy_from_slice(&(7 - (n > 0) as u32).to_le_bytes())
-                            }
-                            Kind::ReplicateMany => {
-                                let (_, bs) = decode_replicate_many(f.body).unwrap();
-                                let ack = |b: &Bytes| Ack {
-                                    status: AckStatus::Ok,
-                                    copies: 1,
-                                    nodes: 1 << 1,
-                                    crc: ack_crc(batch_ident(b)),
-                                };
-                                encode_acks(&bs.iter().map(ack).collect::<Vec<_>>())
-                            }
-                            _ => return, // (a kind it cannot read: its link goes)
-                        };
-                        let mut out = BytesMut::new();
-                        Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
-                        let _ = w.write_all(&out).await;
-                    }
-                });
-            }
-        });
-        let d = tempfile::tempdir().unwrap();
-        let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "tok".into());
-        c.peers = vec![PeerConfig {
-            id: 1,
-            domain: "b".into(),
-            addr: format!("tcp://{at}").parse().unwrap(),
-        }];
-        (c.rpc_timeout_ms, c.segment_size) = (10_000, 1 << 20);
-        let node = Node::open(c).await.unwrap();
-        let p = node.members().peers[0].clone();
-        node.peer_client(&p).await.unwrap();
-        assert_eq!(p.speaks.load(Ordering::Relaxed), 7);
-        let log = LogId {
-            stream: "s".into(),
-            writer: "w".into(),
-            epoch: 1,
-        };
-        let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
-        let a = node.replicate_to(&p, &b, 5).await.unwrap();
-        assert!(a.confirms(batch_ident(&b), 1), "{a:?}");
-        assert_eq!(p.speaks.load(Ordering::Relaxed), 6);
-    }
-
-    /// Why: a node sends a peer `ReplicateMany` only once the peer's hello answer says it
-    /// speaks it: a node of this release must say so (else every replicate goes alone), and
-    /// the frame must reach a real node's serve arm and come back with its ack.
+    /// Why: a node sends a peer frames of replicates only once the peer's hello answer says
+    /// a protocol it takes: a node of this release must say so, and the frame must reach a real
+    /// node's serve arm and come back with its ack.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_of_this_release_says_its_protocol_to_a_peer_and_takes_its_frames() {
         let dir = tempfile::tempdir().unwrap();
@@ -1197,19 +1107,26 @@ mod model_replicate_many {
         Batch::encode(&log, 0, &[(0, &vec![i as u8; size][..])]).unwrap()
     }
 
-    /// Why (an earlier change's second review): only a `ReplicateTimed` frame a peer may not read goes
-    /// again, without times. A `ReplicateMany` to a peer of protocol 6 whose link fails is
-    /// not sent again: its replicates fail, and each is retried by its client.
+    /// Why: a frame of replicates whose link fails is not sent again: its replicates fail, and
+    /// each is retried by its client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_frame_to_a_peer_before_times_is_not_sent_again() {
+    async fn a_failed_frame_is_not_sent_again() {
         let b = batch(0);
         let script = Arc::new(HashMap::from([(batch_ident(&b), AckStatus::Ok)]));
         let (gate, seen) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::default());
-        let at = peer(6, Fault::Close, script, 0, gate, Arc::clone(&seen)).await;
+        let at = peer(
+            PEER_PROTOCOL,
+            Fault::Close,
+            script,
+            0,
+            gate,
+            Arc::clone(&seen),
+        )
+        .await;
         let (node, p, _d) = node_of(at, 1).await;
         assert!(node.replicate_to(&p, &b, 0).await.is_err());
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(*seen.lock(), [(Kind::ReplicateMany, 1)]);
+        assert_eq!(*seen.lock(), [(Kind::ReplicateTimed, 1)]);
     }
 
     /// Four batches of a payload of `size` to a peer, `fit` of them to a frame.
@@ -1332,7 +1249,7 @@ mod model_replicate_many {
                     }
                 }
                 let seen = seen.lock().clone();
-                // (with their accept times: the peer says protocol 7)
+                // (with their accept times)
                 prop_assert!(seen.iter().all(|x| x.0 == Kind::ReplicateTimed), "{:?}", seen);
                 prop_assert_eq!(seen.iter().map(|x| x.1).sum::<usize>(), n);
                 prop_assert_eq!(seen.len(), 1 + (seen[0].1 < n) as usize, "{:?}", seen);

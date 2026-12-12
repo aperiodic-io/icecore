@@ -34,13 +34,40 @@ async fn takes_over(w: &mut Mesh, agent: String, stream: String) {
     w.owned.owners.insert(agent, o);
 }
 
+/// `op` on agent's owner of `stream`; once more after it claims the stream again if the node
+/// that ran its owner restarted or is down (`Error::reclaim`: nothing was stored), as an agent
+/// does.
+async fn reclaiming<T>(
+    w: &mut Mesh,
+    agent: &str,
+    stream: &str,
+    op: impl AsyncFn(&mut Owner) -> icecore_client::Result<T>,
+) -> icecore_client::Result<T> {
+    let o = w.owned.owners.get_mut(agent).expect("an owner");
+    match op(o).await {
+        Err(e) if e.reclaim() => {
+            let o = sdk(w).own(stream).await?;
+            let o = w
+                .owned
+                .owners
+                .entry(agent.into())
+                .insert_entry(o)
+                .into_mut();
+            op(o).await
+        }
+        r => r,
+    }
+}
+
 #[when(regex = r#"^agent "(\w+)" appends (\d+) events to stream "([\w/-]+)"$"#)]
 async fn appends(w: &mut Mesh, agent: String, n: u64, stream: String) {
     for _ in 0..n {
         w.owned.sent += 1;
         let p = format!("{agent}-{}", w.owned.sent).into_bytes();
-        let o = w.owned.owners.get_mut(&agent).expect("an owner");
-        let seq = o.append(&[(clock(), &p)]).await;
+        let seq = reclaiming(w, &agent, &stream, async |o| {
+            o.append(&[(clock(), &p)]).await
+        })
+        .await;
         let seq = seq.unwrap_or_else(|e| panic!("{agent} appending to {stream}: {e:#}"));
         let acked = w.owned.acked.entry(stream.clone()).or_default();
         assert_eq!(
@@ -56,8 +83,8 @@ async fn appends(w: &mut Mesh, agent: String, n: u64, stream: String) {
 async fn writes_checkpoint(w: &mut Mesh, agent: String, stream: String) {
     w.owned.sent += 1;
     let state = serde_json::json!({ "agent": agent, "step": w.owned.sent });
-    let o = w.owned.owners.get_mut(&agent).expect("an owner");
-    let seq = o.checkpoint(clock(), state.clone()).await;
+    let ckpt = async |o: &mut Owner| o.checkpoint(clock(), state.clone()).await;
+    let seq = reclaiming(w, &agent, &stream, ckpt).await;
     let seq = seq.unwrap_or_else(|e| panic!("{agent}'s checkpoint of {stream}: {e:#}"));
     let e = icecore_client::owned::ControlEvent::Checkpoint {
         state: state.clone(),
@@ -70,14 +97,14 @@ async fn writes_checkpoint(w: &mut Mesh, agent: String, stream: String) {
 
 #[when(regex = r#"^agent "(\w+)" hands stream "([\w/-]+)" off to "([\w-]+)", noting "([^"]*)"$"#)]
 async fn hands_off(w: &mut Mesh, agent: String, stream: String, to: String, note: String) {
-    let o = w.owned.owners.get_mut(&agent).expect("an owner");
+    let handoff = async |o: &mut Owner| o.handoff(clock(), &to, &note).await;
+    let seq = reclaiming(w, &agent, &stream, handoff).await;
+    let seq = seq.unwrap_or_else(|e| panic!("{agent}'s handoff of {stream}: {e:#}"));
     let e = icecore_client::owned::ControlEvent::Handoff {
-        from: o.epoch(),
+        from: w.owned.owners[&agent].epoch(),
         to: to.clone(),
         note: note.clone(),
     };
-    let seq = o.handoff(clock(), &to, &note).await;
-    let seq = seq.unwrap_or_else(|e| panic!("{agent}'s handoff of {stream}: {e:#}"));
     let acked = w.owned.acked.entry(stream).or_default();
     assert_eq!(seq, acked.len() as u64, "{agent}'s handoff past a gap");
     acked.insert(seq, e.encode());
@@ -87,9 +114,9 @@ async fn hands_off(w: &mut Mesh, agent: String, stream: String, to: String, note
     regex = r#"^agent "(\w+)" is handed stream "([\w/-]+)"'s checkpoint, and reads every acknowledged event from it on$"#
 )]
 async fn handed_checkpoint(w: &mut Mesh, agent: String, stream: String) {
-    let o = &w.owned.owners[&agent];
     let (k, state) = w.owned.ckpts[&stream].clone();
-    let got = o.read_checkpoint().await;
+    let got = reclaiming(w, &agent, &stream, async |o| o.read_checkpoint().await).await;
+    let o = &w.owned.owners[&agent];
     let got = got.unwrap_or_else(|e| panic!("{agent} reading {stream}'s checkpoint: {e:#}"));
     assert_eq!(got, Some((k, state)), "{agent}'s checkpoint of {stream}");
     let read = o.read(k, u32::MAX).await;
@@ -188,8 +215,7 @@ async fn appends_sized(w: &mut Mesh, agent: String, n: u64, kib: usize, stream: 
             })
             .collect();
         let batch: Vec<(u64, &[u8])> = events.iter().map(|p| (clock(), &p[..])).collect();
-        let o = w.owned.owners.get_mut(&agent).expect("an owner");
-        let seq = o.append(&batch).await;
+        let seq = reclaiming(w, &agent, &stream, async |o| o.append(&batch).await).await;
         let seq = seq.unwrap_or_else(|e| panic!("{agent} appending to {stream}: {e:#}"));
         let acked = w.owned.acked.entry(stream.clone()).or_default();
         assert_eq!(
@@ -224,8 +250,9 @@ async fn refused(w: &mut Mesh, agent: String, stream: String, why: String) {
     regex = r#"^agent "(\w+)" reads every acknowledged event of stream "([\w/-]+)" at its number, (\d+) of them$"#
 )]
 async fn reads(w: &mut Mesh, agent: String, stream: String, n: u64) {
+    let read = reclaiming(w, &agent, &stream, async |o| o.read(0, u32::MAX).await).await;
     let o = &w.owned.owners[&agent];
-    let got: BTreeMap<u64, Vec<u8>> = (o.read(0, u32::MAX).await.unwrap().into_iter())
+    let got: BTreeMap<u64, Vec<u8>> = (read.unwrap().into_iter())
         .map(|(s, p)| (s, p.to_vec()))
         .collect();
     let want = w.owned.acked.get(&stream).cloned().unwrap_or_default();
@@ -551,4 +578,147 @@ async fn done_with(w: &mut Mesh, agent: String, stream: String) {
         .expect("an agent that took it over");
     o.told().await;
     drop((o, stream));
+}
+
+#[when(regex = r#"^agent "(\w+)" takes stream "([\w/-]+)" over through node (\d+)$"#)]
+async fn takes_over_on(w: &mut Mesh, agent: String, stream: String, node: usize) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), icecore_client::epoch_nanos());
+    let o = Owner::takeover_on(mc, node, &stream, epoch).await;
+    let o = o.unwrap_or_else(|e| panic!("{agent} taking {stream} over: {e:#}"));
+    w.owned.owners.insert(agent, o);
+}
+
+/// A few milliseconds, then node `node` killed: while what runs beside it is mid-flight.
+async fn kill_soon(w: &Mesh, node: usize, ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    w.kill(node);
+}
+
+#[when(
+    regex = r#"^node (\d+) is killed while agent "(\w+)" appends (\d+) events to stream "([\w/-]+)", and agent "(\w+)" claims it again and sends on$"#
+)]
+async fn killed_mid_append(w: &mut Mesh, node: usize, agent: String, n: u64, stream: String) {
+    let mut o = w.owned.owners.remove(&agent).expect("an owner");
+    let mut acked = w.owned.acked.remove(&stream).unwrap_or_default();
+    let (mut killed, mut claims) = (false, 0);
+    for i in 0..n {
+        w.owned.sent += 1;
+        let p = format!("{agent}-{}", w.owned.sent).into_bytes();
+        loop {
+            let at = acked.len() as u64;
+            // (the kill lands mid-append, about halfway through)
+            let r = match !killed && i == n / 2 {
+                true => {
+                    killed = true;
+                    let events = [(clock(), &p[..])];
+                    let append = o.append(&events);
+                    tokio::join!(append, kill_soon(w, node, 1)).0
+                }
+                false => o.append(&[(clock(), &p)]).await,
+            };
+            match r {
+                Ok(seq) => {
+                    assert_eq!(seq, at, "{agent}'s event numbered past a gap");
+                    acked.insert(seq, p);
+                    break;
+                }
+                // the outcome not known (or its node gone): claim again through a node up, and
+                // read the claim's next number: past the one expected, the event is there (no
+                // one else writes the stream); else it is sent again at that number
+                Err(e) => {
+                    claims += 1;
+                    assert!(claims < 5, "{agent} claimed {stream} {claims} times: {e:#}");
+                    o = sdk(w)
+                        .own(&stream)
+                        .await
+                        .unwrap_or_else(|e| panic!("{e:#}"));
+                    if o.len() > at {
+                        assert_eq!(o.len(), at + 1, "{agent}'s claim past its event");
+                        let read = o.read(at, u32::MAX).await.unwrap();
+                        assert_eq!(read.first().map(|e| &e.1[..]), Some(&p[..]));
+                        acked.insert(at, p);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(claims > 0, "{agent} went on through node {node} killed");
+    w.owned.owners.insert(agent, o);
+    w.owned.acked.insert(stream, acked);
+}
+
+#[when(
+    regex = r#"^node (\d+) is killed while agent "(\w+)" takes stream "([\w/-]+)" over through it$"#
+)]
+async fn killed_mid_takeover(w: &mut Mesh, node: usize, agent: String, stream: String) {
+    let (mc, epoch) = (sdk(w).mesh().clone(), icecore_client::epoch_nanos());
+    let claim = Owner::takeover_on(mc, node, &stream, epoch);
+    // (whatever it came to: the next claim holds every acknowledged event)
+    let (r, _) = tokio::join!(claim, kill_soon(w, node, 5));
+    if let Ok(o) = r {
+        w.owned.owners.insert(agent, o);
+    }
+}
+
+#[cfg(feature = "agents")]
+#[when(
+    regex = r#"^node (\d+) is killed while a client forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" through it$"#
+)]
+async fn killed_mid_fork(w: &mut Mesh, node: usize, from: String, at: u64, to: String) {
+    let client = sdk(w);
+    let epoch = icecore_client::epoch_nanos();
+    let fork = icecore_client::owned::fork_on(&client, node, &from, at, &to, epoch);
+    // killed once the fork holds a third of the events it copies
+    let watch = async {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut c = client.consumer_at(&to, icecore_client::Cursor::new());
+            let mut copied = 0;
+            loop {
+                let k = c.poll(4 << 20).await.map_or(0, |e| e.len());
+                copied += k;
+                if k == 0 {
+                    break;
+                }
+            }
+            if copied as u64 >= at / 3 || Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        w.kill(node);
+    };
+    let (r, _) = tokio::join!(fork, watch);
+    assert!(
+        r.is_err(),
+        "the fork finished before node {node} was killed"
+    );
+}
+
+#[cfg(feature = "agents")]
+#[when(
+    regex = r#"^a client forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" through node (\d+)$"#
+)]
+async fn forks_on(w: &mut Mesh, from: String, at: u64, to: String, node: usize) {
+    let epoch = icecore_client::epoch_nanos();
+    let r = icecore_client::owned::fork_on(&sdk(w), node, &from, at, &to, epoch).await;
+    let (o, _) = r.unwrap_or_else(|e| panic!("the fork asked again: {e:#}"));
+    assert!(o.is_some_and(|o| o.len() == at + 1), "the fork asked again");
+}
+
+#[cfg(feature = "agents")]
+#[then(
+    regex = r#"^a reader of stream "([\w/-]+)" reads the first (\d+) events of stream "([\w/-]+)" and the fork event$"#
+)]
+async fn reads_whole_fork(w: &mut Mesh, to: String, at: usize, from: String) {
+    let a = super::owned_http::read_owned(w, &from, at).await;
+    let b = super::owned_http::read_owned(w, &to, at + 1).await;
+    assert_eq!(b.len(), at + 1, "{to}'s events");
+    assert!(b[..at] == a[..at], "{to}'s first {at} are not {from}'s");
+    let event: serde_json::Value = serde_json::from_slice(&b[at]).unwrap();
+    assert_eq!(
+        event,
+        serde_json::json!({"type": "fork", "from": from, "at": at})
+    );
 }

@@ -309,56 +309,28 @@ fn a_config_that_still_names_the_packs_store_is_refused_by_name() {
     }
 }
 
-proptest::proptest! {
-    /// Why (U5, N-1): `archive` merged into `object_store`, and a rolling upgrade restarts
-    /// nodes on the config the release before ran. For one release an `archive` section is
-    /// read as the `object_store` it now is, field for field (its `pack` dropped: the store
-    /// always packs), so the node archives what it did; the next release refuses it. Both
-    /// named at once are two stores for one: refused by name, never one of them dropped. A
-    /// Community node refuses what a cluster adds under the old name as under the new.
-    #[test]
-    fn an_archive_of_the_release_before_is_read_as_its_object_store(
-        takeover in proptest::option::of(1u64..100_000),
-        dests in proptest::collection::btree_map("[a-z0-9-]{1,8}", "[a-z]{1,6}", 0..3),
-        timeout in proptest::option::of(1u64..100_000),
-        interval in proptest::option::of(1u64..100_000),
-        live in proptest::option::of(0u8..=100),
-        pack in proptest::option::of(proptest::bool::ANY),
-        opts in proptest::collection::btree_map("[a-z_]{1,8}", "[a-z]{1,6}", 0..3),
-    ) {
-        let mut a = serde_json::json!({ "url": "file:///s", "options": opts });
-        for (k, x) in [("takeover_ms", takeover), ("timeout_ms", timeout),
-            ("interval_ms", interval), ("pack_live_percent", live.map(u64::from))] {
-            if let Some(x) = x {
-                a[k] = x.into();
-            }
+/// Why (U5): `archive` merged into `object_store` two releases ago, and the release before
+/// this one read it as its `object_store` for one release; this one refuses it by name, with
+/// or without `object_store` beside it, saying what to rename, never starts without the
+/// store the operator named (its archive would stop unseen). `null` names no store, as before.
+#[test]
+fn an_archive_section_is_refused_naming_object_store() {
+    let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/nonexistent/x",
+        "token": "t", "listen_tcp": null, "peers": []});
+    let a = serde_json::json!({ "url": "file:///s" });
+    let parse = |c: &serde_json::Value| NodeConfig::parse(&serde_json::to_vec(c).unwrap());
+    for with_store in [false, true] {
+        let mut c = v.clone();
+        c["archive"] = a.clone();
+        if with_store {
+            c["object_store"] = a.clone();
         }
-        for (name, dir) in &dests {
-            a["destinations"][name] = serde_json::json!({ "url": format!("file:///{dir}") });
-        }
-        let mut store = a.clone();
-        if let Some(p) = pack {
-            a["pack"] = p.into();
-        }
-        let v = serde_json::json!({"id": 0, "domain": "a", "data_dir": "/nonexistent/x",
-            "token": "t", "listen_tcp": null, "peers": []});
-        let (mut old, mut new, mut both) = (v.clone(), v.clone(), v);
-        old["archive"] = a.clone();
-        new["object_store"] = store.clone();
-        both["archive"] = a;
-        both["object_store"] = store.take();
-        let parse = |c: &serde_json::Value| NodeConfig::parse(&serde_json::to_vec(c).unwrap());
-        for enterprise in [false, true] {
-            let (old, new) = (parse(&old).unwrap(), parse(&new).unwrap());
-            proptest::prop_assert!(old.object_store.is_some());
-            proptest::prop_assert_eq!(&old.object_store, &new.object_store);
-            let (o, n) = (edition(&old, enterprise), edition(&new, enterprise));
-            proptest::prop_assert_eq!(o.is_ok(), enterprise || (takeover.is_none() && dests.is_empty()));
-            proptest::prop_assert_eq!(o.map_err(|e| e.to_string()), n.map_err(|e| e.to_string()));
-            let e = format!("{:#}", parse(&both).unwrap_err());
-            proptest::prop_assert!(e.contains("archive") && e.contains("object_store"), "{}", e);
-        }
+        let e = format!("{:#}", parse(&c).unwrap_err());
+        assert!(e.contains("archive") && e.contains("object_store"), "{e}");
     }
+    let mut none = v;
+    none["archive"] = serde_json::Value::Null;
+    assert!(parse(&none).unwrap().object_store.is_none());
 }
 
 /// Why: the entitlement file is read again every `reload_ms`; a config that leaves it out

@@ -62,8 +62,7 @@ struct PlacementFile {
     /// The lists the node went by since it last settled (handed off and followed every peer),
     /// before this one: a node new to an owned stream by one of them takes its earlier nodes'
     /// copies before it promises (`Node::pull_copies`; crates/models/src/owned.rs, OwnedLists
-    /// rules `gained_refuses`, `settle_pulls`). None in a record of format 2.
-    #[serde(default)]
+    /// rules `gained_refuses`, `settle_pulls`).
     since: Vec<Listed>,
 }
 
@@ -79,10 +78,11 @@ struct Listed {
     rules: Rules,
 }
 
-/// 2: the list says how it places streams (`Rules`). 3: the lists since the node last settled
-/// (`since`); a record of format 2 reads with none. 4: each of them says its version
-/// (`Listed::version`); one of format 3 reads as its config's.
+/// 3: the lists since the node last settled (`since`). 4: each of them says its version
+/// (`Listed::version`); one of format 3 (the N-1 release's) reads as its config's. 2 (no
+/// `since`) is refused by name.
 const PLACEMENT_FORMAT: u8 = 4;
+const PLACEMENT_OLDEST: u8 = 3;
 
 /// A hand-off's peer that did not answer (`Node::waits`).
 #[derive(Debug)]
@@ -297,27 +297,29 @@ fn peers_of(cfg: &NodeConfig, nodes: &[Member], have: &[Arc<Peer>]) -> Result<Ve
                 link: Default::default(),
                 connecting: Default::default(),
                 down_until: Default::default(),
+                speaks: Default::default(),
                 replicate: Histogram::new(SECONDS),
                 fetched_bytes: AtomicU64::new(0),
                 waiting: Default::default(),
-                speaks: Default::default(),
             })
         }));
     }
     Ok(peers)
 }
 
-/// A `placement.json` of a node before streams.redb 11, if it has one, refused unless its list
-/// reads (read only: checked before the node opens, carried into streams.redb once it has).
-fn placement_file(cfg: &NodeConfig) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(cfg.data_dir.join("placement.json")) {
-        Ok(b) => {
-            decode_placement(cfg, &b).context("placement.json")?;
-            Ok(Some(b))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("placement.json"),
-    }
+/// Refuses a `placement.json`: a node of a release before streams.redb 11 kept its adopted list
+/// there, which the release before this one carried into streams.redb. Started without it, the
+/// node would go by its config's list.
+fn no_placement_file(cfg: &NodeConfig) -> Result<()> {
+    let file = cfg.data_dir.join("placement.json");
+    anyhow::ensure!(
+        !file.try_exists().context("placement.json")?,
+        "{}: the list of nodes of a node before streams.redb 11, which this release does not \
+         carry: start the node once with the release before this one, which carries it into \
+         streams.redb, then with this one",
+        file.display()
+    );
+    Ok(())
 }
 
 /// A list the node adopted (`PlacementFile`), whether it has handed off every stream the list
@@ -330,9 +332,15 @@ fn decode_placement(cfg: &NodeConfig, b: &[u8]) -> Result<(Members, bool, Vec<Li
     }
     let f: Format = serde_json::from_slice(b)?;
     anyhow::ensure!(
-        (2..=PLACEMENT_FORMAT).contains(&f.format),
-        "the placement has format {}: this node reads 2 to {PLACEMENT_FORMAT}",
-        f.format
+        (PLACEMENT_OLDEST..=PLACEMENT_FORMAT).contains(&f.format),
+        "the placement has format {}: this node reads {PLACEMENT_OLDEST} to {PLACEMENT_FORMAT}{}",
+        f.format,
+        match f.format < PLACEMENT_OLDEST {
+            true =>
+                " (a release before the lists since a node settled wrote it: start the \
+                     node with a release that reads it, which writes it again, or restore it)",
+            false => "",
+        }
     );
     let f: PlacementFile = serde_json::from_slice(b)?;
     let m = Members::new(cfg, f.version, f.nodes, f.rules, &[])?;
@@ -353,17 +361,15 @@ fn placed_by(stream: &str, nodes: &[Member], rules: &Rules) -> Vec<u32> {
     )
 }
 
-/// The list the node last adopted (in streams.redb, `Db::placement`, or a placement.json not yet
-/// carried there: `icecore-node backup` opens the local node alone), else its config's (itself
+/// The list the node last adopted (in streams.redb, `Db::placement`), else its config's (itself
 /// and its peers), whether it has handed off every stream the list took from it, and the lists
-/// since it last settled.
+/// since it last settled. A placement.json is refused (`no_placement_file`: `icecore-node
+/// backup` opens the local node alone, past `Node::open`'s check).
 fn members_of(local: &LocalNode) -> Result<(Members, bool, Vec<Listed>)> {
     let cfg = &local.cfg;
+    no_placement_file(cfg)?;
     if let Some(b) = local.store.db().placement()? {
         return decode_placement(cfg, &b).context("the placement in streams.redb");
-    }
-    if let Some(b) = placement_file(cfg)? {
-        return decode_placement(cfg, &b);
     }
     let me = Member {
         id: cfg.id,
@@ -571,6 +577,9 @@ pub struct Node {
     /// The list each peer said it goes by at this node's last ask (`Node::repair_peer`), by
     /// `list_key`; a peer that did not answer is not here (`Node::config_agrees`).
     peer_lists: parking_lot::Mutex<HashMap<u32, (u64, u64)>>,
+    /// The peers of the lists since the node settled that its own list leaves out
+    /// (`Node::fan_also`), kept so each append does not dial them anew.
+    old_peers: parking_lot::Mutex<Vec<Arc<Peer>>>,
     /// It said in its log that it hears no node of its config's list (`Node::repair_pass`).
     said_alone: std::sync::atomic::AtomicBool,
     /// It heard its config's list agree since it started (`Node::config_agrees`; the model's
@@ -593,10 +602,11 @@ pub struct Node {
     repair_lock: tokio::sync::Mutex<()>,
     /// Batches this node accepted that a peer it sent them to has not confirmed, by log and
     /// first sequence: (end sequence, checksum, the peers' bits). A peer confirms by repair's
-    /// inventory of its log (`confirm`).
+    /// inventory of its log (`confirm`). By log in order: a pass re-sends from it log by log
+    /// (`resend_unconfirmed`), and a hash map's order differed from one run to the next.
     /// Limitation: an entry a batch while a peer is down (~50 bytes); a count per log if long
     /// outages at high batch rates make that matter
-    under: parking_lot::Mutex<HashMap<LogId, Unconfirmed>>,
+    under: parking_lot::Mutex<BTreeMap<LogId, Unconfirmed>>,
     /// Bytes of the batches whose copies go on after their ack (`append_timed`), at most
     /// `inflight_bytes`: with no room, an append waits for its copies before its ack.
     tail: Arc<tokio::sync::Semaphore>,
@@ -745,22 +755,22 @@ impl Node {
         for p in &cfg.peers {
             anyhow::ensure!(p.id != cfg.id, "bad peer id {}", p.id);
         }
-        let placed = placement_file(&cfg)?;
+        no_placement_file(&cfg)?;
         let local = LocalNode::open_with(cfg, rec, enterprise).await?;
         if let Some(a) = archive.as_mut() {
-            a.share(local.uploader.as_ref().and_then(|u| u.uploads.clone()));
-        }
-        if let Some(b) = placed {
-            let file = local.cfg.data_dir.join("placement.json");
-            local.store.db().carry_placement(&file, &b)?;
+            a.share(
+                local
+                    .uploader
+                    .as_ref()
+                    .and_then(|u| u.packer.uploads.clone()),
+            );
         }
         // (a node that holds nothing and adopted no list has no list it could be stale on to
         // answer by: it looked; one that restarts with what it held asks its peers first,
         // `restart_looks`. Its config's list naming streams it lacks is a joiner's window,
         // MC_move_join, closed by a read that says its list's version)
-        let fresh = local.store.db().placement()?.is_none()
-            && placement_file(&local.cfg)?.is_none()
-            && local.store.frontiers(None).is_empty();
+        let fresh =
+            local.store.db().placement()?.is_none() && local.store.frontiers(None).is_empty();
         let (members, handed_off, since) = members_of(&local)?;
         // the deletes the log still holds: their chunks in the archive, by the pass that looks
         // at everything first
@@ -790,6 +800,7 @@ impl Node {
             followed: std::sync::atomic::AtomicBool::new(handed_off),
             looked: std::sync::atomic::AtomicBool::new(fresh),
             peer_lists: Default::default(),
+            old_peers: Default::default(),
             said_alone: Default::default(),
             agreed: Default::default(),
             reasked: Default::default(),
@@ -1807,6 +1818,51 @@ impl Node {
         placed_by(stream, &m.nodes, &m.rules)
     }
 
+    /// This node takes a peer's batch of the stream: it is one of the stream's nodes by its
+    /// list, or by a list since it last settled (Placement rule `joint_fanout`: a node the
+    /// stream is leaving takes the batches of what it hands off; crates/models/src/mesh_b.rs,
+    /// `accepts`, `MC_move_fanout`). What it takes after its vouches it does not give up for
+    /// them (`recompare`). It sends none of them on: a replicate never fans out further.
+    pub(crate) fn takes(&self, stream: &str) -> bool {
+        let me = self.local.cfg.id;
+        self.holds(stream)
+            || (self.since.lock().iter())
+                .any(|l| placed_by(stream, &l.nodes, &l.rules).contains(&me))
+    }
+
+    /// The peers an append of `stream` also goes to, past `targets` (its nodes by the list):
+    /// its nodes by each list since this node settled (Placement rule `joint_fanout`), so that
+    /// `joint_ack`'s count by an earlier list is met with no wait for a settle. Bounded: they
+    /// are some of the cluster's nodes, and `place` gives no list while two nodes have not
+    /// settled, so with a node down a stream's lists since are its last two.
+    fn fan_also(&self, stream: &str, targets: &[Arc<Peer>]) -> Vec<Arc<Peer>> {
+        let since = self.since.lock().clone();
+        if since.is_empty() || stream.starts_with("__") {
+            return vec![];
+        }
+        let (m, me) = (self.members(), self.local.cfg.id);
+        let mut old = self.old_peers.lock();
+        let mut out: Vec<Arc<Peer>> = Vec::new();
+        for l in &since {
+            for id in placed_by(stream, &l.nodes, &l.rules) {
+                let seen = |p: &Arc<Peer>| p.cfg.id == id;
+                if id == me || targets.iter().any(seen) || out.iter().any(seen) {
+                    continue;
+                }
+                let have = m.peers.iter().chain(old.iter()).find(|p| seen(p)).cloned();
+                let p = have.or_else(|| {
+                    let n = l.nodes.iter().find(|n| n.id == id)?;
+                    let p = peers_of(&self.local.cfg, std::slice::from_ref(n), &[]).ok()?;
+                    let p = p.into_iter().next()?;
+                    old.push(p.clone());
+                    Some(p)
+                });
+                out.extend(p);
+            }
+        }
+        out
+    }
+
     /// This node stores the stream: it is one of the stream's nodes.
     pub(crate) fn holds(&self, stream: &str) -> bool {
         if self.members.read().all_hold {
@@ -2124,6 +2180,7 @@ impl Node {
             // (settled: the lists before it are done with, OwnedLists `Settle`)
             self.save_placement(&m, true, &[])?;
             self.since.lock().clear();
+            self.old_peers.lock().clear();
             self.handed_off.store(true, Ordering::Release);
         }
         Ok(())
@@ -2404,9 +2461,8 @@ impl Node {
                                 .context("a batch it held is gone")?;
                             // (unfenced, as repair: the node may hold a newer epoch of its
                             // writer, and this one may be acknowledged)
-                            let _ = self.peer_client(p).await; // (what it speaks)
                             let (kind, body) =
-                                replicate::replicate_one(p, self.local.cfg.id | HANDOFF, &b);
+                                replicate::replicate_one(self.local.cfg.id | HANDOFF, &b);
                             let ack = self.peer_call(p, kind, body).await;
                             let ack = Ack::decode(ack.context(PeerFailed(p.cfg.id))?.body)?;
                             let took = ack.confirms(b.ident(), p.cfg.id);
@@ -2824,7 +2880,7 @@ impl Node {
             let mut from = self.local.store.frontier(&t.log).contiguous;
             while from < t.high {
                 // (with when each was accepted, which it is logged with here: not when repair
-                // takes it, an earlier change; a peer of a version before it says none)
+                // takes it)
                 let req = Control::FetchLog {
                     log: t.log.clone(),
                     from_seq: from,
@@ -2834,11 +2890,7 @@ impl Node {
                 };
                 let f = self.peer_control(p, &req).await?;
                 let (times, all) = match f.kind {
-                    Kind::TimedBatches => {
-                        let (t, b) = decode_timed_batches(f.body)?;
-                        (Some(t), b)
-                    }
-                    Kind::Batches => (None, f.body),
+                    Kind::TimedBatches => decode_timed_batches(f.body)?,
                     k => anyhow::bail!("unexpected fetch response {k:?}"),
                 };
                 let mut body = &all[..];
@@ -2851,11 +2903,7 @@ impl Node {
                     let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
                     anyhow::ensure!(body.len() >= 4 + n, "a fetch's batches cut short");
                     let mut b = Batch::parse(all.slice_ref(&body[4..4 + n]))?;
-                    b.accept_ms = times
-                        .as_ref()
-                        .and_then(|t| t.get(i))
-                        .copied()
-                        .filter(|&t| t > 0);
+                    b.accept_ms = times.get(i).copied().filter(|&t| t > 0);
                     body = &body[4 + n..];
                     end = end.max(b.end_seq());
                     // (HoldArena: not one whose arena's start this node has trimmed)
@@ -2987,6 +3035,51 @@ impl Node {
 impl ext::Ext for Node {
     fn domain(&self) -> String {
         self.members().domain.clone()
+    }
+
+    fn members(&self) -> Vec<u32> {
+        let m = self.members();
+        let peers = m.peers.iter().map(|p| p.cfg.id);
+        std::iter::once(self.local.cfg.id).chain(peers).collect()
+    }
+
+    fn peer_owner(self: Arc<Self>, id: u32, c: Control) -> BoxFuture<'static, Result<Frame>> {
+        Box::pin(async move {
+            let m = self.members();
+            let p = (m.peers.iter().find(|p| p.cfg.id == id).cloned())
+                .with_context(|| format!("node {id} is no peer"))?;
+            // (an owner's request names its node, which it dials whatever an earlier dial
+            // said, as an SDK's owner did: a node just restarted answers it; and a peer that
+            // does not take the dial was sent nothing)
+            *p.down_until.lock() = None;
+            if let Err(e) = self.peer_client(&p).await {
+                return Err(crate::client::NotSent(e).into());
+            }
+            let (kind, body) = match c {
+                Control::Own {
+                    stream,
+                    epoch,
+                    log,
+                    batch: Some(batch),
+                    gone,
+                    acked,
+                    ckpt,
+                } if p.speaks.load(Ordering::Relaxed) >= OWNER_PROTOCOL => {
+                    let own = Control::Own {
+                        stream,
+                        epoch,
+                        log,
+                        batch: None,
+                        gone,
+                        acked,
+                        ckpt,
+                    };
+                    (Kind::Owner, encode_owner(&OwnerReq::Peer { own }, &batch))
+                }
+                c => (Kind::Control, Bytes::from(serde_json::to_vec(&c)?)),
+            };
+            self.peer_raw(&p, kind, body).await
+        })
     }
 
     fn holds(&self, stream: &str) -> bool {

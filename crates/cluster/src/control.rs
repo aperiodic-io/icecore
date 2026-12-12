@@ -85,7 +85,8 @@ pub trait Tenancy:
     /// Applies `c`, or refuses it and changes nothing; `base`: what the rest of the state
     /// takes of `MAX_STATE_BYTES`.
     fn apply(&mut self, c: &Command, base: usize) -> Result<(), &'static str>;
-    /// The lowest snapshot format that holds it (`VERSION`).
+    /// The snapshot format it is written in: 7, the release before's, unless it holds what a
+    /// newer one added (`VERSION`).
     fn format(&self) -> u8;
     /// No less than what it takes in a snapshot.
     fn bytes(&self) -> usize;
@@ -116,7 +117,7 @@ impl Tenancy for NoTenants {
         Err(NEEDS_ENTERPRISE)
     }
     fn format(&self) -> u8 {
-        2
+        7
     }
     fn bytes(&self) -> usize {
         0
@@ -233,13 +234,11 @@ impl<T: Tenancy> StateOf<T> {
 
 
 
-    /// The state as a snapshot: its version, then the state. A state is written in the
-    /// oldest format that holds it, byte for byte as that format was: with no list, audit
-    /// record or destination, as format 2 (a cluster that never used them rolls back to a
-    /// version before them, and forward from one).
+    /// The state as a snapshot: its version, then the state. Until 1.0 a node reads the
+    /// formats of its release and the one before: a state is written as format 7 (the release
+    /// before reads it, so a cluster rolls back to it) unless it holds what 8 added.
     pub fn encode(&self) -> Vec<u8> {
-        let list = if self.list.is_some() { 3 } else { 2 };
-        let mut out = vec![self.ext.format().max(list)];
+        let mut out = vec![self.ext.format()];
         serde_json::to_writer(&mut out, self).expect("a state is JSON");
         out
     }
@@ -274,7 +273,9 @@ impl<T: Tenancy> StateOf<T> {
 
     fn read_as(bytes: &[u8], newest: u8) -> Result<Self, String> {
         let (&version, body) = bytes.split_first().ok_or("no bytes")?;
-        if !(1..=newest).contains(&version) {
+        // (format 1 was never written; 2 to 7 are the release before's, the lowest that held
+        // the state)
+        if !(2..=newest).contains(&version) {
             return Err(format!(
                 "a state of format {version}, which this version does not read"
             ));

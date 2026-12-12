@@ -28,8 +28,8 @@ Feature: A client forks an owned stream through the gateway
     When agent "writer" takes stream "acme/big" over
     And agent "writer" appends 1600 events of 4 KiB to stream "acme/big"
     And client "fork" forks stream "acme/big" at 1500 to stream "acme/copy" over HTTP as tenant "acme", and the gateway is killed and restarted while it copies
-    Then a reader of stream "acme/copy" reads part of the first 1500 events of stream "acme/big" and no fork event
-    When client "fork" forks stream "acme/big" at 1500 to stream "acme/copy" over HTTP as tenant "acme"
+    Then a reader of stream "acme/copy" reads a prefix of the fork of the first 1500 events of stream "acme/big", as far as the node that copies it got
+    When client "fork" forks stream "acme/big" at 1500 to stream "acme/copy" over HTTP as tenant "acme", and claims it if the node finished it
     And client "fork" appends 1 event to stream "acme/copy" over HTTP
     Then a reader of stream "acme/copy" reads the first 1500 events of stream "acme/big", the fork event, and 1 more
 

@@ -149,7 +149,7 @@ impl Admit for Operator {
 
 /// A tenancy for the doors' tests: what each tenant used, a rate counted here (`Limiter`, as
 /// the Enterprise gateway counts one while no node answers), and quotas a test sets.
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 pub mod testing {
     use super::*;
     use icecore_node::node::Limiter;

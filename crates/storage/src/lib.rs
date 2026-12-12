@@ -32,6 +32,9 @@ pub enum Error {
     /// A file of a format newer than this build reads: a newer release wrote it.
     #[error("newer format: {0}")]
     Newer(String),
+    /// A file of a format older than this build reads: a release before it wrote it.
+    #[error("older format: {0}")]
+    Older(String),
     #[error("fatal: log refused further writes after: {0}")]
     Fatal(String),
     #[error("invalid argument: {0}")]

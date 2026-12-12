@@ -78,16 +78,17 @@ Feature: The list of a cluster's nodes changes while the cluster holds data
     Then a cursor reads every batch of stream "session-1" from every node
     And every node's metrics say it goes by list 1 and hands off no stream
 
-  # Placement rule joint_ack (MC_move_end_single_ack): while a stream's old and new nodes share
-  # fewer than its copies, an append waits for the node that takes it to settle, so that a
-  # reader going by either list finds it. Joint fan-out, which ends the wait, is to come.
-  Scenario: A stream moved entirely to new nodes takes writes again once its nodes settle, and keeps every acknowledged write
-    Given a 5-node cluster with 1 MiB segments
+  # Placement rules joint_ack (MC_move_end_single_ack) and joint_fanout (MC_move_fanout): while a
+  # stream's old and new nodes share fewer than its copies, an append goes to both, so that a
+  # reader going by either list finds it, and is acknowledged with no wait for a settle (the
+  # nodes settle here only when the scenario says).
+  Scenario: A stream moved entirely to new nodes takes writes throughout the move, and keeps every acknowledged write
+    Given a 5-node cluster with 1 MiB segments, where only a scenario's repair runs
     When the operator gives every node the list of nodes 0, 1 and 2
     And the cluster has settled
     And a writer appends 20 batches of 1000 bytes to stream "session-1" with 2 copies
     And the operator gives every node the list of nodes 3 and 4
-    And the writer appends 10 more batches, waiting while the stream's nodes settle
+    And the writer appends 10 more batches while the stream's nodes settle, each acknowledged at once
     And the cluster has settled
     Then stream "session-1" is stored on exactly 2 nodes
     And a consumer of stream "session-1" reading while the cluster settles is caught up only once it delivered every acknowledged batch

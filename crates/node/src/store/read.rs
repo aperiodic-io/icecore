@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// A stream's batches in an absorbed segment up to which a feed far behind reads its runs there
+/// (`tail_picks`); past it, the segment's index from where the feed is: a read's entries, not
+/// the whole run, under the store's lock.
+const RUN_READ: u64 = if cfg!(test) { 8 } else { 1024 };
+
 impl Store {
     /// The log's durable batch starting at `seq`; an index read error counts as absent.
     pub(super) fn durable_at(&self, g: &Inner, log: &LogId, seq: u64) -> Option<Entry> {
@@ -205,7 +210,7 @@ impl Store {
         // absorbed segments first (a subscriber far behind), from their LSN index: what the
         // store does not serve is passed over. A dormant stream's floor comes from its summary.
         let mut at = from.max(self.reader.first_lsn());
-        let n = g.cold_end.saturating_sub(at).min(1024) as usize;
+        let mut n = g.cold_end.saturating_sub(at).min(1024) as usize;
         // A feed of one stream reads the entries of its stream's own records there (each log's
         // run in the segment, by key: `seg_recs`), not every stream's: a feed woken by its
         // stream's next batch is behind every segment absorbed since, and read them all, an
@@ -216,20 +221,32 @@ impl Store {
             // past it, `a_feed_past_its_stream_s_absorbed_batches_reads_no_run_of_them`)
             Some(st) if at < g.cold_end && st.cold_last < at => Some((vec![], true)),
             Some(st) if at < g.cold_end => {
-                let mut lsns = vec![];
+                let (mut lsns, mut all) = (vec![], true);
                 for (&base, cs) in st.cold.iter() {
-                    if cs.end > at && cs.batches > 0 && lsns.len() <= n {
-                        let recs = g
-                            .seg_recs(&self.reader, st, base)
-                            .map_err(|e| e.to_string());
-                        lsns.extend(recs?.into_iter().map(|x| x.lsn).filter(|&l| l >= at));
+                    if cs.end <= at || cs.batches == 0 || lsns.len() > n {
+                        continue;
                     }
+                    // a segment it fills is read from its own index where the feed is: its
+                    // runs there were read whole each read, under this lock (one feed far
+                    // behind held the node 50-170 ms a read)
+                    if cs.batches > RUN_READ {
+                        all = false;
+                        if lsns.is_empty() {
+                            at = at.max(base);
+                            n = g.cold_end.saturating_sub(at).min(1024) as usize;
+                        }
+                        break;
+                    }
+                    let recs = g
+                        .seg_recs(&self.reader, st, base)
+                        .map_err(|e| e.to_string());
+                    lsns.extend(recs?.into_iter().map(|x| x.lsn).filter(|&l| l >= at));
                 }
                 lsns.retain(|&l| l < g.cold_end);
                 // all of them, or the first `n` (and the feed reads on from the next)
-                let all = lsns.len() <= n;
+                all &= lsns.len() <= n;
                 lsns.truncate(n);
-                Some((lsns, all))
+                (!lsns.is_empty() || all).then_some((lsns, all))
             }
             _ => None,
         };

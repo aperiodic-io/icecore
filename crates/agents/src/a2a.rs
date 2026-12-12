@@ -37,17 +37,17 @@
 //! - **Not served:** push notifications (`-32003`, and the card says so), `ListTasks` and the
 //!   extended card (`-32004`), the 0.3 methods. A request whose `A2A-Version` is not 1.0 is
 //!   `-32009`; one with none is served as 1.0.
-use crate::admit::Use;
-use crate::http::{
-    Body, Http, READ_BYTES, Refusal, Tenant, code, event_body, json as answer_json, named,
-    percent_decode, percent_encode,
-};
 use crate::mcp::{Fail, refusal};
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{ALLOW, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, Response, StatusCode};
+use icecore_gateway::admit::Use;
+use icecore_gateway::http::{
+    Body, Http, READ_BYTES, Refusal, Tenant, code, event_body, json as answer_json, named,
+    percent_decode, percent_encode,
+};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -454,7 +454,7 @@ pub struct A2a {
 }
 
 impl A2a {
-    pub fn new(cfg: &crate::Config) -> anyhow::Result<A2a> {
+    pub fn new(cfg: &icecore_gateway::Config) -> anyhow::Result<A2a> {
         let public_url = public_url(cfg.public_url.as_deref())?;
         Ok(A2a {
             public_url,
@@ -463,17 +463,19 @@ impl A2a {
     }
 }
 
-impl crate::http::Adapter for A2a {
+impl icecore_gateway::http::Adapter for A2a {
     fn take(
         &self,
         door: &Arc<Http>,
         req: Request<Incoming>,
-    ) -> Result<crate::http::Answer, Request<Incoming>> {
+    ) -> Result<icecore_gateway::http::Answer, Request<Incoming>> {
         let Some((agent, card)) = route(req.uri().path()) else {
             return Err(req);
         };
         let door = door.clone();
-        Ok(Box::pin(async move { door.a2a(agent, card, req).await }))
+        Ok(Box::pin(async move {
+            crate::AgentDoor(door).a2a(agent, card, req).await
+        }))
     }
 }
 
@@ -541,7 +543,7 @@ fn refused_fail(id: &Value, why: Refused) -> Fail {
 
 /// 403, as the door's refusal: the key's scope does not take it.
 fn forbidden(id: &Value, why: String) -> Fail {
-    let body = crate::http::refusal_body(StatusCode::FORBIDDEN, &why);
+    let body = icecore_gateway::http::refusal_body(StatusCode::FORBIDDEN, &why);
     door_fail(id, Refusal(StatusCode::FORBIDDEN, body))
 }
 
@@ -642,24 +644,24 @@ impl Follow {
     }
 }
 
-impl Http {
+impl crate::AgentDoor {
     /// `/a2a/<agent>` and its card (the module's header): the tenant's token, the method, the
     /// body and its version, then the request, stepped (`step`) and served on the tenant's
     /// behalf.
     pub(crate) async fn a2a(
-        self: &Arc<Self>,
+        &self,
         agent: String,
         card: bool,
         req: Request<Incoming>,
     ) -> Result<Response<Body>, Refusal> {
         let tenant = self.tenant(&req).await?;
         // (a task is an owned stream; one under `<tenant>/agents/` is raw and owned by no one)
-        if crate::http::raw_stream(&task_stream(&agent, "")) {
+        if icecore_gateway::http::raw_stream(&task_stream(&agent, "")) {
             let why = format!(
                 "{agent}: an A2A agent's tasks are owned streams, and one under <tenant>/agents/ \
                  is raw and owned by no one: name the agent elsewhere, as <tenant>/a2a/<name>"
             );
-            return crate::http::refuse(StatusCode::BAD_REQUEST, why);
+            return icecore_gateway::http::refuse(StatusCode::BAD_REQUEST, why);
         }
         let allowed = if card { Method::GET } else { Method::POST };
         if *req.method() != allowed {
@@ -672,7 +674,10 @@ impl Http {
         }
         if card {
             if !tenant.cfg.writes(&task_stream(&agent, "")) {
-                return crate::http::refuse(StatusCode::FORBIDDEN, format!("forbidden: {agent}"));
+                return icecore_gateway::http::refuse(
+                    StatusCode::FORBIDDEN,
+                    format!("forbidden: {agent}"),
+                );
             }
             // (the gateway's public URL; else the Host, a host and a port alone, with the
             // scheme the door listens with: a gateway behind a proxy that ends TLS is given
@@ -686,7 +691,7 @@ impl Http {
                     });
                     let Some(host) = host else {
                         let why = "a card names its Host: a host and a port alone";
-                        return crate::http::refuse(StatusCode::BAD_REQUEST, why);
+                        return icecore_gateway::http::refuse(StatusCode::BAD_REQUEST, why);
                     };
                     let scheme = if self.tls.is_some() { "https" } else { "http" };
                     format!("{scheme}://{host}")
@@ -964,7 +969,7 @@ impl Http {
     /// A stream to request `id`'s client of task `stream` (`Follow`), from the task as it
     /// stands, in a place among the tenant's tails and the door's.
     async fn a2a_follow(
-        self: &Arc<Self>,
+        &self,
         tenant: &Arc<Tenant>,
         stream: String,
         id: &Value,
@@ -976,7 +981,7 @@ impl Http {
         let task = task.ok_or_else(|| not_found(id))?;
         let first = frame(id, &json!({ "task": trimmed(&task, history) }));
         Ok(Follow {
-            door: self.clone(),
+            door: self.0.clone(),
             tenant: tenant.clone(),
             stream,
             id: id.clone(),
@@ -992,7 +997,7 @@ impl Http {
     /// A blocking `SendMessage`'s wait: task `stream` once it ends or asks for input, or as
     /// it stands after `MAX_WAIT`.
     async fn a2a_wait(
-        self: &Arc<Self>,
+        &self,
         tenant: &Arc<Tenant>,
         stream: String,
         id: &Value,
@@ -1345,7 +1350,7 @@ mod props {
         assert_eq!(route("/a2a/__x"), None);
         assert_eq!(route("/a2a/a%zz"), None);
         assert_eq!(route("/mcp"), None);
-        let room = crate::http::MAX_NAME - "/tasks/".len() - 32;
+        let room = icecore_gateway::http::MAX_NAME - "/tasks/".len() - 32;
         assert!(route(&format!("/a2a/{}", "a".repeat(room))).is_some());
         assert_eq!(route(&format!("/a2a/{}", "a".repeat(room + 1))), None);
     }
@@ -1693,7 +1698,8 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    use crate::http::model::{ask_with, door, door_to, one_node};
+    use crate::{door, door_to};
+    use icecore_gateway::testkit::{ask_with, one_node};
     use icecore_node::node::LocalNode as Node;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2251,14 +2257,14 @@ mod model {
         let (http, at) = door_to(node.cfg.listen_tcp.unwrap(), |_| {}).await;
         let id = task_id("r1");
         ok(at, "SendMessage", send(msg("r1", "go"))).await;
-        let tenant = crate::http::model::tenant_of(&http, 0);
+        let tenant = icecore_gateway::testkit::tenant_of(&http, 0);
         let stream = task_stream("acme/echo", &id);
-        let mut f = http
+        let mut f = crate::AgentDoor(http.clone())
             .a2a_follow(&tenant, stream, &json!(9), None)
             .await
             .unwrap();
         assert!(f.next().await.unwrap().contains(SUBMITTED));
-        f.tenant = crate::http::model::revoked(&http, 0);
+        f.tenant = icecore_gateway::testkit::revoked(&http, 0);
         ok(at, UPDATE, status(&id, WORKING)).await;
         let ten = Duration::from_secs(10);
         let said = tokio::time::timeout(ten, f.next()).await;
@@ -2274,7 +2280,7 @@ mod model {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_whose_nodes_go_ends_with_its_error() {
         let (_at, node, _dir) = door(|_| {}).await;
-        let (via, relay) = crate::http::model::relay(node.cfg.listen_tcp.unwrap()).await;
+        let (via, relay) = icecore_gateway::testkit::relay(node.cfg.listen_tcp.unwrap()).await;
         let (_door, at) = door_to(via, |d| d.keep_alive = Duration::from_millis(100)).await;
         let id = task_id("n1");
         ok(at, "SendMessage", send(msg("n1", "go"))).await;
@@ -2342,12 +2348,13 @@ mod model {
         ok(at, "SendMessage", send(msg("w1", "go"))).await;
         let stream = task_stream("acme/echo", &id);
         let (ta, tb) = (
-            crate::http::model::tenant_of(&a, 0),
-            crate::http::model::tenant_of(&b, 0),
+            icecore_gateway::testkit::tenant_of(&a, 0),
+            icecore_gateway::testkit::tenant_of(&b, 0),
         );
         let mut tries = 0;
         let one = json!(1);
-        let lost = a.a2a_write(&ta, &stream, true, &one, |t| {
+        let door = crate::AgentDoor(a.clone());
+        let lost = door.a2a_write(&ta, &stream, true, &one, |t| {
             tries += 1;
             // (another gateway claims the task between this try's read and its append)
             let claim = b.claim_as(&tb, &stream);

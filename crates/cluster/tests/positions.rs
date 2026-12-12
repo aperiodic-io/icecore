@@ -76,8 +76,8 @@ fn commit_batch(id: u32, seq: u64, time_us: u64, c: &[(&str, u64)]) -> bytes::By
         writer: format!("node-{id}"),
         epoch: 1,
     };
-    let entries: Vec<(&str, u64, u64)> = c.iter().map(|&(w, s)| (w, 1, s)).collect();
-    let payload = serde_json::to_vec(&entries).unwrap();
+    let entries: Vec<(String, u64, u64)> = c.iter().map(|&(w, s)| (w.into(), 1, s)).collect();
+    let payload = icecore_node::node::encode_position(0, &entries);
     Batch::encode_keyed(&log, seq, &[(time_us, b"archiver\0raw.trades.x", &payload)]).unwrap()
 }
 

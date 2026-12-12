@@ -2,12 +2,16 @@
 
 use super::*;
 
+/// The bytes a node's fork copies in one append (`icecore_node::owner`'s): the room a fork
+/// holds at the door while it runs.
+const FORK_BATCH_BYTES: usize = 256 << 10;
+
 impl Http {
     /// Takes `stream` over at a new epoch, as its owner on the client's behalf, and holds the
     /// owner for the client's appends (`owned_append`), within the tenant's scope, quotas and
     /// rate (`CLAIM_BYTES` of it) and its share of the door's owners (`Owners`): the epoch and
     /// the next sequence number.
-    pub(crate) async fn claim_as(
+    pub async fn claim_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -103,7 +107,7 @@ impl Http {
 
     /// The epoch of this door's owner of `stream`, if it holds one: a claim's that has not
     /// failed (`crate::a2a`'s writes go on as it).
-    pub(crate) fn held_epoch(&self, stream: &str) -> Option<u64> {
+    pub fn held_epoch(&self, stream: &str) -> Option<u64> {
         self.owners.lock().epoch_of(stream)
     }
 
@@ -131,7 +135,7 @@ impl Http {
     /// events, and takes none again: holding the body's while it waited for an event's, two
     /// posts each waited for the other's, `MC_door_room_extra_after`), and metered as its
     /// append. Where it was stored.
-    pub(crate) async fn owned_as(
+    pub async fn owned_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -248,7 +252,7 @@ impl Http {
     /// `{"whole": true}` if B already is this fork, whose owner keeps it (claim it to write).
     /// 409: `not_owned` (a plain A), `beyond_end` (beside `len`, how far A's nodes hold it),
     /// `conflict` (B is a fork of A at another point), `exists` (B is no fork of A).
-    pub(crate) async fn fork_as(
+    pub async fn fork_as(
         &self,
         tenant: &Tenant,
         from: &str,
@@ -263,20 +267,12 @@ impl Http {
             &format!("{from} to {to}"),
         )?;
         self.admit(tenant, &to, CLAIM_BYTES).await?;
-        // each batch the copy appends: admitted, given room, and metered as an append
-        let to_ = &to;
-        let charge = |bytes: u64, events: u64| async move {
-            let refused = icecore_client::Error::new;
-            self.admit(tenant, to_, bytes).await.map_err(refused)?;
-            let room = self.room(bytes as usize).await.map_err(refused)?;
-            tenant.meter(Use::AppendedEvents, events);
-            tenant.meter(Use::AppendedBytes, bytes);
-            tenant.meter(Use::AppendedWireBytes, bytes);
-            Ok(room)
-        };
+        // (the door's room for requests, a batch of the copy's while the node copies: 503 while
+        // other requests hold it all, as an append)
+        let _room = self.room(FORK_BATCH_BYTES).await?;
         // the clock the door's claims are taken at (`Client::own`): a fork is above one before it
         let epoch = icecore_client::epoch_nanos();
-        let fork = icecore_client::owned::fork(&self.client, from, at, &to, epoch, charge);
+        let fork = icecore_client::owned::fork(&self.client, from, at, &to, epoch);
         let Ok(forked) = tokio::time::timeout(self.fork_timeout, fork).await else {
             return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -309,6 +305,15 @@ impl Http {
                 None => owner_refusal(&e),
             }
         })?;
+        // what it copied metered as an append (the node copies it, after the claim's admission)
+        // Limitation: metered after, not admitted batch by batch; admit each batch at the node if
+        // forks must keep to a tenant's rate
+        let (owner, bytes) = owner;
+        if let Some(o) = &owner {
+            tenant.meter(Use::AppendedEvents, o.len());
+            tenant.meter(Use::AppendedBytes, bytes);
+            tenant.meter(Use::AppendedWireBytes, bytes);
+        }
         match owner {
             Some(owner) => self.hold_claim(tenant, &to, owner),
             None => Ok(serde_json::json!({ "whole": true })),
@@ -342,7 +347,7 @@ impl Http {
     /// owner took it over and appended, each event at its number, up to what is acknowledged;
     /// no superseded owner's), and the sequence number the next event takes; and the bytes
     /// of the events given, metered as the tenant's read.
-    pub(crate) async fn owned_read(
+    pub async fn owned_read(
         &self,
         stream: &str,
         epoch: u64,

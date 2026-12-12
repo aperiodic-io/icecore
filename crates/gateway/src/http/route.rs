@@ -68,7 +68,7 @@ pub fn percent_encode(s: &str) -> String {
 
 /// A name a stream may have here: 1 to `MAX_NAME` bytes, no control character (NUL, `\r`,
 /// `\n`, ...) and no `..` segment among them, and not one of the nodes' own.
-pub(crate) fn named(stream: String) -> Option<String> {
+pub fn named(stream: String) -> Option<String> {
     let ok = !stream.is_empty()
         && stream.len() <= MAX_NAME
         && !stream.contains(|c: char| c.is_ascii_control())
@@ -148,7 +148,7 @@ pub fn cursor_token(cursor: &Cursor, stream: &str) -> String {
 /// id as its dedup id. Its mode is its name's, so no append can change how it is read: this
 /// door writes it raw and reads it as stored, and an encoded append or a dedup id elsewhere
 /// is refused (the design notes).
-pub(crate) fn raw_stream(stream: &str) -> bool {
+pub fn raw_stream(stream: &str) -> bool {
     let mut parts = stream.splitn(3, '/');
     parts.next();
     parts.next() == Some("agents") && parts.next().is_some_and(|rest| !rest.is_empty())

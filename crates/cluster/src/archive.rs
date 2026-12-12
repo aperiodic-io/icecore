@@ -80,9 +80,9 @@ pub(crate) use icecore_node::tier::Gate;
 use icecore_node::tier::lost;
 pub use icecore_node::tier::{Destination, ObjectStoreConfig, Stats};
 use icecore_node::tier::MAX_OBJECT;
+pub(crate) use icecore_node::tier::Pack;
 #[cfg(test)]
 pub(crate) use icecore_node::tier::{Faults, MAX_PACK, gate};
-pub(crate) use icecore_node::tier::{Hooks, Pack};
 use icecore_node::tier::{Packer, Packs, passed};
 
 /// The default destination's name.
@@ -179,42 +179,6 @@ pub struct Restored {
     pub held: u64,
 }
 
-/// A call to the store, given up at the deadline (and a test's faults).
-#[cfg_attr(not(test), allow(unused_variables))]
-async fn call<T>(
-    deadline: Duration,
-    f: impl Future<Output = object_store::Result<T>>,
-    faults: &Hooks,
-) -> object_store::Result<T> {
-    #[cfg(test)]
-    if faults.lock().down {
-        return Err(lost());
-    }
-    // (a test's latency comes before the deadline starts: it makes a pass take at least so
-    // long, and never a call fail because a loaded machine ran the call late)
-    #[cfg(test)]
-    let latency = {
-        let mut f = faults.lock();
-        // (a lag passes on the look's clock alone: nothing waits)
-        if let Some(lag) = f.lag {
-            f.skew += lag;
-        }
-        f.latency
-    };
-    #[cfg(test)]
-    if let Some(latency) = latency {
-        tokio::time::sleep(latency).await;
-    }
-    // (a test's store is a local directory: a call there outlasts its deadline only on a
-    // stalled machine, as CI an earlier change's runner froze for minutes. A test's calls are never given
-    // up: an answer lost is a fault's (`Faults`), never the clock's, and a hang is a test
-    // that does not end. The look's arithmetic keeps the configured deadline (`Dest::within`,
-    // the room a pass leaves its listing))
-    #[cfg(test)]
-    let deadline = deadline.max(Duration::MAX);
-    obj::bounded(&obj::BACKGROUND, deadline, f).await
-}
-
 /// What a listing shows: the packs, a tenant's part of the control plane's state, the
 /// heartbeats.
 #[derive(Default)]
@@ -236,9 +200,8 @@ struct Listing {
 /// One destination: its store, and this node's pass over the streams that go to it.
 pub struct Dest {
     pub name: String,
-    store: Arc<dyn ObjectStore>,
-    prefix: Path,
-    deadline: Duration,
+    /// Its store's packs (icecore-node's one pack path, the node alone's too).
+    pub packer: Arc<Packer>,
     pass: tokio::sync::Mutex<Pass>,
     /// Streams deleted since this destination's pass looked at them, each with when its
     /// oldest delete not yet looked at was made (ms): `icecore_deleted_oldest_seconds`.
@@ -246,18 +209,6 @@ pub struct Dest {
     /// Logs with a batch replaced, each from the lowest sequence replaced: their chunks
     /// from there are put again here.
     again: parking_lot::Mutex<BTreeMap<LogId, u64>>,
-    /// The packs this node named so far.
-    named: AtomicU64,
-    /// `ObjectStoreConfig::pack_live_percent`.
-    live_percent: u64,
-    /// `ObjectStoreConfig::compact_grace_ms`.
-    grace: Duration,
-    /// `ObjectStoreConfig::split_stream_bytes`.
-    split: u64,
-    /// The node's upload limit (`Archive::share`).
-    uploads: Option<Arc<obj::Uploads>>,
-    pub stats: Stats,
-    pub(crate) faults: Hooks,
     /// The last look's fresh nodes, and whether this node waits (Handover): what the export
     /// goes by between passes (`Dest::first`, `Node::export_route`).
     look: parking_lot::Mutex<(BTreeSet<u32>, bool, Option<std::time::Instant>)>,
@@ -411,81 +362,17 @@ impl Ids {
     }
 }
 
-/// A destination's store and deadline, owned: the look at everything's listing runs as a task
-/// of its own (`Dest::list_all`), through `Bucket::list_objects` as every listing does.
-struct Lister {
-    store: Arc<dyn ObjectStore>,
-    deadline: Duration,
-    faults: Hooks,
-}
-
-impl Bucket for Lister {
-    fn store(&self) -> &Arc<dyn ObjectStore> {
-        &self.store
-    }
-
-    async fn call<T: Send>(
-        &self,
-        _: &str,
-        f: impl Future<Output = object_store::Result<T>> + Send,
-    ) -> object_store::Result<T> {
-        call(self.deadline, f, &self.faults).await
-    }
-}
-
 impl Bucket for Dest {
     fn store(&self) -> &Arc<dyn ObjectStore> {
-        &self.store
+        &self.packer.store
     }
 
-    #[cfg_attr(not(test), allow(unused_variables))]
-    async fn call<T: Send>(
+    fn call<T: Send>(
         &self,
         what: &str,
         f: impl Future<Output = object_store::Result<T>> + Send,
-    ) -> object_store::Result<T> {
-        #[cfg(test)]
-        if what == "DELETE" && self.faults.lock().refuse_deletes {
-            return Err(lost());
-        }
-        call(self.deadline, f, &self.faults).await
-    }
-
-    fn uploads(&self) -> Option<&obj::Uploads> {
-        self.uploads.as_deref()
-    }
-}
-
-impl Packer for Dest {
-    fn prefix(&self) -> &Path {
-        &self.prefix
-    }
-    fn named(&self) -> &AtomicU64 {
-        &self.named
-    }
-    fn faults(&self) -> &Hooks {
-        &self.faults
-    }
-    fn stats(&self) -> &Stats {
-        &self.stats
-    }
-    fn live_percent(&self) -> u64 {
-        self.live_percent
-    }
-    fn dest(&self) -> &str {
-        match &*self.name {
-            DEFAULT => "",
-            name => name,
-        }
-    }
-    fn grace(&self) -> Duration {
-        self.grace
-    }
-    fn split_bytes(&self) -> u64 {
-        self.split
-    }
-    fn may_write(&self, until: Option<std::time::Instant>) -> Result<()> {
-        self.within(until)
+    ) -> impl Future<Output = object_store::Result<T>> + Send {
+        self.packer.call(what, f)
     }
 }
 
@@ -497,75 +384,62 @@ fn up(node: &Node) -> &Uploader {
 
 impl Dest {
     fn open(name: &str, d: &Destination, cfg: &ObjectStoreConfig) -> Result<Dest> {
-        let (store, prefix) = icecore_node::obj::open_store(&d.url, &d.options)?;
+        let store = icecore_node::obj::open_store(&d.url, &d.options)?;
+        let dest = if name == DEFAULT { "" } else { name };
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut packer = Packer::new(store, dest, cfg);
+        // (a test's calls are never given up: an answer lost is a fault's (`Faults`), never
+        // the clock's, and a hang is a test that does not end; CI an earlier change's runner froze for
+        // minutes. The look's arithmetic keeps the configured deadline (`Packer::may_write`))
+        #[cfg(test)]
+        {
+            packer.patient = true;
+        }
         Ok(Dest {
             name: name.to_string(),
-            store,
-            prefix,
-            deadline: Duration::from_millis(cfg.timeout_ms),
+            packer: Arc::new(packer),
             pass: Default::default(),
             deleted: Default::default(),
             again: Default::default(),
-            named: AtomicU64::new(0),
-            live_percent: cfg.pack_live_percent as u64,
-            grace: Duration::from_millis(cfg.compact_grace_ms),
-            split: cfg.split_stream_bytes,
-            uploads: None,
-            stats: Stats::default(),
-            faults: Default::default(),
             look: Default::default(),
         })
     }
 
     /// The scope an object is under: a tenant's id, or `_`.
     fn scope_of(&self, path: &Path) -> Option<String> {
-        let mut parts = path.prefix_match(&self.prefix).into_iter().flatten();
+        let mut parts = path.prefix_match(&self.packer.prefix).into_iter().flatten();
         parts.next().map(|t| t.as_ref().to_string())
     }
 
     fn beat_path(&self, node: u32) -> Path {
-        (self.prefix.clone().join("_").join("nodes")).join(node.to_string().as_str())
+        (self.packer.prefix.clone().join("_").join("nodes")).join(node.to_string().as_str())
     }
 
     /// A tenant's part of the state, or under "" the cluster's (the deleted tenants' ids).
     fn state_path(&self, tenant: &str) -> Path {
         match tenant {
-            "" => self.prefix.clone().join("_").join("control"),
-            id => self.prefix.clone().join(id).join("tenant"),
+            "" => self.packer.prefix.clone().join("_").join("control"),
+            id => self.packer.prefix.clone().join(id).join("tenant"),
         }
-    }
-
-    /// Now, by the clock a look is held by (a test's lag moves it on: `Faults::lag`).
-    fn now(&self) -> std::time::Instant {
-        let now = crate::clock::now();
-        #[cfg(test)]
-        let now = now + self.faults.lock().skew;
-        now
     }
 
     /// The whole destination listed, page by page, by a task of its own: a listing takes
     /// as long as the destination is large, and passes go on beating and archiving what
     /// they know of meanwhile (`Dest::pass`).
     fn list_all(&self) -> tokio::task::JoinHandle<object_store::Result<Vec<ObjectMeta>>> {
-        let (store, prefix, deadline) = (self.store.clone(), self.prefix.clone(), self.deadline);
-        let faults = self.faults.clone();
+        let packer = self.packer.clone();
         tokio::spawn(async move {
             #[cfg(test)]
-            if faults.lock().sweep_down {
+            if packer.faults.lock().sweep_down {
                 return Err(lost());
             }
             #[cfg(test)]
-            let held = faults.lock().held.clone();
+            let held = packer.faults.lock().held.clone();
             #[cfg(test)]
             if let Some(held) = held {
                 held.notified().await;
             }
-            let lister = Lister {
-                store,
-                deadline,
-                faults,
-            };
-            lister.list_objects(&prefix).await
+            packer.list_objects(&packer.prefix).await
         })
     }
 
@@ -595,12 +469,16 @@ impl Dest {
     fn parse(&self, all: Vec<ObjectMeta>) -> Result<Listing> {
         let mut out = Listing::default();
         for m in all {
-            let parts = m.location.prefix_match(&self.prefix).into_iter().flatten();
+            let parts = m
+                .location
+                .prefix_match(&self.packer.prefix)
+                .into_iter()
+                .flatten();
             let parts: Vec<String> = parts.map(|p| p.as_ref().to_string()).collect();
             let parts: Vec<&str> = parts.iter().map(|p| &**p).collect();
             let at = m.last_modified.timestamp_millis();
             #[cfg(test)]
-            let at = at + self.faults.lock().ahead.as_millis() as i64;
+            let at = at + self.packer.faults.lock().ahead.as_millis() as i64;
             match &parts[..] {
                 ["_", "nodes", node] if node.parse::<u32>().is_ok() => {
                     out.beats.insert(node.parse()?, at);
@@ -648,11 +526,11 @@ impl Dest {
             return Ok(());
         }
         for scope in p.away.clone() {
-            let dir = self.prefix.clone().join(scope.as_str()).join("pack");
+            let dir = self.packer.prefix.clone().join(scope.as_str()).join("pack");
             let listing = self.parse(self.list_objects(&dir).await?)?;
             let mut view = Packs::default();
             for (path, size) in listing.packs {
-                if let Some(index) = passed(self.read_index(&path, size).await, true)? {
+                if let Some(index) = passed(self.packer.read_index(&path, size).await, true)? {
                     view.add(path, size, index);
                 }
             }
@@ -686,19 +564,20 @@ impl Dest {
             .collect();
         let scopes: BTreeSet<&str> = p.tier.iter().map(|l| scope(&l.stream)).collect();
         for scope in scopes {
-            let dir = self.prefix.clone().join(scope).join("pack");
+            let dir = self.packer.prefix.clone().join(scope).join("pack");
             let listing = self.parse(self.list_objects(&dir).await?)?;
             let mut view = Packs::default();
             for (path, size) in listing.packs {
                 // (one named: what it holds is taken, but it is found)
-                if names.contains(&icecore_node::tier::pack_key(self.dest(), &path)) {
+                if names.contains(&icecore_node::tier::pack_key(&self.packer.dest, &path)) {
                     view.add(path, size, (vec![], false));
-                } else if let Some(index) = passed(self.read_index(&path, size).await, true)? {
+                } else if let Some(index) = passed(self.packer.read_index(&path, size).await, true)?
+                {
                     view.add(path, size, index);
                 }
             }
             up(node)
-                .take(self, &node.local, &view, |l| p.tier.contains(l))
+                .take(&self.packer, &node.local, &view, |l| p.tier.contains(l))
                 .await?;
         }
         let behind = |l: &LogId| -> Result<bool> {
@@ -729,9 +608,9 @@ impl Dest {
         ids: Vec<usize>,
         whole: bool,
     ) -> Result<()> {
-        let moved = Packer::compact(self, me, view, ids, whole, p.until).await?;
+        let moved = self.packer.compact(me, view, ids, whole, p.until).await?;
         up(node)
-            .moved(self, node.local.store.db(), view, moved)
+            .moved(&self.packer, node.local.store.db(), view, moved)
             .await?;
         p.doomed.append(&mut view.doomed);
         reap_doomed(&mut self.owner(node, p)).await
@@ -742,12 +621,12 @@ impl Dest {
     /// what it knew of the store (Lapse, Yield).
     async fn beat(&self, node: u32, takeover_ms: i64, p: &mut Pass) -> Result<()> {
         // (the look holds from before its heartbeat is put: the store's time of it is later)
-        let began = self.now();
+        let began = self.packer.now();
         let path = self.beat_path(node);
         (self.put_now(&path, node.to_string().into(), PutMode::Overwrite)).await?;
         #[cfg(test)]
-        gate(&self.faults, "beat").await;
-        let dir = self.prefix.clone().join("_").join("nodes");
+        gate(&self.packer.faults, "beat").await;
+        let dir = self.packer.prefix.clone().join("_").join("nodes");
         let beats = self.list(&dir).await?.beats;
         let mine = *beats
             .get(&node)
@@ -759,13 +638,13 @@ impl Dest {
         // Lapse: this node's own heartbeat was stale meanwhile, and another went on
         let lapsed = (p.seen.get(&node)).is_some_and(|was| mine - was > takeover_ms);
         #[cfg(test)]
-        let lapsed = std::mem::take(&mut self.faults.lock().away) || lapsed;
+        let lapsed = std::mem::take(&mut self.packer.faults.lock().away) || lapsed;
         // Yield: a node that was not fresh has put a heartbeat since: it may have been
         // the archiver of a stream of this node's in between, fresh now or not
         let came = |(n, at): (&u32, &i64)| !p.fresh.contains(n) && p.seen.get(n) != Some(at);
         if lapsed || beats.iter().any(came) || fresh != p.fresh {
             if !p.seen.is_empty() {
-                self.stats.takeovers.fetch_add(1, Relaxed);
+                self.packer.stats.takeovers.fetch_add(1, Relaxed);
             }
             (p.control, p.swept) = Default::default();
             // (and a listing begun before is not this look's: every wait for a Handover
@@ -798,20 +677,8 @@ impl Dest {
     #[cfg(feature = "export")]
     pub(crate) fn first(&self, me: u32, list: &[u32]) -> bool {
         let look = self.look.lock();
-        let holds = look.2.is_some() && self.within(look.2).is_ok();
+        let holds = look.2.is_some() && self.packer.may_write(look.2).is_ok();
         holds && !look.1 && list.iter().find(|n| look.0.contains(n)) == Some(&me)
-    }
-
-    /// Deadline: a call that puts or removes is made only if it ends, its deadline
-    /// whole, before the look stops holding (None: a test's call, outside a pass).
-    fn within(&self, until: Option<std::time::Instant>) -> Result<()> {
-        let ends = self.now() + self.deadline;
-        ensure!(
-            until.is_none_or(|until| ends < until),
-            "the pass outlived its look (three quarters of the takeover bound after its \
-             heartbeat, less a call's deadline): it goes on at the next"
-        );
-        Ok(())
     }
 
     /// Where `REMOTE`'s chunks of `log` end, the first and the last, as this destination's:
@@ -822,7 +689,7 @@ impl Dest {
         let ends = db.remote_ends(log).map_err(anyhow::Error::msg)?;
         let dest = |pack: u32| -> Result<bool> {
             let name = db.pack_name(pack).map_err(anyhow::Error::msg)?;
-            Ok(pack_of(&name.unwrap_or_default()).0 == self.dest())
+            Ok(pack_of(&name.unwrap_or_default()).0 == self.packer.dest)
         };
         let Some((_, last)) = ends else {
             return Ok(None);
@@ -837,7 +704,9 @@ impl Dest {
                 rows.push((log.clone(), to, None));
             }
         }
-        up(node).commit(db, self.dest(), vec![], rows, None).await?;
+        up(node)
+            .commit(db, &self.packer.dest, vec![], rows, None)
+            .await?;
         db.remote_ends(log).map_err(anyhow::Error::msg)
     }
 
@@ -871,7 +740,7 @@ impl Dest {
                 let (dest, path) = pack_of(&name);
                 let file = path.filename().unwrap_or_default();
                 let put = file.split('-').next().and_then(|t| t.parse::<i64>().ok());
-                if dest != self.dest() || put.is_none_or(|t| t < since) {
+                if dest != self.packer.dest || put.is_none_or(|t| t < since) {
                     continue;
                 }
                 let (from, len) = (r.from, r.len);
@@ -879,7 +748,7 @@ impl Dest {
             }
         }
         for (log, name, path, off) in chunks {
-            let read = self.get_packed(&log, &name, &path, off).await;
+            let read = self.packer.get_packed(&log, &name, &path, off).await;
             let Some(chunk) = passed(read, true)? else {
                 continue;
             };
@@ -889,7 +758,7 @@ impl Dest {
                 for (i, k) in b.keys().enumerate() {
                     if let Some(k) = k {
                         let copy = copy_of(&log, b.id.first_seq + i as u64);
-                        ids.other(k, copy, came, d, &self.stats.ids_dropped);
+                        ids.other(k, copy, came, d, &self.packer.stats.ids_dropped);
                     }
                 }
             }
@@ -954,11 +823,15 @@ impl Dest {
         {
             p.listing = Some((p.epoch, self.list_all()));
         }
-        let room = p.until.map(|u| u.saturating_duration_since(self.now()));
-        let room = room.unwrap_or_default().saturating_sub(self.deadline * 2);
+        let room = p
+            .until
+            .map(|u| u.saturating_duration_since(self.packer.now()));
+        let room = room
+            .unwrap_or_default()
+            .saturating_sub(self.packer.deadline * 2);
         // (a test's listing that is held outlives any room the look leaves)
         #[cfg(test)]
-        let room = match self.faults.lock().held.is_some() {
+        let room = match self.packer.faults.lock().held.is_some() {
             true => Duration::ZERO,
             false => room,
         };
@@ -1010,7 +883,7 @@ impl Dest {
                     // names now, whose tomb `archive_log` puts only while they are there)
                     for (to, r) in db.remote_rows(&log).map_err(anyhow::Error::msg)? {
                         let name = db.pack_name(r.pack).map_err(anyhow::Error::msg)?;
-                        if pack_of(name.as_deref().unwrap_or_default()).0 == self.dest() {
+                        if pack_of(name.as_deref().unwrap_or_default()).0 == self.packer.dest {
                             nowhere.push((log.clone(), to, None));
                         }
                     }
@@ -1020,7 +893,7 @@ impl Dest {
             }
         }
         up(node)
-            .commit(db, self.dest(), vec![], nowhere, None)
+            .commit(db, &self.packer.dest, vec![], nowhere, None)
             .await?;
         let tier = |l: &&LogId| here(&l.stream) && node.local.tier_class(&l.stream);
         p.tier.extend(
@@ -1089,7 +962,7 @@ impl Dest {
         for (_, r) in db.remote_rows(log).map_err(anyhow::Error::msg)? {
             let name = db.pack_name(r.pack).map_err(anyhow::Error::msg)?;
             let (dest, path) = pack_of(name.as_deref().unwrap_or_default());
-            if dest == self.dest() && Self::compacts(node.local.cfg.id, p, owner_of(&path)) {
+            if dest == self.packer.dest && Self::compacts(node.local.cfg.id, p, owner_of(&path)) {
                 return Ok(true);
             }
         }
@@ -1111,7 +984,7 @@ impl Dest {
         mut listing: Listing,
     ) -> Result<()> {
         for path in &listing.short {
-            self.within(p.until)?;
+            self.packer.may_write(p.until)?;
             self.delete_object(path).await?;
         }
         // (by the first node that is fresh, and only of tenants the node's copy knows: an
@@ -1122,9 +995,9 @@ impl Dest {
         let mut packs = vec![];
         for (path, size) in std::mem::take(&mut listing.packs) {
             if first && self.scope_of(&path).is_some_and(|t| node.is_deleted(&t)) {
-                self.within(p.until)?;
+                self.packer.may_write(p.until)?;
                 self.delete_object(&path).await?;
-                self.stats.compacted.fetch_add(1, Relaxed);
+                self.packer.stats.compacted.fetch_add(1, Relaxed);
             } else {
                 packs.push((path, size));
             }
@@ -1132,7 +1005,7 @@ impl Dest {
         // (a tenant whose record names this destination again: its chunks here are its)
         for (tenant, path) in listing.moved.iter().filter(|_| first) {
             if node.archive_dest(&format!("{tenant}/")).as_deref() == Some(&*self.name) {
-                self.within(p.until)?;
+                self.packer.may_write(p.until)?;
                 self.delete_object(path).await?;
             }
         }
@@ -1146,7 +1019,7 @@ impl Dest {
             .collect();
         // (each pack's index: what the store holds of the logs in it, and their marks; a pack
         // whose index does not read names nothing, and its logs' chunks are put again)
-        let mut view = up(node).view(self, &node.local, packs).await?;
+        let mut view = up(node).view(&self.packer, &node.local, packs).await?;
         let fresh = &p.fresh;
         p.away = (view.all.iter().flatten())
             .filter(|pack| pack.owner.is_none_or(|o| !fresh.contains(&o)))
@@ -1157,9 +1030,12 @@ impl Dest {
             mine(&l.stream)
                 || (here(&l.stream) && node.local.tier_class(&l.stream) && node.holds(&l.stream))
         };
-        up(node).take(self, &node.local, &view, keep).await?;
+        up(node)
+            .take(&self.packer, &node.local, &view, keep)
+            .await?;
         // (how much of the packs' bytes is live: what compaction leaves, `pack_live_percent`)
-        self.stats
+        self.packer
+            .stats
             .live_permille
             .store(live_permille(me, &view), Relaxed);
         let ids = (0..view.all.len())
@@ -1180,7 +1056,7 @@ impl Dest {
         todo.extend(held.filter(|l| mine(&l.stream)));
         todo.extend(logs);
         p.swept = Some(crate::clock::now());
-        self.stats.sweeps.fetch_add(1, Relaxed);
+        self.packer.stats.sweeps.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -1201,13 +1077,18 @@ impl Dest {
                 Some(home) => home.pass.lock().await.control.contains_key(&tenant),
             };
             // (one that is not removed now, for any reason, is kept for the next pass)
-            if !(there && failed.is_ok() && self.within(until).is_ok()) {
+            if !(there && failed.is_ok() && self.packer.may_write(until).is_ok()) {
                 kept.push((tenant, path));
                 continue;
             }
             // (and its chunks here are said not to be its archive any more: a restore of
             // this store alone, by url, does not take them)
-            let moved = self.prefix.clone().join(tenant.as_str()).join("moved");
+            let moved = self
+                .packer
+                .prefix
+                .clone()
+                .join(tenant.as_str())
+                .join("moved");
             let mark = async {
                 let named = Bytes::from(dest.clone().unwrap_or_default());
                 self.put_now(&moved, named, PutMode::Overwrite).await?;
@@ -1258,7 +1139,7 @@ impl Dest {
                 continue;
             }
             let path = self.state_path(&tenant);
-            self.within(p.until)?;
+            self.packer.may_write(p.until)?;
             (self.put_now(&path, object.clone().into(), PutMode::Overwrite)).await?;
             p.control.insert(tenant, object);
         }
@@ -1267,7 +1148,7 @@ impl Dest {
 
     /// A chunk of a restore, from its pack.
     async fn read_src(&self, log: &LogId, c: &(Name, Src)) -> Result<Chunk> {
-        self.get_packed(log, &c.0, &c.1.at.0, c.1.at.1).await
+        self.packer.get_packed(log, &c.0, &c.1.at.0, c.1.at.1).await
     }
 
     /// One writer log of a restore (`Archive::restore`).
@@ -1419,9 +1300,8 @@ impl Dest {
 }
 
 impl Owner for Own<'_> {
-    type Packer = Dest;
-    fn packer(&self) -> &Dest {
-        self.d
+    fn packer(&self) -> &Packer {
+        &self.d.packer
     }
     fn until(&self) -> Option<Instant> {
         self.p.until
@@ -1470,7 +1350,7 @@ impl Owner for Own<'_> {
         let Some((d, ids)) = self.dedup.zip(self.p.ids.get_mut(&log.stream)) else {
             return Ok(b.bytes);
         };
-        let stats = &self.d.stats;
+        let stats = &self.d.packer.stats;
         let first = b.id.first_seq;
         let copy = |i: usize| copy_of(log, first + i as u64);
         let drop: Vec<bool> = (b.keys().enumerate())
@@ -1590,7 +1470,8 @@ impl Archive {
     /// uploader and export share.
     pub fn share(&mut self, uploads: Option<Arc<obj::Uploads>>) {
         for d in self.dests.values_mut() {
-            d.uploads = uploads.clone();
+            let p = Arc::get_mut(&mut d.packer).expect("shared at open, before any pass");
+            p.uploads = uploads.clone();
         }
     }
 
@@ -1656,7 +1537,7 @@ impl Archive {
         let passes = self.dests.values().map(|d| async {
             let passed = d.pass(node, self.takeover_ms, &work).await;
             if passed.is_err() {
-                d.stats.failures.fetch_add(1, Relaxed);
+                d.packer.stats.failures.fetch_add(1, Relaxed);
             }
             self.dirty.settle(passed.iter().flatten(), &noted);
             let named = |e: anyhow::Error| e.context(format!("destination {:?}", d.name));
@@ -1680,7 +1561,7 @@ impl Archive {
         }
         for d in self.dests.values() {
             if let Err(e) = d.remove_stale(node, self).await {
-                d.stats.failures.fetch_add(1, Relaxed);
+                d.packer.stats.failures.fetch_add(1, Relaxed);
                 first = first.or(Some(e.context(format!("destination {:?}", d.name))));
             }
         }
@@ -1708,7 +1589,7 @@ impl Archive {
         for (name, of) in series {
             out.push_str(&format!("# TYPE icecore_archive_{name}_total counter\n"));
             for d in self.dests.values() {
-                let (dest, v) = (&d.name, of(&d.stats).load(Relaxed));
+                let (dest, v) = (&d.name, of(&d.packer.stats).load(Relaxed));
                 let sample = format!("icecore_archive_{name}_total{{destination=\"{dest}\"}} {v}\n");
                 out.push_str(&sample);
             }
@@ -1734,7 +1615,7 @@ impl Archive {
         }
         out.push_str("# TYPE icecore_archive_pack_live_ratio gauge\n");
         for d in self.dests.values() {
-            let ratio = d.stats.live_permille.load(Relaxed) as f64 / 1000.0;
+            let ratio = d.packer.stats.live_permille.load(Relaxed) as f64 / 1000.0;
             let dest = &d.name;
             out.push_str(&format!(
                 "icecore_archive_pack_live_ratio{{destination=\"{dest}\"}} {ratio}\n"
@@ -1744,7 +1625,7 @@ impl Archive {
             .local
             .uploader
             .as_ref()
-            .and_then(|u| u.uploads.as_ref())
+            .and_then(|u| u.packer.uploads.as_ref())
         {
             u.metrics(out);
         }
@@ -1812,8 +1693,8 @@ impl Archive {
         };
         for d in self.dests.values() {
             let dir = match tenant {
-                Some(t) => d.prefix.clone().join(t),
-                None => d.prefix.clone(),
+                Some(t) => d.packer.prefix.clone().join(t),
+                None => d.packer.prefix.clone(),
             };
             let listing = d.list(&dir).await?;
             // (a name the archive did not write is not passed over: it may be a chunk
@@ -1833,7 +1714,7 @@ impl Archive {
             // icecore-models `archive_pack` `gone_filter`, `era_wins`)
             let mut views: BTreeMap<LogId, (Stored, Vec<(Name, Src)>)> = BTreeMap::new();
             for (i, (path, size)) in listing.packs.iter().enumerate() {
-                let Some(index) = passed(d.read_index(path, *size).await, lossy)? else {
+                let Some(index) = passed(d.packer.read_index(path, *size).await, lossy)? else {
                     out.unread
                         .push(format!("{path}: a pack whose index does not read"));
                     continue;
@@ -1919,7 +1800,7 @@ mod model {
         // Settle: a pass in flight (held after its heartbeat) ends before the heartbeat goes
         let d0 = &node.archive.as_ref().unwrap().dests[DEFAULT];
         let gate = Gate::default();
-        d0.faults.lock().gates.insert("beat", gate.clone());
+        d0.packer.faults.lock().gates.insert("beat", gate.clone());
         let passing = tokio::spawn({
             let node = node.clone();
             async move { node.archive_pass().await }
@@ -1948,7 +1829,7 @@ mod model {
         let look = d1.look.lock().clone();
         let left = look
             .2
-            .map(|u| u.saturating_duration_since(d1.now() + d1.deadline));
+            .map(|u| u.saturating_duration_since(d1.packer.now() + d1.packer.deadline));
         assert!(
             d1.first(1, &[0, 1]),
             "node 1 took over at its next look: fresh {:?}, waits {}, holds {left:?} more",
@@ -1974,7 +1855,7 @@ mod model {
         let node = Node::open(c).await.unwrap();
         let _ = node.archive_pass().await;
         let archive = node.archive.as_ref().unwrap();
-        archive.dests[DEFAULT].faults.lock().refuse_deletes = true;
+        archive.dests[DEFAULT].packer.faults.lock().refuse_deletes = true;
         assert!(archive.leave(0).await.is_err(), "the store refused");
         let drained = tokio::time::timeout(Duration::from_secs(10), node.drain()).await;
         assert!(matches!(drained, Ok(Ok(()))), "{drained:?}");
@@ -1991,7 +1872,13 @@ mod model {
             tokio::time::sleep(Duration::from_secs(600)).await;
             Ok(7)
         };
-        let answer = call(Duration::from_millis(50), late, &Hooks::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = Destination {
+            url: format!("file://{}", dir.path().display()),
+            options: Default::default(),
+        };
+        let dest = Dest::open(DEFAULT, &d, &timed(50)).unwrap();
+        let answer = dest.call("GET", late).await;
         assert_eq!(answer.ok(), Some(7));
     }
 
@@ -2031,7 +1918,7 @@ mod model {
         for (size, read) in [(largest, true), (largest + 1, false)] {
             let file = std::fs::File::create(dir.path().join("x")).unwrap();
             file.set_len(size).unwrap();
-            let got = dest.get(&dest.prefix.clone().join("x")).await;
+            let got = dest.get(&dest.packer.prefix.clone().join("x")).await;
             assert_eq!(got.is_ok(), read, "{size}");
             if read {
                 assert_eq!(got.unwrap().unwrap().len() as u64, size);
@@ -2051,7 +1938,7 @@ mod model {
             options: Default::default(),
         };
         let mut dest = Dest::open(DEFAULT, &d, &timed(100)).unwrap();
-        dest.uploads = obj::Uploads::new(Some(2_000), 0);
+        Arc::get_mut(&mut dest.packer).unwrap().uploads = obj::Uploads::new(Some(2_000), 0);
         let log = LogId {
             stream: "s".into(),
             writer: "w".into(),
@@ -2069,8 +1956,16 @@ mod model {
         let items = [(log, item)];
         let until = Some(crate::clock::now() + Duration::from_millis(500));
         // (the first goes at once, and leaves a second of the limit's to pay)
-        dest.put_pack(1, "_", (&items, false), until).await.unwrap();
-        assert!(dest.put_pack(1, "_", (&items, false), until).await.is_err());
+        dest.packer
+            .put_pack(1, "_", (&items, false), until)
+            .await
+            .unwrap();
+        assert!(
+            dest.packer
+                .put_pack(1, "_", (&items, false), until)
+                .await
+                .is_err()
+        );
         let packs = std::fs::read_dir(dir.path().join("_/pack"))
             .unwrap()
             .count();
@@ -2090,9 +1985,9 @@ mod model {
         let dest = Dest::open(DEFAULT, &d, &timed(60_000)).unwrap();
         let now = crate::clock::now();
         let minute = Duration::from_secs(60);
-        assert!(dest.within(None).is_ok());
-        assert!(dest.within(Some(now + minute / 2)).is_err());
-        assert!(dest.within(Some(now + minute * 3)).is_ok());
+        assert!(dest.packer.may_write(None).is_ok());
+        assert!(dest.packer.may_write(Some(now + minute / 2)).is_err());
+        assert!(dest.packer.may_write(Some(now + minute * 3)).is_ok());
     }
 
     /// Why: compaction judges from what the packs it knows hold (`Packs::view`): a pack removed
@@ -2162,7 +2057,11 @@ mod model {
         let (gone, kept) = (log("gone"), log("kept"));
         // node 7 put the pack, and is gone; this node (0) looked at it
         let pack = vec![(gone.clone(), item(&gone)), (kept.clone(), item(&kept))];
-        let (path, _) = dest.put_pack(7, "_", (&pack, false), None).await.unwrap();
+        let (path, _) = dest
+            .packer
+            .put_pack(7, "_", (&pack, false), None)
+            .await
+            .unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut c = icecore_node::test_util::single(0, "a", data.path().into(), "t".into());
         let o = serde_json::json!({ "url": d.url, "compact_grace_ms": 0 });
@@ -2174,11 +2073,14 @@ mod model {
         };
         // then another node puts the log's tomb
         let (tomb, _) = dest
+            .packer
             .put_pack(1, "_", (&[(gone.clone(), Item::Tomb)], false), None)
             .await
             .unwrap();
         let listed = || async {
-            let all = dest.list_objects(&dest.prefix.clone().join("_")).await;
+            let all = dest
+                .list_objects(&dest.packer.prefix.clone().join("_"))
+                .await;
             all.unwrap()
                 .into_iter()
                 .map(|m| m.location)
@@ -2248,6 +2150,7 @@ mod model {
             (7, vec![item(&z)]),
         ] {
             let (path, bytes) = dest
+                .packer
                 .put_pack(node, "_", (&items, false), None)
                 .await
                 .unwrap();
@@ -2256,11 +2159,14 @@ mod model {
         }
         // (node 0's own: node 7 is fresh)
         let ids = (0..3).collect();
-        Packer::compact(&dest, 0, &mut view, ids, true, None)
+        dest.packer
+            .compact(0, &mut view, ids, true, None)
             .await
             .unwrap();
-        dest.reap(&mut view, None).await.unwrap();
-        let left: Vec<Path> = (dest.list_objects(&dest.prefix.clone().join("_")).await)
+        dest.packer.reap(&mut view, None).await.unwrap();
+        let left: Vec<Path> = (dest
+            .list_objects(&dest.packer.prefix.clone().join("_"))
+            .await)
             .unwrap()
             .into_iter()
             .map(|m| m.location)

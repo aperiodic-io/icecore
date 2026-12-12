@@ -16,7 +16,7 @@ No account, no cluster and no config: one command runs a node and its door, in o
 docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/aperiodic-io/icecore dev
 ```
 
-(From a checkout: `cargo run --release -p icecore-gateway -- dev`.) It prints what the rest of
+(From a checkout: `cargo run --release -p icecore-gateway-community -- dev`.) It prints what the rest of
 this page reads, and the viewer's link:
 
 ```text
@@ -133,7 +133,7 @@ curl -sSf -N "$ICECORE_URL/v1/streams/acme/hello/tail" -H "Authorization: Bearer
 
 ## The `icecore` command
 
-`cargo build -p icecore-gateway` builds it (`target/debug/icecore`: put `target/debug` on your `PATH`,
+`cargo build -p icecore-cli` builds it (`target/debug/icecore`: put `target/debug` on your `PATH`,
 or call it by that path). It reads `ICECORE_URL` and
 `ICECORE_KEY` (and `ICECORE_CA`, a PEM file, if the service's certificate is under a CA of
 your own), and prints the service's JSON.

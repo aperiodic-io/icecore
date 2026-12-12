@@ -6,9 +6,9 @@ use super::*;
 use icecore_wire::cursor::{FOLDED, join_positions};
 use proptest::prelude::*;
 
-/// One commit's record: its generation (`None`: format 0, a node or a client before rule A),
-/// its cursor of writer "w" (epoch, seq), and its order's epoch, seq and time.
-type Rec = (Option<u64>, Vec<(u64, u64)>, u64, u64, u64);
+/// One commit's record: its generation, its cursor of writer "w" (epoch, seq), and its
+/// order's epoch, seq and time.
+type Rec = (u64, Vec<(u64, u64)>, u64, u64, u64);
 
 fn cursor(r: &Rec) -> Vec<(String, u64, u64)> {
     r.1.iter().map(|&(e, s)| ("w".to_string(), e, s)).collect()
@@ -20,17 +20,14 @@ fn batch(r: &Rec) -> Batch {
         writer: "n".into(),
         epoch: r.2,
     };
-    let payload = match r.0 {
-        Some(g) => encode_position(g, &cursor(r)),
-        None => serde_json::to_vec(&cursor(r)).unwrap(),
-    };
+    let payload = encode_position(r.0, &cursor(r));
     let b = Batch::encode_keyed_v2(&log, r.3, &[(r.4, b"g\0s", &payload)]).unwrap();
     Batch::parse(b).unwrap()
 }
 
 fn rec() -> impl Strategy<Value = Rec> {
     let c = prop::collection::btree_map(0u64..3, prop_oneof![0u64..9, Just(FOLDED)], 0..3);
-    (prop::option::of(0u64..2), c, 1u64..3, 0u64..3, 0u64..3)
+    (0u64..2, c, 1u64..3, 0u64..3, 0u64..3)
         .prop_map(|(g, c, e, s, t)| (g, c.into_iter().collect(), e, s, t))
 }
 
@@ -58,7 +55,7 @@ proptest! {
         }
         let (kept_order, _, kept) = m.get(&b"g\0s"[..]).unwrap();
         let want = (recs.iter())
-            .map(|r| (r.0.unwrap_or(0), cursor(r)))
+            .map(|r| (r.0, cursor(r)))
             .reduce(join_positions)
             .unwrap();
         prop_assert_eq!(decode_position(kept).unwrap(), want);
@@ -66,16 +63,19 @@ proptest! {
         prop_assert_eq!(kept_order.clone(), newest);
     }
 
-    /// Why: a record of format 0 (a node or a client before rule A) reads as generation 0,
-    /// and format 1 round-trips; any other format is refused, not read as a position.
+    /// Why: until 1.0 a node reads the position format of this release and the one before
+    /// (both 1, since an earlier change); a record of format 0 (a bare cursor: a node or a client before
+    /// rule A) is refused, naming its format, never read as generation 0 beside rule A's
+    /// records; and so is any other format.
     #[test]
-    fn a_position_of_either_format_reads_and_another_is_refused(
+    fn a_position_of_format_1_reads_and_format_0_or_another_is_refused_naming_it(
         g in any::<u64>(), seqs in prop::collection::vec(0u64..1 << 40, 0..4),
     ) {
         let entries: Vec<(String, u64, u64)> =
             seqs.iter().enumerate().map(|(i, s)| (format!("w{i}"), 1, *s)).collect();
         let old = serde_json::to_vec(&entries).unwrap();
-        prop_assert_eq!(decode_position(&old).unwrap(), (0, entries.clone()));
+        let e = decode_position(&old).unwrap_err().to_string();
+        prop_assert!(e.contains("format 0"), "{}", e);
         let new = encode_position(g, &entries);
         prop_assert_eq!(decode_position(&new).unwrap(), (g, entries));
         let other = serde_json::json!({"v": 2, "generation": g, "cursor": []});
@@ -88,7 +88,7 @@ proptest! {
 /// first, and with none that reads it answers none, never one it made up.
 #[test]
 fn a_record_that_does_not_read_is_left_out_of_the_join() {
-    let good: Rec = (Some(1), vec![(0, 4)], 1, 0, 0);
+    let good: Rec = (1, vec![(0, 4)], 1, 0, 0);
     let other =
         serde_json::to_vec(&serde_json::json!({"v": 2, "generation": 9, "cursor": []})).unwrap();
     let bad = |seq: u64| {

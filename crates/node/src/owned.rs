@@ -14,7 +14,7 @@
 //! the bytes go when their segments do.
 
 use crate::summary::Db;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
 
@@ -23,6 +23,9 @@ use std::path::Path;
 /// (`Copy::ckpt`); a record of version 2 or 1 reads with none. 4: where the log is gone below
 /// (`Copy::gone`); a record of an older version reads with none (0).
 const VERSION: u8 = 4;
+/// The oldest version read: 3 (no gone point), the N-1 release's. 1 (no mark) and 2 (no
+/// checkpoint) are refused by name (`decode_named`).
+const OLDEST: u8 = 3;
 /// The copies, a table of `streams.redb` (`summary::VERSION` 11; before, of `owned.redb`, under
 /// the same name).
 pub(crate) const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned");
@@ -259,29 +262,26 @@ impl Copy {
         v
     }
 
-    /// A record `encode` wrote (or version 3 did, with no gone point, version 2, with no
-    /// checkpoint either, or version 1, with no mark either), or None: another version,
+    /// A record `encode` wrote (or version 3 did, with no gone point), or None: another version,
     /// damaged, not a log (`log`'s order, an epoch above the fence), a checkpoint at or past
     /// the mark, or a gone point `go` would refuse (past the last run's start and the mark,
     /// or u64::MAX: the node would say it held numbers no node had).
     pub fn decode(b: &[u8]) -> Option<Copy> {
         let (body, sum) = b.split_last_chunk::<4>()?;
         let (&version, rest) = body.split_first()?;
-        if !(1..=VERSION).contains(&version) || crc(body) != u32::from_le_bytes(*sum) {
+        if !(OLDEST..=VERSION).contains(&version) || crc(body) != u32::from_le_bytes(*sum) {
             return None;
         }
         let (fence, mut rest) = rest.split_first_chunk::<8>()?;
-        let mut field = |since: u8| match version >= since {
-            false => Some(0),
-            true => {
-                let (a, r) = rest.split_first_chunk::<8>()?;
-                rest = r;
-                Some(u64::from_le_bytes(*a))
-            }
+        let mut next = || {
+            let (a, r) = rest.split_first_chunk::<8>()?;
+            rest = r;
+            Some(u64::from_le_bytes(*a))
         };
-        let acked = field(2)?;
-        let ckpt = field(3)?.checked_sub(1);
-        let gone = field(4)?;
+        let acked = next()?;
+        let ckpt = next()?.checked_sub(1);
+        // (version 3: no gone point)
+        let gone = if version == VERSION { next()? } else { 0 };
         let (n, mut rest) = rest.split_first_chunk::<4>()?;
         let n = u32::from_le_bytes(*n) as usize;
         if rest.len() != n.checked_mul(16)? {
@@ -335,34 +335,18 @@ pub struct Copies {
 }
 
 impl Copies {
-    /// The copies in `db`, the node's streams database, with those of `<dir>/owned.redb` (a
-    /// node before `summary::VERSION` 11) carried into it first, once (`Db::carry`). A file
-    /// that does not read is refused, and kept: a node without it would hold no fence.
+    /// The copies in `db`, the node's streams database. An `owned.redb` in `dir` (the copies
+    /// of a node before `summary::VERSION` 11, which the release before this one carried into
+    /// it) is refused, and kept: a node without it would hold no fence.
     pub fn open(db: &Db, dir: &Path) -> Result<Copies> {
         let file = dir.join("owned.redb");
         if file.try_exists()? {
-            let refused = || {
-                format!(
-                    "{}: the owned streams of a node before streams.redb 11, which this node \
-                     carries into streams.redb and cannot read",
-                    file.display()
-                )
-            };
-            let old = redb::Database::open(&file).with_context(refused)?;
-            let tx = old.begin_read().with_context(refused)?;
-            db.carry(&file, |w| {
-                let mut to = w.open_table(TABLE)?;
-                // (a file whose table was never committed holds nothing)
-                let from = match tx.open_table(TABLE) {
-                    Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
-                    t => t.with_context(refused)?,
-                };
-                for r in from.iter().with_context(refused)? {
-                    let (k, v) = r.with_context(refused)?;
-                    to.insert(k.value(), v.value())?;
-                }
-                Ok(())
-            })?;
+            bail!(
+                "{}: the owned streams of a node before streams.redb 11, which this release does \
+                 not carry: start the node once with the release before this one, which carries \
+                 it into streams.redb, then with this one",
+                file.display()
+            );
         }
         Ok(Copies {
             db: db.share(),
@@ -518,7 +502,19 @@ fn read(stream: &str, v: Option<redb::AccessGuard<'_, &[u8]>>) -> Result<Copy> {
     let Some(v) = v else {
         return Ok(Copy::default());
     };
-    Copy::decode(v.value()).with_context(|| {
+    decode_named(stream, v.value())
+}
+
+/// `Copy::decode` of `stream`'s record, or an error that says why it does not read.
+fn decode_named(stream: &str, b: &[u8]) -> Result<Copy> {
+    if let Some(&v) = b.first().filter(|&&v| (1..OLDEST).contains(&v)) {
+        bail!(
+            "owned stream {stream:?}: its copy's record is of version {v}, which this node does \
+             not read (it reads versions {OLDEST} and {VERSION}): a release before the owned \
+             copy's version 3 wrote it; start the node with a release that reads it, or restore it"
+        );
+    }
+    Copy::decode(b).with_context(|| {
         format!("owned stream {stream:?}: its copy's record is damaged or of an unknown version")
     })
 }
@@ -595,55 +591,34 @@ mod props_owned {
     }
 
     proptest! {
-        /// Why: a node upgraded over copies version 1 wrote must keep their fences and runs
-        /// (Formats are versioned: old data reads); it has no mark of them, so readers read
-        /// nothing of the stream until its owner says (lower is safe). A version 1 record reads
-        /// as its copy with mark 0, and damage to it is refused.
+        /// Why: a record of version 1 (no mark) or 2 (no checkpoint) is of a release before
+        /// the N-1 one (version 3's): this node reads 3 and 4 only, and refuses one of 1 or 2
+        /// naming its version and what to do (Formats are versioned: old data is refused
+        /// loudly, never read as empty). A version 3 record that names a checkpoint at or past
+        /// its mark is not one `encode` wrote (model rule `ckpt_acked`), and is refused.
         #[test]
-        fn a_version_1_record_reads_with_no_mark(c in copy(), at in any::<prop::sample::Index>(), bit in 0u8..8) {
-            let c = Copy { acked: 0, ckpt: None, gone: 0, ..c };
-            let mut v = vec![1];
-            v.extend_from_slice(&c.fence.to_le_bytes());
-            v.extend_from_slice(&(c.log.len() as u32).to_le_bytes());
-            for (e, s) in &c.log {
-                v.extend_from_slice(&e.to_le_bytes());
-                v.extend_from_slice(&s.to_le_bytes());
+        fn a_record_of_version_1_or_2_is_refused_naming_its_version(c in copy()) {
+            for version in [1u8, 2] {
+                let mut v = vec![version];
+                v.extend_from_slice(&c.fence.to_le_bytes());
+                if version == 2 {
+                    v.extend_from_slice(&c.acked.to_le_bytes());
+                }
+                v.extend_from_slice(&(c.log.len() as u32).to_le_bytes());
+                for (e, s) in &c.log {
+                    v.extend_from_slice(&e.to_le_bytes());
+                    v.extend_from_slice(&s.to_le_bytes());
+                }
+                let sum = crc(&v);
+                v.extend_from_slice(&sum.to_le_bytes());
+                prop_assert_eq!(Copy::decode(&v), None);
+                let why = format!("{:#}", decode_named("s", &v).unwrap_err());
+                prop_assert!(why.contains(&format!("version {version}")), "{}", why);
+                prop_assert!(why.contains("reads versions 3 and 4"), "{}", why);
+                prop_assert!(why.contains("a release before"), "{}", why);
             }
-            let sum = crc(&v);
-            v.extend_from_slice(&sum.to_le_bytes());
-            prop_assert_eq!(Copy::decode(&v), Some(c));
-            let i = at.index(v.len());
-            v[i] ^= 1 << bit;
-            prop_assert_eq!(Copy::decode(&v), None);
-        }
-    }
-
-    proptest! {
-        /// Why: a node upgraded over copies version 2 wrote keeps their fences, runs and marks
-        /// (Formats are versioned: old data reads); they name no checkpoint, so its retention
-        /// keeps nothing extra until the owner tells one (F1-4). A version 2 record reads as
-        /// its copy with no checkpoint, and damage to it is refused; a version 3 record that
-        /// names a checkpoint at or past its mark is not one `encode` wrote (model rule
-        /// `ckpt_acked`), and is refused.
-        #[test]
-        fn a_version_2_record_reads_with_no_checkpoint(c in copy(), at in any::<prop::sample::Index>(), bit in 0u8..8) {
-            let c = Copy { ckpt: None, gone: 0, ..c };
-            let mut v = vec![2];
-            v.extend_from_slice(&c.fence.to_le_bytes());
-            v.extend_from_slice(&c.acked.to_le_bytes());
-            v.extend_from_slice(&(c.log.len() as u32).to_le_bytes());
-            for (e, s) in &c.log {
-                v.extend_from_slice(&e.to_le_bytes());
-                v.extend_from_slice(&s.to_le_bytes());
-            }
-            let sum = crc(&v);
-            v.extend_from_slice(&sum.to_le_bytes());
-            prop_assert_eq!(Copy::decode(&v), Some(c.clone()));
-            let i = at.index(v.len());
-            v[i] ^= 1 << bit;
-            prop_assert_eq!(Copy::decode(&v), None);
             // (`encode` writes one past it: at u64::MAX there is no such record)
-            let past = Copy { ckpt: Some(c.acked), ..c };
+            let past = Copy { ckpt: Some(c.acked), ..c.clone() };
             if c.acked < u64::MAX {
                 prop_assert_eq!(Copy::decode(&past.encode()), None);
             }
@@ -1849,8 +1824,8 @@ mod proofs {
         kani::any()
     }
 
-    /// `Copy::decode` never panics, and accepts only a record of version 1 (no mark), 2 (no
-    /// checkpoint), 3 (no gone point) or 4 at its version's length whose runs are a log (from 0, of an owner,
+    /// `Copy::decode` never panics, and accepts only a record of version 3 (no gone point) or
+    /// 4 at its version's length whose runs are a log (from 0, of an owner,
     /// rising) ranked no higher than its fence, and whose checkpoint is below its mark: two
     /// runs at most, so that the order between runs is reached.
     #[kani::proof]
@@ -1862,8 +1837,6 @@ mod proofs {
         if let Some(c) = Copy::decode(&b[..n]) {
             let runs = 16 * c.log.len();
             match b[0] {
-                1 => assert!(n == 17 + runs && c.acked == 0 && c.ckpt.is_none() && c.gone == 0),
-                2 => assert!(n == 25 + runs && c.ckpt.is_none() && c.gone == 0),
                 3 => assert!(n == 33 + runs && c.gone == 0),
                 _ => assert!(b[0] == VERSION && n == 41 + runs),
             }
@@ -1881,100 +1854,44 @@ mod proofs {
     }
 }
 
-/// `streams.redb` 11 (`summary::VERSION`): a node of the release before kept its owned
-/// streams' copies in `owned.redb`, which its first start carries into `streams.redb` once
-/// (`Copies::open`, `Db::carry`).
+/// `streams.redb` 11 (`summary::VERSION`): a node of a release before it kept its owned
+/// streams' copies in `owned.redb`, which the release before this one carried into
+/// `streams.redb` at its first start. This one carries nothing (`Copies::open`).
 #[cfg(test)]
 mod props_carry {
     use super::*;
     use crate::summary::Db;
-    use proptest::prelude::*;
-    use std::collections::BTreeMap;
 
-    /// An `owned.redb` as the release before wrote it: its records, as they are.
-    fn old_file(dir: &Path, rows: &BTreeMap<String, Vec<u8>>) {
-        let db = redb::Database::create(dir.join("owned.redb")).unwrap();
-        let tx = db.begin_write().unwrap();
-        {
-            let mut t = tx.open_table(TABLE).unwrap();
-            for (k, v) in rows {
-                t.insert(k.as_str(), v.as_slice()).unwrap();
-            }
-        }
-        tx.commit().unwrap();
-    }
-
-    fn rows_of(c: &Copies) -> BTreeMap<String, Vec<u8>> {
-        let tx = c.db().begin_read().unwrap();
-        let t = tx.open_table(TABLE).unwrap();
-        let rows = t.iter().unwrap().map(|r| r.unwrap());
-        rows.map(|(k, v)| (k.value().to_string(), v.value().to_vec()))
-            .collect()
-    }
-
-    fn open(dir: &Path, crash: Option<&'static str>) -> Result<Copies> {
-        let db = Db::open(&dir.join("streams.redb"), 1 << 20).unwrap();
-        db.set_failpoint(crash);
-        Copies::open(&db, dir)
-    }
-
-    /// Records: copies as the release before encoded them, or bytes that do not decode (a
-    /// damaged record is carried as it is, and refused where it is read, as before).
-    fn record() -> impl Strategy<Value = Vec<u8>> {
-        prop_oneof![
-            super::props_owned::copy().prop_map(|c| c.encode()),
-            proptest::collection::vec(any::<u8>(), 0..48),
-        ]
-    }
-
-    proptest! {
-        /// Why: an owner counts the promises and logs a node took; an upgrade that lost one
-        /// would let a zombie owner write again. Any old state carries over as it was, and a
-        /// crash at any step of the carry (before its commit, after it, after the file's
-        /// removal) is carried again, or found done, by the next start.
-        #[test]
-        fn any_old_state_carries_over_and_a_crash_at_any_step_recovers(
-            rows in proptest::collection::btree_map("[a-z/]{1,6}", record(), 0..8),
-            crash in proptest::option::of(proptest::sample::select(crate::summary::CARRY_STEPS.to_vec())),
-        ) {
+    /// Why: a node that still finds `owned.redb` was never started by the release that
+    /// carries it. Starting without it would forget every fence it held, so it is refused,
+    /// loudly, naming the file and what to do, and the file stays where it is: one this
+    /// release could read and one it could not alike.
+    #[test]
+    fn an_owned_file_of_a_release_before_streams_redb_11_is_refused_naming_it_and_kept() {
+        for readable in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            old_file(dir.path(), &rows);
-            if crash.is_some() {
-                prop_assert!(open(dir.path(), crash).is_err());
+            let file = dir.path().join("owned.redb");
+            match readable {
+                true => {
+                    let db = redb::Database::create(&file).unwrap();
+                    let tx = db.begin_write().unwrap();
+                    let c = Copy {
+                        fence: 1,
+                        ..Copy::default()
+                    };
+                    tx.open_table(TABLE)
+                        .unwrap()
+                        .insert("s", &c.encode()[..])
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+                false => std::fs::write(&file, b"not a database").unwrap(),
             }
-            let c = open(dir.path(), None).unwrap();
-            prop_assert!(!dir.path().join("owned.redb").exists());
-            prop_assert_eq!(rows_of(&c), rows.clone());
-            for (s, b) in &rows {
-                // (a record that does not decode is an error, never an empty copy)
-                prop_assert_eq!(c.get(s).ok(), Copy::decode(b));
-            }
-            drop(c);
-            // (once: the next start has nothing to carry)
-            prop_assert_eq!(rows_of(&open(dir.path(), None).unwrap()), rows);
+            let db = Db::open(&dir.path().join("streams.redb"), 1 << 20).unwrap();
+            let e = format!("{:#}", Copies::open(&db, dir.path()).err().unwrap());
+            assert!(e.contains("owned.redb"), "{e}");
+            assert!(e.contains("release before this one"), "{e}");
+            assert!(file.exists());
         }
-    }
-
-    /// Why: the release before created `owned.redb`, then its table, in two steps: a kill
-    /// between left a database with no table, which held no copy. It carries as nothing, and
-    /// goes, rather than stop the node.
-    #[test]
-    fn an_owned_file_whose_table_was_never_committed_carries_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        drop(redb::Database::create(dir.path().join("owned.redb")).unwrap());
-        let c = open(dir.path(), None).unwrap();
-        assert!(rows_of(&c).is_empty());
-        assert!(!dir.path().join("owned.redb").exists());
-    }
-
-    /// Why: a file this release cannot read must stop the node, loudly, and stay where it is:
-    /// starting without it would forget every fence it held.
-    #[test]
-    fn an_owned_file_that_does_not_read_is_refused_and_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("owned.redb"), b"not a database").unwrap();
-        let e = format!("{:#}", open(dir.path(), None).err().unwrap());
-        assert!(e.contains("owned.redb"), "{e}");
-        assert!(dir.path().join("owned.redb").exists());
     }
 }

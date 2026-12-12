@@ -6,5 +6,5 @@
 async fn main() -> anyhow::Result<()> {
     let operator: icecore_gateway::MakeAdmit =
         |_| std::sync::Arc::new(icecore_gateway::admit::Operator);
-    icecore_gateway::serve::main("icecore-gateway-community", operator).await
+    icecore_gateway_community::serve::main("icecore-gateway-community", operator).await
 }

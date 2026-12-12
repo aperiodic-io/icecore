@@ -187,21 +187,6 @@ func TestAnAppendInFlightEndsWithItsClient(t *testing.T) {
 	}
 }
 
-// Why: an owner's log need not start at 0 (one taken over from a copy that held 3 events and
-// named no run starts at 3): a read below it is an error, not a panic of the caller's process.
-func TestAReadBelowTheOwnersLogIsAnError(t *testing.T) {
-	node := fakeOwned(t, 1, func(map[string]json.RawMessage) (byte, []byte) {
-		return kindControlResp, []byte(`{"op":"copy","fence":1,"log":[],"held":3}`)
-	})
-	o, err := ownedClient(t, node).Own(context.Background(), "acme/s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evs, err := o.Read(context.Background(), 0, 1<<20); err == nil {
-		t.Fatalf("read %v", evs)
-	}
-}
-
 // Why: a key or value byte the node sends as a number over 255 is damage, never a byte cut
 // to its low bits.
 func TestAnEntryByteOver255IsRefused(t *testing.T) {
@@ -317,26 +302,6 @@ func TestTimeoutsAreTheClientsToSet(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("an append took %v", took)
-	}
-}
-
-// Why: a copy whose first run does not start at 0 is not a log of the owner's: it is passed
-// over as malformed, never taken over and sent on to the nodes as the owner's log.
-func TestACopyWhoseLogDoesNotStartAtZeroIsMalformed(t *testing.T) {
-	var owns atomic.Int32
-	node := fakeOwned(t, 1, func(req map[string]json.RawMessage) (byte, []byte) {
-		if string(req["op"]) == `"own"` {
-			owns.Add(1)
-		}
-		return kindControlResp, []byte(`{"op":"copy","fence":1,"log":[[1,3]],"held":5}`)
-	})
-	_, err := ownedClient(t, node).Own(context.Background(), "acme/s")
-	var r *Refused
-	if !errors.As(err, &r) || r.Kind != RefusedMalformed {
-		t.Fatalf("%v", err)
-	}
-	if n := owns.Load(); n != 0 {
-		t.Fatalf("%d own requests", n)
 	}
 }
 

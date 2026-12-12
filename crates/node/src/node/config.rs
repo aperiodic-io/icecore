@@ -356,7 +356,7 @@ impl NodeConfig {
             v.get("export").is_none(),
             "export: this build has no Parquet export (the `export` feature)"
         );
-        archive_read_as_object_store(&mut v)?;
+        archive_gone(&mut v)?;
         packs_gone(&v)?;
         let nodes = 1 + v
             .get("peers")
@@ -683,27 +683,18 @@ pub fn ordinal(hostname: &str) -> Result<u32> {
         .with_context(|| format!("no ordinal in hostname {hostname:?}"))
 }
 
-/// N-1 (the design notes, U5): `archive`, merged into `object_store`, is read as
-/// it for one release, so a rolling upgrade starts on the config the release before ran; its
-/// `pack` is dropped (the store always packs). Named beside `object_store`, it is refused: two
-/// stores for one. `null` is no store (the release before's `init` writes every field).
-// Limitation: remove with the release after this one, which refuses `archive` by name
-fn archive_read_as_object_store(v: &mut serde_json::Value) -> Result<()> {
+/// Refuses `archive`, which `object_store` took the place of (the design notes,
+/// U5): the release before read it as its `object_store` for one release; this one names it,
+/// with or without `object_store` beside it, never starts without the store the operator
+/// named. `null` names no store (an `init` of a release before writes every field).
+fn archive_gone(v: &mut serde_json::Value) -> Result<()> {
     let a = v.as_object_mut().and_then(|m| m.remove("archive"));
-    let Some(mut a) = a.filter(|a| !a.is_null()) else {
-        return Ok(());
-    };
-    if v.get("object_store").is_some_and(|o| !o.is_null()) {
+    if a.is_some_and(|a| !a.is_null()) {
         bail!(
-            "archive and object_store both name the store: archive is object_store's name of \
-             the release before; keep object_store alone (the design notes)"
+            "archive: object_store took its place; rename the section object_store (its pack \
+             field dropped), keeping one of them (the design notes)"
         );
     }
-    if let Some(o) = a.as_object_mut() {
-        o.remove("pack");
-    }
-    tracing::warn!("archive: read as object_store; rename it, the next release refuses it");
-    v["object_store"] = a;
     Ok(())
 }
 

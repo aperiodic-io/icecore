@@ -6,7 +6,7 @@ impl Http {
     /// The names of the streams under `prefix` that hold something, a page of `limit` after
     /// `after`, as the list route answers: within `tenant`'s scope, and a tenant of one prefix
     /// need not say it.
-    pub(crate) async fn list_as(
+    pub async fn list_as(
         &self,
         tenant: &Tenant,
         prefix: Option<String>,
@@ -33,7 +33,7 @@ impl Http {
     /// most; the digest covers what it read, to its position.
     /// Limitation: a stream past DIGEST_BYTES is digested in part; a digest extended from a
     /// saved one's position and heads if long streams need whole digests
-    pub(crate) async fn digest_as(
+    pub async fn digest_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -98,7 +98,7 @@ impl Http {
 
     /// A place among the tenant's tails, and one among the door's: what a tail holds while it
     /// follows its stream, and a digest while it reads one.
-    pub(crate) fn tail_place(
+    pub fn tail_place(
         &self,
         tenant: &Tenant,
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Refusal> {
@@ -140,7 +140,7 @@ impl Http {
     /// A reader of `stream` from a position a client gave, that yields events whole.
     /// A raw stream's (`raw_stream`) events are given as they are stored, as the Rust SDK's
     /// producers write them; every other stream's are decoded.
-    pub(crate) fn reader(&self, stream: &str, token: &str) -> Result<Consumer, Refusal> {
+    pub fn reader(&self, stream: &str, token: &str) -> Result<Consumer, Refusal> {
         let cursor = match parse_cursor(token, stream) {
             Ok(cursor) => cursor,
             Err(why) => return refuse(StatusCode::BAD_REQUEST, why),
@@ -156,7 +156,7 @@ impl Http {
     /// on `tenant`'s behalf, as the read route does: within its scope, `max` bytes of stored
     /// batches looked at (`MAX_READ_BYTES` at most), and metered as its read. The events
     /// whole, and the position after them.
-    pub(crate) async fn read_as(
+    pub async fn read_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -182,7 +182,7 @@ impl Http {
 
     /// All of `stream` there is, read as `read_as` reads it, `max` bytes a read: what a
     /// task's fold reads (an A2A task's, an MCP task's). Its events, and the position after.
-    pub(crate) async fn read_whole_as(
+    pub async fn read_whole_as(
         &self,
         tenant: &Tenant,
         stream: &str,
@@ -224,7 +224,7 @@ impl Http {
     /// whole (a chunk of one on its way: a wait from there would end at once, for as long as
     /// the event is not whole), so this one waits after a pause; one with no node, after a
     /// longer one (within `wait`).
-    pub(crate) async fn wait_live(
+    pub async fn wait_live(
         &self,
         stream: &str,
         from: &Cursor,

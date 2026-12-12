@@ -1,12 +1,13 @@
-//! On-disk record framing. Format 3 (`MAGIC`, what is written); format 2 (`MAGIC_V2`) is the
-//! same with a 32-bit `tag`, and format 1 (`MAGIC_V1`) format 2 without `accept_ms`, its
-//! accept time read as its `time_ms`.
+//! On-disk record framing. Format 3 (`MAGIC`, what is written); format 2 (`MAGIC_V2`, the
+//! format before it, still read) is the same with a 32-bit `tag`. Format 1 ("PCR1",
+//! before an earlier change) is no longer read: its segment is refused by name at open (`log::older_format`),
+//! and its bytes are none of a record.
 //!
 //! ```text
 //! offset size field
-//!  0     4   magic "PCR3" ("PCR2", "PCR1": formats 2 and 1)
+//!  0     4   magic "PCR3" ("PCR2": format 2)
 //!  4     4   len: header + key + payload (excluding padding)
-//!  8     4   crc32c over the magic and bytes [12, len) (formats 2 and 1: [12, len) alone)
+//!  8     4   crc32c over the magic and bytes [12, len) (format 2: [12, len) alone)
 //! 12     2   key_len
 //! 14     2   flags (0)
 //! 16     8   generation   (of the segment file; rejects stale records in recycled files)
@@ -20,15 +21,12 @@
 //! 76     -   key, payload, zero padding to an 8-byte boundary
 //! ```
 //!
-//! Formats 2 and 1: `tag` is 4 bytes, `time_ms` at 56, `accept_ms` at 64 (format 2), the key
-//! at 72 (format 2) or 64 (format 1).
+//! Format 2: `tag` is 4 bytes, `time_ms` at 56, `accept_ms` at 64, the key at 72.
 
 pub const HEADER: usize = 76;
 pub const HEADER_V2: usize = 72;
-pub const HEADER_V1: usize = 64;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"PCR3");
 pub const MAGIC_V2: u32 = u32::from_le_bytes(*b"PCR2");
-pub const MAGIC_V1: u32 = u32::from_le_bytes(*b"PCR1");
 /// The record format this build writes (`MAGIC`).
 pub const FORMAT: u8 = 3;
 pub const MAX_KEY: usize = 4096;
@@ -44,7 +42,7 @@ pub struct Meta {
     pub tag: u64,
     pub time_ms: u64,
     /// When the batch was accepted (its first node took it from a producer): a replica and a
-    /// repair keep it. Of a format 1 record: its `time_ms`.
+    /// repair keep it.
     pub accept_ms: u64,
 }
 
@@ -60,14 +58,21 @@ pub struct Header {
     pub tag: u64,
     pub time_ms: u64,
     pub accept_ms: u64,
-    /// Its format: 1, 2 or 3 (`FORMAT`).
+    /// Its format: 2 or 3 (`FORMAT`).
     pub format: u8,
+}
+
+/// The magic of a record of `format` (2 or 3).
+pub fn magic_of(format: u8) -> u32 {
+    match format {
+        2 => MAGIC_V2,
+        _ => MAGIC,
+    }
 }
 
 /// The bytes before a record's key in `format`.
 pub fn head_of(format: u8) -> usize {
     match format {
-        1 => HEADER_V1,
         2 => HEADER_V2,
         _ => HEADER,
     }
@@ -111,21 +116,8 @@ pub fn encode(
     encode_as(buf, FORMAT, (generation, group_start, lsn), meta, payload);
 }
 
-/// `encode` in format 1, as a log of a version before format 2 wrote it (tests of reading it).
-#[cfg(any(test, kani))]
-pub fn encode_v1(
-    buf: &mut Vec<u8>,
-    generation: u64,
-    group_start: u64,
-    lsn: u64,
-    meta: &Meta,
-    payload: &[u8],
-) {
-    encode_as(buf, 1, (generation, group_start, lsn), meta, payload);
-}
-
-/// `encode` in `format` (1, 2 or 3), as the release of that format wrote it: a tag of a format
-/// before 3 is its low 32 bits (tests of reading old logs).
+/// `encode` in `format` (2 or 3), as the release of that format wrote it: a tag of format 2
+/// is its low 32 bits (tests of reading old logs).
 #[cfg(any(test, kani))]
 pub fn encode_in(
     format: u8,
@@ -150,12 +142,7 @@ fn encode_as(
     assert!(meta.key.len() <= MAX_KEY, "record key over {MAX_KEY}");
     assert!(len <= MAX_RECORD, "record len {len} > {MAX_RECORD}");
     let start = buf.len();
-    let magic = match format {
-        1 => MAGIC_V1,
-        2 => MAGIC_V2,
-        _ => MAGIC,
-    };
-    buf.extend_from_slice(&magic.to_le_bytes());
+    buf.extend_from_slice(&magic_of(format).to_le_bytes());
     buf.extend_from_slice(&(len as u32).to_le_bytes());
     buf.extend_from_slice(&[0; 4]); // crc, filled below
     buf.extend_from_slice(&(meta.key.len() as u16).to_le_bytes());
@@ -169,9 +156,7 @@ fn encode_as(
         _ => buf.extend_from_slice(&(meta.tag as u32).to_le_bytes()),
     }
     buf.extend_from_slice(&meta.time_ms.to_le_bytes());
-    if format > 1 {
-        buf.extend_from_slice(&meta.accept_ms.to_le_bytes());
-    }
+    buf.extend_from_slice(&meta.accept_ms.to_le_bytes());
     buf.extend_from_slice(&meta.key);
     buf.extend_from_slice(payload);
     let crc = sum(format, &buf[start..start + len]);
@@ -202,14 +187,13 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 /// Validates and decodes the record at `buf[off..]`.
 pub fn decode(buf: &[u8], off: usize, generation: u64) -> Decoded<'_> {
-    if buf.len() < off + HEADER_V1 {
+    if buf.len() < off + HEADER_V2 {
         return Decoded::Short;
     }
     let b = &buf[off..];
     let format = match u32_at(b, 0) {
         MAGIC => 3,
         MAGIC_V2 => 2,
-        MAGIC_V1 => 1,
         _ => return Decoded::Invalid,
     };
     let head = head_of(format);
@@ -243,11 +227,7 @@ pub fn decode(buf: &[u8], off: usize, generation: u64) -> Decoded<'_> {
             _ => u32_at(b, 52) as u64,
         },
         time_ms: u64_at(b, if format == 3 { 60 } else { 56 }),
-        accept_ms: match format {
-            1 => u64_at(b, 56),
-            2 => u64_at(b, 64),
-            _ => u64_at(b, 68),
-        },
+        accept_ms: u64_at(b, if format == 3 { 68 } else { 64 }),
         format,
     };
     Decoded::Record {
@@ -267,7 +247,7 @@ mod props_torn {
     /// end of what was read it is whole, not torn (recovery would drop it), in either format.
     #[test]
     fn a_record_of_its_header_alone_reads_at_the_end_of_the_bytes() {
-        for format in 1..=FORMAT {
+        for format in 2..=FORMAT {
             let mut b = vec![];
             encode_as(&mut b, format, (3, 0, 0), &Meta::default(), &[]);
             assert_eq!(
@@ -285,12 +265,12 @@ mod props_torn {
     proptest! {
         /// Why: recovery truncates a torn final group and fails closed on damage. A record of
         /// either format cut anywhere short of its header and the rest of it is `Short`, a torn
-        /// write, never `Invalid`, nor read: format 2's header is 8 bytes longer than format
-        /// 1's, and a cut between the two is as torn as any other. Whole, to its last byte, it
+        /// write, never `Invalid`, nor read: format 3's header is 4 bytes longer than format
+        /// 2's, and a cut between the two is as torn as any other. Whole, to its last byte, it
         /// reads, the smallest a header alone.
         #[test]
         fn a_record_cut_short_of_its_end_is_short(
-            format in 1..=FORMAT,
+            format in 2..=FORMAT,
             key in prop::collection::vec(any::<u8>(), 0..2),
             payload in prop::collection::vec(any::<u8>(), 0..40),
             cut in 0usize..200,
@@ -359,10 +339,11 @@ mod tests {
 
     /// Why: a record carries the time its batch was accepted, which travels with the
     /// batch to every node (a reader's dedup window goes by it), beside the time this log took
-    /// it (retention's). A record of a segment of format 1, before the accept time, still
-    /// reads: its accept time is its append time.
+    /// it (retention's). A record of format 1, before the accept time, is none: its segment is
+    /// refused by name at open (`log::props_older_format`), and its bytes alone read as no
+    /// record (a "PCR1" magic is any other).
     #[test]
-    fn a_record_carries_its_accept_time_and_one_of_format_1_still_reads() {
+    fn a_record_carries_its_accept_time_and_one_of_format_1_is_none() {
         let m = Meta {
             accept_ms: 1_600_000_000_000,
             ..meta()
@@ -377,23 +358,9 @@ mod tests {
         };
         assert_eq!((header.time_ms, header.accept_ms), (m.time_ms, m.accept_ms));
         assert_eq!((header.head(), payload), (HEADER, &b"hello"[..]));
-        let mut old = vec![];
-        encode_v1(&mut old, 7, 0, 1, &m, b"hello");
-        let Decoded::Record {
-            header,
-            key,
-            payload,
-            next,
-        } = decode(&old, 0, 7)
-        else {
-            panic!("a record of format 1 decodes");
-        };
-        assert_eq!((header.time_ms, header.accept_ms), (m.time_ms, m.time_ms));
-        assert_eq!(
-            (header.head(), key, payload),
-            (HEADER_V1, &m.key[..], &b"hello"[..])
-        );
-        assert_eq!(next, old.len());
+        let mut old = buf.clone();
+        old[..4].copy_from_slice(b"PCR1");
+        assert_eq!(decode(&old, 0, 7), Decoded::Invalid);
     }
 
     /// Why: a record's tag is its batch's identity, which a retry is matched by after
@@ -588,7 +555,7 @@ mod proofs {
             let len = header.len as usize;
             assert!(off + len <= buf.len());
             assert_eq!(header.head() + key.len() + payload.len(), len);
-            assert!(header.format != 1 || header.accept_ms == header.time_ms);
+            assert!(header.format == 2 || header.format == 3);
             assert!(header.format == 3 || header.tag <= u32::MAX as u64);
             assert_eq!(key.len(), header.key_len as usize);
             assert_eq!(header.generation, generation);
@@ -639,14 +606,9 @@ mod proofs {
                     (header.group_start, header.lsn, header.first_seq),
                     (group_start, lsn, meta.first_seq)
                 );
-                let accept = if format == 1 {
-                    meta.time_ms
-                } else {
-                    meta.accept_ms
-                };
                 assert_eq!(
                     (header.count, header.tag, header.time_ms, header.accept_ms),
-                    (meta.count, meta.tag, meta.time_ms, accept)
+                    (meta.count, meta.tag, meta.time_ms, meta.accept_ms)
                 );
                 assert_eq!(header.format, format);
             }
@@ -672,19 +634,11 @@ mod proofs {
     fn padded_record_of_format_2_roundtrips() {
         roundtrip::<2, 3>(2);
     }
-
-    /// A record of format 1, as a version before format 2 wrote it, still reads: its
-    /// accept time its append time.
-    #[kani::proof]
-    #[kani::stub(crc32c::crc32c, crc_zero)]
-    #[kani::unwind(96)]
-    fn padded_record_of_format_1_roundtrips() {
-        roundtrip::<2, 3>(1);
-    }
 }
 
 /// The record formats in the golden corpus (clients/fixtures/record.json): each reads as it did,
-/// and today's encoder writes the bytes pinned under its format's name.
+/// or one retired as refused (`retired`), and today's encoder writes the bytes pinned under its
+/// format's name.
 #[cfg(test)]
 mod props_fixtures {
     use super::*;
@@ -721,6 +675,12 @@ mod props_fixtures {
         }
     }
 
+    /// A format a node reads no more reads as no record: format 1 ("PCR1", before an earlier change), whose
+    /// segment the log refuses by name at open (`log::older_format`).
+    fn retired(name: &str, got: &Value) -> bool {
+        name == "PCR1" && got == &json!({ "refused": "Invalid" })
+    }
+
     #[test]
     fn every_record_format_reads_as_it_did_and_today_s_writes_its_pinned_bytes() {
         let meta = Meta {
@@ -731,14 +691,14 @@ mod props_fixtures {
             time_ms: 1_700_000_000_123,
             accept_ms: 1_700_000_000_456,
         };
-        let made: Vec<_> = (1..=FORMAT)
+        let made: Vec<_> = (2..=FORMAT)
             .map(|f| {
                 let mut b = vec![];
                 encode_in(f, &mut b, (GENERATION, 0, 9), &meta, b"hello");
                 (String::from_utf8(b[..4].to_vec()).unwrap(), b, true)
             })
             .collect();
-        check(FILE, PINS, &made, read, |_, _| false);
+        check(FILE, PINS, &made, read, retired);
         // (a record of another segment's generation is no record of this one)
         let mut b = vec![];
         encode(&mut b, GENERATION + 1, 0, 9, &meta, b"hello");

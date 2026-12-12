@@ -7,8 +7,9 @@
 //! and how long, `<url>/<scope>/pack/<ms>-<node>-<n>.<bytes>`. What this module holds is the
 //! part that is no cluster's: a pack put and read back (`Packer::put_pack`), its index read
 //! (`Packer::read_index`), a chunk read by its range (`Packer::get_packed`), and compaction
-//! (`Packer::compact`, `Packs::kept`). icecore-cluster's archive (`Dest`) is one `Packer`; the
-//! Core uploader (`Uploader`) of a node alone is the other.
+//! (`Packer::compact`, `Packs::kept`). One `Packer` holds a store's handle, deadline, upload
+//! limit and counts: the Core uploader's (`Uploader::packer`, a node alone's) and each of a
+//! cluster's archive destinations' (icecore-cluster's `Dest::packer`) are one type.
 //!
 //! The uploader keeps the node's `REMOTE` table in `streams.redb` (`summary::Remote`): each
 //! chunk the store holds of a log, by its pack and range. The model's rules, and the function
@@ -531,30 +532,122 @@ impl Bucket for Other<'_> {
         what: &str,
         f: impl Future<Output = object_store::Result<T>> + Send,
     ) -> impl Future<Output = object_store::Result<T>> + Send {
-        self.0.call(what, f)
+        self.0.packer.call(what, f)
     }
 }
 
-/// A store packs are put in, with its deadline: an archive destination, or a node alone's.
-#[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
-pub trait Packer: Bucket {
-    fn prefix(&self) -> &Path;
+/// A store packs are put in, with its deadline: a node alone's (`Uploader`), or one of a
+/// cluster's archive destinations (icecore-cluster's `Dest`). The one path both put, read and
+/// compact packs by.
+pub struct Packer {
+    pub store: Arc<dyn ObjectStore>,
+    pub prefix: Path,
     /// The destination's name in `PACK_NAMES` (`pack_key`): "" for the default.
-    fn dest(&self) -> &str {
-        ""
-    }
+    pub dest: String,
+    /// Each call's (`ObjectStoreConfig::timeout_ms`).
+    pub deadline: Duration,
     /// The packs this node named so far.
-    fn named(&self) -> &AtomicU64;
-    fn faults(&self) -> &Hooks;
-    fn stats(&self) -> &Stats;
+    named: AtomicU64,
     /// `pack_live_percent`.
-    fn live_percent(&self) -> u64;
+    live_percent: u64,
     /// How long a pack compaction put again stays (`compact_grace_ms`).
-    fn grace(&self) -> Duration;
+    grace: Duration,
     /// `split_stream_bytes`.
-    fn split_bytes(&self) -> u64;
-    /// Refused: a call that puts or removes may not be made now (the archive's Deadline).
-    fn may_write(&self, _until: Option<Instant>) -> Result<()> {
+    pub split: u64,
+    /// The node's upload limit, shared by its uploader, its archive's destinations and its
+    /// export.
+    pub uploads: Option<Arc<obj::Uploads>>,
+    pub stats: Stats,
+    pub faults: Hooks,
+    /// A test's calls are never given up by their deadline (an archive destination's: an
+    /// answer lost is a fault's, never a stalled machine's clock).
+    #[cfg(any(test, feature = "test-util"))]
+    pub patient: bool,
+}
+
+impl Bucket for Packer {
+    fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
+    async fn call<T: Send>(
+        &self,
+        what: &str,
+        f: impl Future<Output = object_store::Result<T>> + Send,
+    ) -> object_store::Result<T> {
+        #[cfg(any(test, feature = "test-util"))]
+        let deadline = {
+            {
+                let mut f = self.faults.lock();
+                let refused =
+                    (what == "GET" && f.get_down) || (what == "DELETE" && f.refuse_deletes);
+                if f.down || refused {
+                    return Err(lost());
+                }
+                // (a lag passes on the look's clock alone: nothing waits)
+                if let Some(lag) = f.lag {
+                    f.skew += lag;
+                }
+            }
+            if self.patient {
+                Duration::MAX
+            } else {
+                self.deadline
+            }
+        };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let deadline = self.deadline;
+        obj::bounded(&obj::BACKGROUND, deadline, f).await
+    }
+
+    fn uploads(&self) -> Option<&obj::Uploads> {
+        self.uploads.as_deref()
+    }
+}
+
+impl Packer {
+    /// The packs of `cfg` in the store at `store` and `prefix`, as destination `dest` ("" for
+    /// the default).
+    pub fn new(
+        (store, prefix): (Arc<dyn ObjectStore>, Path),
+        dest: &str,
+        cfg: &ObjectStoreConfig,
+    ) -> Packer {
+        Packer {
+            store,
+            prefix,
+            dest: dest.to_string(),
+            deadline: Duration::from_millis(cfg.timeout_ms),
+            named: AtomicU64::new(0),
+            live_percent: cfg.pack_live_percent as u64,
+            grace: Duration::from_millis(cfg.compact_grace_ms),
+            split: cfg.split_stream_bytes,
+            uploads: None,
+            stats: Stats::default(),
+            faults: Default::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            patient: false,
+        }
+    }
+
+    /// Now, by the clock a look is held by (a test's lag moves it on: `Faults::lag`).
+    pub fn now(&self) -> Instant {
+        let now = crate::clock::now();
+        #[cfg(any(test, feature = "test-util"))]
+        let now = now + self.faults.lock().skew;
+        now
+    }
+
+    /// Refused: a call that puts or removes may not be made now, as it would end past `until`
+    /// (the archive's Deadline: icecore-models `archive`); None, a node alone's, always may.
+    pub fn may_write(&self, until: Option<Instant>) -> Result<()> {
+        let ends = self.now() + self.deadline;
+        ensure!(
+            until.is_none_or(|until| ends < until),
+            "the pass outlived its look (three quarters of the takeover bound after its \
+             heartbeat, less a call's deadline): it goes on at the next"
+        );
         Ok(())
     }
 
@@ -562,7 +655,7 @@ pub trait Packer: Bucket {
     /// `archive_pack`, `confirm`): the
     /// logs' chunks and marks in it count only once the store gives these bytes back under its
     /// name, which says who put it, when, and how long it is.
-    async fn put_pack(
+    pub async fn put_pack(
         &self,
         me: u32,
         scope: &str,
@@ -570,9 +663,9 @@ pub trait Packer: Bucket {
         until: Option<Instant>,
     ) -> Result<(Path, Bytes)> {
         let pack = Bytes::from(encode_pack(items, split));
-        let n = self.named().fetch_add(1, Relaxed);
+        let n = self.named.fetch_add(1, Relaxed);
         let file = format!("{:013}-{me}-{n}.{}", crate::store::now_ms(), pack.len());
-        let path = (self.prefix().clone().join(scope).join("pack")).join(file.as_str());
+        let path = (self.prefix.clone().join(scope).join("pack")).join(file.as_str());
         // (its turn under the upload limit first, then the look asked: a turn that comes after
         // the look stops holding puts nothing, `deadline`)
         if let Some(u) = self.uploads() {
@@ -580,11 +673,11 @@ pub trait Packer: Bucket {
         }
         self.may_write(until)?;
         #[cfg(any(test, feature = "test-util"))]
-        gate(self.faults(), "pack").await;
+        gate(&self.faults, "pack").await;
         let sent = pack.clone();
         #[cfg(any(test, feature = "test-util"))]
         let (sent, unanswered) = {
-            let mut f = self.faults().lock();
+            let mut f = self.faults.lock();
             let late = match f.tear_after.as_mut() {
                 Some(0) => f.tear_after.take().is_some(),
                 Some(n) => {
@@ -608,21 +701,25 @@ pub trait Packer: Bucket {
             there.as_ref() == Some(&pack),
             "{path}: the pack put does not read back"
         );
-        self.stats().packs.fetch_add(1, Relaxed);
+        self.stats.packs.fetch_add(1, Relaxed);
         Ok((path, pack))
     }
 
     /// A pack's index, by a read of its head and index alone (`index_of`).
-    async fn read_index(&self, path: &Path, size: u64) -> Result<Index> {
+    pub async fn read_index(&self, path: &Path, size: u64) -> Result<Index> {
         index_of(self, path, size).await
     }
 
     /// The chunk of `log` named `name` at `off` of the pack at `path`, fetched and decoded.
-    async fn get_packed(&self, log: &LogId, name: &Name, path: &Path, off: u64) -> Result<Chunk> {
+    pub async fn get_packed(
+        &self,
+        log: &LogId,
+        name: &Name,
+        path: &Path,
+        off: u64,
+    ) -> Result<Chunk> {
         let range = off..off + name.len;
-        let bytes = self
-            .call("GET", self.store().get_range(path, range))
-            .await?;
+        let bytes = self.call("GET", self.store.get_range(path, range)).await?;
         decode_chunk(&bytes, log, name.from, name.to).with_context(|| format!("{path} at {off}"))
     }
 
@@ -632,7 +729,7 @@ pub trait Packer: Bucket {
     /// `compact_confirms`). The old ones go to
     /// `packs.doomed`, removed `grace` from now (`reap`). Returns each pack it removed from
     /// the view, with its rewrite's id if it has one.
-    async fn compact(
+    pub async fn compact(
         &self,
         me: u32,
         packs: &mut Packs,
@@ -652,7 +749,7 @@ pub trait Packer: Bucket {
             // (between looks, `whole` false, only a delete's: a rewrite for space waits for the
             // look at everything, an hour apart, not a GET and a PUT of each pack a pass marks)
             // (nor ever a split pack: it goes whole once nothing in it is live, audit §7.2)
-            let full = live * 100 >= size * self.live_percent();
+            let full = live * 100 >= size * self.live_percent;
             if !kept.is_empty() && !gone && (full || !whole || split) {
                 continue;
             }
@@ -678,7 +775,7 @@ pub trait Packer: Bucket {
             packs.remove(id);
             packs
                 .doomed
-                .push((crate::clock::now() + self.grace(), path.clone()));
+                .push((crate::clock::now() + self.grace, path.clone()));
             let old = Pack {
                 path,
                 size,
@@ -692,13 +789,13 @@ pub trait Packer: Bucket {
     }
 
     /// Removes the packs compaction put again whose time has come.
-    async fn reap(&self, packs: &mut Packs, until: Option<Instant>) -> Result<()> {
+    pub async fn reap(&self, packs: &mut Packs, until: Option<Instant>) -> Result<()> {
         let now = crate::clock::now();
         while let Some(i) = packs.doomed.iter().position(|d| d.0 <= now) {
             self.may_write(until)?;
             self.delete_object(&packs.doomed[i].1).await?;
             packs.doomed.swap_remove(i);
-            self.stats().compacted.fetch_add(1, Relaxed);
+            self.stats.compacted.fetch_add(1, Relaxed);
         }
         Ok(())
     }
@@ -709,23 +806,15 @@ pub trait Packer: Bucket {
 /// archive's do (icecore-cluster's `Dest`, through `record`, `take` and `compact_marked`), and
 /// this one serves cold reads and deletes alone (`LocalNode::uploads`).
 pub struct Uploader {
-    store: Arc<dyn ObjectStore>,
-    prefix: Path,
-    deadline: Duration,
+    /// Its store's packs: the default destination's.
+    pub packer: Packer,
     pub interval: Duration,
-    grace: Duration,
-    live_percent: u64,
-    /// `split_stream_bytes`.
-    split: u64,
-    named: AtomicU64,
     pass: tokio::sync::Mutex<Pass>,
     /// Logs appended to since a pass put them.
     pub dirty: Dirty,
     /// Streams deleted since a pass followed them, each with when its oldest delete not yet
     /// followed was made (ms): `icecore_deleted_oldest_seconds{copy="archive"}`.
     deleted: Dirty<String>,
-    pub stats: Stats,
-    pub faults: Hooks,
     /// When it opened (ms): what the node took before is behind since, until its first look.
     opened: u64,
     /// A look at all the store holds went through on the node's disk (`adopt`, `Db::adopted`):
@@ -735,8 +824,6 @@ pub struct Uploader {
     /// Held while `REMOTE` names packs (`Db::next_pack` to `Db::remote_commit`): a cluster's
     /// destinations, its cold reads and its deletes name them each from a task of its own.
     naming: tokio::sync::Mutex<()>,
-    /// The upload limit, shared with the archive's destinations and the export.
-    pub uploads: Option<Arc<obj::Uploads>>,
     /// Enterprise: the tenants' destinations' stores, by name, for a cold read of a chunk
     /// `REMOTE` names there (`pack_key`).
     dests: BTreeMap<String, (Arc<dyn ObjectStore>, Path)>,
@@ -758,56 +845,6 @@ struct Pass {
     /// Per log, the sequence below which nothing is unaccounted for (`Owner::since`).
     // Limitation: an entry per log this node put since it started
     since: BTreeMap<LogId, (u64, bool)>,
-}
-
-impl Bucket for Uploader {
-    fn store(&self) -> &Arc<dyn ObjectStore> {
-        &self.store
-    }
-
-    #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
-    async fn call<T: Send>(
-        &self,
-        what: &str,
-        f: impl Future<Output = object_store::Result<T>> + Send,
-    ) -> object_store::Result<T> {
-        #[cfg(any(test, feature = "test-util"))]
-        {
-            let f = self.faults.lock();
-            if f.down || (what == "GET" && f.get_down) {
-                return Err(lost());
-            }
-        }
-        obj::bounded(&obj::BACKGROUND, self.deadline, f).await
-    }
-
-    fn uploads(&self) -> Option<&obj::Uploads> {
-        self.uploads.as_deref()
-    }
-}
-
-impl Packer for Uploader {
-    fn prefix(&self) -> &Path {
-        &self.prefix
-    }
-    fn named(&self) -> &AtomicU64 {
-        &self.named
-    }
-    fn faults(&self) -> &Hooks {
-        &self.faults
-    }
-    fn stats(&self) -> &Stats {
-        &self.stats
-    }
-    fn live_percent(&self) -> u64 {
-        self.live_percent
-    }
-    fn grace(&self) -> Duration {
-        self.grace
-    }
-    fn split_bytes(&self) -> u64 {
-        self.split
-    }
 }
 
 /// What a pass decided of a log beside its chunks: the rows a confirmed mark makes dead.
@@ -863,21 +900,14 @@ impl Uploader {
         for (name, d) in &cfg.destinations {
             dests.insert(name.clone(), crate::obj::open_store(&d.url, &d.options)?);
         }
+        let mut packer = Packer::new((store, prefix), "", cfg);
+        packer.uploads = obj::Uploads::new(cfg.upload_bytes_per_sec, cfg.upload_burst_bytes);
         Ok(Uploader {
-            store,
-            prefix,
-            deadline: Duration::from_millis(cfg.timeout_ms),
+            packer,
             interval: Duration::from_millis(cfg.interval_ms.max(1)),
-            grace: Duration::from_millis(cfg.compact_grace_ms),
-            live_percent: cfg.pack_live_percent as u64,
-            split: cfg.split_stream_bytes,
-            uploads: obj::Uploads::new(cfg.upload_bytes_per_sec, cfg.upload_burst_bytes),
-            named: AtomicU64::new(0),
             pass: Default::default(),
             dirty: Dirty::default(),
             deleted: Default::default(),
-            stats: Stats::default(),
-            faults: Default::default(),
             opened: crate::store::now_ms(),
             adopted: AtomicBool::new(false),
             naming: Default::default(),
@@ -889,7 +919,7 @@ impl Uploader {
     /// The upload limit lifted while the node's disk write gate is closed (`obj::Uploads`): a
     /// pass's, for the pass.
     pub fn lift(&self, node: &LocalNode) {
-        if let Some(u) = &self.uploads {
+        if let Some(u) = &self.packer.uploads {
             u.lifted.store(node.gate.closed().is_some(), Relaxed);
         }
     }
@@ -914,7 +944,7 @@ impl Uploader {
     pub async fn pass(&self, node: &LocalNode, now: u64) -> Result<()> {
         let passed = self.pass_inner(node, now).await;
         if passed.is_err() {
-            self.stats.failures.fetch_add(1, Relaxed);
+            self.packer.stats.failures.fetch_add(1, Relaxed);
         }
         passed
     }
@@ -928,14 +958,15 @@ impl Uploader {
         // Bound: nothing a chunk holds can be taken back by a crash (the Archive model)
         let synced = node.wal.sync().await?;
         #[cfg(any(test, feature = "test-util"))]
-        gate(&self.faults, "synced").await;
+        gate(&self.packer.faults, "synced").await;
         let db = node.store.db();
         let mut logs: BTreeSet<LogId> = noted.1.keys().cloned().collect();
         let sweep = p.swept.is_none_or(|at| crate::clock::elapsed(at) >= SWEEP);
         // (an earlier change's rule, `look_first`: what the store holds is taken before anything is put, at
         // the first pass after a start above all: a node behind it puts none of what it holds)
         if sweep {
-            self.adopt(node, &mut p.doomed, &self.prefix, true).await?;
+            self.adopt(node, &mut p.doomed, &self.packer.prefix, true)
+                .await?;
             // (and every log the node holds: what was appended before a restart and not put
             // waits in no dirty set)
             let held = node.store.frontiers(None).into_iter().map(|f| f.log);
@@ -965,7 +996,7 @@ impl Uploader {
         // next otherwise)
         if sweep {
             p.swept = Some(crate::clock::now());
-            self.stats.sweeps.fetch_add(1, Relaxed);
+            self.packer.stats.sweeps.fetch_add(1, Relaxed);
         }
         Ok(())
     }
@@ -976,7 +1007,7 @@ impl Uploader {
     /// `work.dropped` holds of its logs, in one transaction.
     pub async fn record(
         &self,
-        packer: &impl Packer,
+        packer: &Packer,
         node: &LocalNode,
         items: &[(LogId, Item)],
         path: &Path,
@@ -1013,8 +1044,8 @@ impl Uploader {
                         };
                         rows.push((log.clone(), *to, Some((path.clone(), row))));
                     }
-                    packer.stats().chunks.fetch_add(1, Relaxed);
-                    (packer.stats().bytes).fetch_add(bytes.len() as u64, Relaxed);
+                    packer.stats.chunks.fetch_add(1, Relaxed);
+                    (packer.stats.bytes).fetch_add(bytes.len() as u64, Relaxed);
                 }
             }
         }
@@ -1030,10 +1061,10 @@ impl Uploader {
             }
             marked = true;
         }
-        packer.stats().pruned.fetch_add(pruned, Relaxed);
+        packer.stats.pruned.fetch_add(pruned, Relaxed);
         // (the pack is named whatever it holds: a mark's is judged with the packs it kills)
         let id = self
-            .commit(db, packer.dest(), vec![], rows, Some(path))
+            .commit(db, &packer.dest, vec![], rows, Some(path))
             .await?;
         if marked {
             work.marked.extend(id);
@@ -1093,13 +1124,13 @@ impl Uploader {
 
     /// The packs of `packer`'s that `REMOTE` names by `ids`, by their indexes: what
     /// compaction judges by.
-    async fn view_of(&self, packer: &impl Packer, db: &Db, ids: &BTreeSet<u32>) -> Result<Packs> {
+    async fn view_of(&self, packer: &Packer, db: &Db, ids: &BTreeSet<u32>) -> Result<Packs> {
         let mut packs = Packs::default();
         for &id in ids {
             let name = db.pack_name(id).map_err(anyhow::Error::msg)?;
             let name = name.with_context(|| format!("REMOTE names pack {id}, PACK_NAMES none"))?;
             let (dest, path) = pack_of(&name);
-            if dest != packer.dest() {
+            if dest != packer.dest {
                 continue;
             }
             let size = named_size(&path).context("a pack's name")?;
@@ -1119,7 +1150,7 @@ impl Uploader {
     /// says are this node's (`me`) to compact, its calls within `until` (a look's deadline).
     pub async fn compact_marked(
         &self,
-        packer: &impl Packer,
+        packer: &Packer,
         node: &LocalNode,
         (me, until): (u32, Option<Instant>),
         marked: &BTreeSet<u32>,
@@ -1134,7 +1165,7 @@ impl Uploader {
         let ids = (0..packs.all.len())
             .filter(|&i| packs.all[i].as_ref().is_some_and(&compacts))
             .collect();
-        let moved = Packer::compact(packer, me, &mut packs, ids, false, until).await?;
+        let moved = packer.compact(me, &mut packs, ids, false, until).await?;
         self.moved(packer, db, &packs, moved).await?;
         doomed.append(&mut packs.doomed);
         Ok(())
@@ -1145,7 +1176,7 @@ impl Uploader {
     /// node's (`dedupe`), and goes if none holds it. Before the old pack is removed (`reap`).
     pub async fn moved(
         &self,
-        packer: &impl Packer,
+        packer: &Packer,
         db: &Db,
         packs: &Packs,
         moved: Vec<(Pack, Option<usize>)>,
@@ -1159,7 +1190,7 @@ impl Uploader {
             .collect();
         let (mut dropped, mut rows) = (vec![], vec![]);
         for (old, _) in moved {
-            let Some(&was) = named.get(&pack_key(packer.dest(), &old.path)) else {
+            let Some(&was) = named.get(&pack_key(&packer.dest, &old.path)) else {
                 continue;
             };
             dropped.push(was);
@@ -1197,7 +1228,7 @@ impl Uploader {
                 rows.push((log.clone(), to, row));
             }
         }
-        self.commit(db, packer.dest(), dropped, rows, None).await?;
+        self.commit(db, &packer.dest, dropped, rows, None).await?;
         Ok(())
     }
 
@@ -1208,7 +1239,7 @@ impl Uploader {
     /// copy of its chunk found. What the node alone's look and the archive's take.
     pub async fn take(
         &self,
-        packer: &impl Packer,
+        packer: &Packer,
         node: &LocalNode,
         packs: &Packs,
         keep: impl Fn(&LogId) -> bool,
@@ -1219,7 +1250,7 @@ impl Uploader {
             .map(|(id, name)| (name, id))
             .collect();
         let found: BTreeSet<u32> = (packs.all.iter().flatten())
-            .filter_map(|p| names.get(&pack_key(packer.dest(), &p.path)).copied())
+            .filter_map(|p| names.get(&pack_key(&packer.dest, &p.path)).copied())
             .collect();
         let mut rows = vec![];
         for (log, s) in packs.view.iter().filter(|(l, _)| keep(l)) {
@@ -1257,8 +1288,8 @@ impl Uploader {
                 end = end.max(c.to);
             }
         }
-        packer.stats().adopted.fetch_add(rows.len() as u64, Relaxed);
-        self.commit(db, packer.dest(), vec![], rows, None).await?;
+        packer.stats.adopted.fetch_add(rows.len() as u64, Relaxed);
+        self.commit(db, &packer.dest, vec![], rows, None).await?;
         Ok(())
     }
 
@@ -1268,7 +1299,7 @@ impl Uploader {
     /// it). What the node alone's look (`adopt`) and a destination's (`Dest::sweep`) take.
     pub async fn view(
         &self,
-        packer: &impl Packer,
+        packer: &Packer,
         node: &LocalNode,
         listed: Vec<(Path, u64)>,
     ) -> Result<Packs> {
@@ -1276,7 +1307,7 @@ impl Uploader {
         for (path, size) in listed {
             match passed(packer.read_index(&path, size).await, true)? {
                 Some(index) => drop(packs.add(path, size, index)),
-                None => drop(unread.insert(pack_key(packer.dest(), &path))),
+                None => drop(unread.insert(pack_key(&packer.dest, &path))),
             }
         }
         if !unread.is_empty() {
@@ -1294,7 +1325,7 @@ impl Uploader {
                     }
                 }
             }
-            self.commit(db, packer.dest(), vec![], rows, None).await?;
+            self.commit(db, &packer.dest, vec![], rows, None).await?;
         }
         Ok(packs)
     }
@@ -1318,33 +1349,35 @@ impl Uploader {
         pass: bool,
     ) -> Result<()> {
         let alone = node.alone();
-        let all = self.list_objects(within).await?;
+        let all = self.packer.list_objects(within).await?;
         let mut listed: Vec<(Path, u64)> = vec![];
         for m in all {
             let pack = m.location.parts().any(|p| p.as_ref() == "pack");
             match named_size(&m.location) {
                 Some(len) if pack && len == m.size => listed.push((m.location, m.size)),
-                Some(_) if pack && alone => self.delete_object(&m.location).await?,
+                Some(_) if pack && alone => self.packer.delete_object(&m.location).await?,
                 _ => {}
             }
         }
         listed.sort();
-        let mut packs = self.view(self, node, listed).await?;
+        let mut packs = self.view(&self.packer, node, listed).await?;
         let keep = |l: &LogId| alone || node.tier_class(&l.stream);
-        self.take(self, node, &packs, keep).await?;
+        self.take(&self.packer, node, &packs, keep).await?;
         if alone {
             // (how much of the packs' bytes is live: what compaction leaves,
             // `pack_live_percent`; of all the store's, not one scope's)
             let me = node.cfg.id;
-            if within == &self.prefix {
-                self.stats
+            if within == &self.packer.prefix {
+                self.packer
+                    .stats
                     .live_permille
                     .store(live_permille(me, &packs), Relaxed);
             }
             let ids = (0..packs.all.len()).collect();
-            match Packer::compact(self, me, &mut packs, ids, true, None).await {
+            match self.packer.compact(me, &mut packs, ids, true, None).await {
                 Ok(moved) => {
-                    self.moved(self, node.store.db(), &packs, moved).await?;
+                    self.moved(&self.packer, node.store.db(), &packs, moved)
+                        .await?;
                     doomed.append(&mut packs.doomed);
                 }
                 // a look not a pass's (a delete's, `epochs`, or a cold read's, `adopted`'s of
@@ -1357,7 +1390,7 @@ impl Uploader {
                 Err(e) => return Err(e),
             }
         }
-        if within == &self.prefix {
+        if within == &self.packer.prefix {
             node.store.db().set_adopted().map_err(anyhow::Error::msg)?;
             self.adopted.store(true, Relaxed);
         }
@@ -1375,7 +1408,8 @@ impl Uploader {
         if !self.adopted.load(Relaxed) {
             let mut p = self.pass.lock().await;
             if !self.adopted.load(Relaxed) {
-                self.adopt(node, &mut p.doomed, &self.prefix, false).await?;
+                self.adopt(node, &mut p.doomed, &self.packer.prefix, false)
+                    .await?;
             }
         }
         Ok(())
@@ -1417,13 +1451,13 @@ impl Uploader {
                     "{log:?} at {seq}: {name} does not read, and no other pack holds it"
                 );
                 looked = true;
-                let within = self.prefix.clone().join(scope(&log.stream));
+                let within = self.packer.prefix.clone().join(scope(&log.stream));
                 let mut p = self.pass.lock().await;
                 self.adopt(node, &mut p.doomed, &within, false).await?;
                 continue;
             }
             #[cfg(any(test, feature = "test-util"))]
-            gate(&self.faults, "read").await;
+            gate(&self.packer.faults, "read").await;
             match self
                 .get_cold(dest, &path, log, (row.from, to), row, lane)
                 .await
@@ -1448,7 +1482,7 @@ impl Uploader {
         lane: &'static tokio::sync::Semaphore,
     ) -> Result<Chunk> {
         let store = match dest {
-            "" => &self.store,
+            "" => &self.packer.store,
             _ => {
                 &(self.dests.get(dest))
                     .with_context(|| format!("no destination {dest:?} in object_store"))?
@@ -1462,9 +1496,9 @@ impl Uploader {
             row.len,
             lane as *const _ as usize,
         );
-        let (store, at, deadline) = (store.clone(), path.clone(), self.deadline);
+        let (store, at, deadline) = (store.clone(), path.clone(), self.packer.deadline);
         #[cfg(any(test, feature = "test-util"))]
-        let faults = self.faults.clone();
+        let faults = self.packer.faults.clone();
         let bytes = self.cold.get(key, move || async move {
             #[cfg(any(test, feature = "test-util"))]
             {
@@ -1500,7 +1534,7 @@ impl Uploader {
     /// did not answer, and a floor picked without them could leave a log of the store's at or
     /// above it, to be read again.
     pub async fn epochs(&self, node: &LocalNode, stream: &str) -> Result<Vec<u64>> {
-        let within = self.prefix.clone().join(scope(stream));
+        let within = self.packer.prefix.clone().join(scope(stream));
         self.adopt(node, &mut self.pass.lock().await.doomed, &within, false)
             .await?;
         let logs = node.store.db().remote_logs(&of_stream(stream));
@@ -1545,7 +1579,7 @@ impl Uploader {
             ("adopted_chunks", |s| &s.adopted),
         ];
         for (name, of) in series {
-            let v = of(&self.stats).load(Relaxed);
+            let v = of(&self.packer.stats).load(Relaxed);
             out.push_str(&format!(
                 "# TYPE icecore_archive_{name}_total counter\n\
                  icecore_archive_{name}_total{{destination=\"default\"}} {v}\n"
@@ -1553,15 +1587,15 @@ impl Uploader {
         }
         let now = crate::store::now_ms();
         // (before its first look at everything, what it took before it started is behind too)
-        let first = (self.stats.sweeps.load(Relaxed) == 0).then_some(self.opened);
+        let first = (self.packer.stats.sweeps.load(Relaxed) == 0).then_some(self.opened);
         let lag = match self.dirty.all().iter().map(|d| d.1).chain(first).min() {
             None => 0.0,
             Some(since) => now.saturating_sub(since).max(1) as f64 / 1000.0,
         };
-        if let Some(u) = &self.uploads {
+        if let Some(u) = &self.packer.uploads {
             u.metrics(out);
         }
-        let ratio = self.stats.live_permille.load(Relaxed) as f64 / 1000.0;
+        let ratio = self.packer.stats.live_permille.load(Relaxed) as f64 / 1000.0;
         out.push_str(&format!(
             "# TYPE icecore_archive_lag_seconds gauge\n\
              icecore_archive_lag_seconds{{destination=\"default\"}} {lag}\n\
@@ -1685,8 +1719,7 @@ pub fn first_seen(floor: u64) -> (u64, bool) {
 /// holds. The SyncLoop model (crates/models/src/sync.rs) is the loop with both.
 #[allow(async_fn_in_trait)] // (implemented in this workspace only: no caller needs its bounds)
 pub trait Owner {
-    type Packer: Packer;
-    fn packer(&self) -> &Self::Packer;
+    fn packer(&self) -> &Packer;
     /// Rule `deadline`: when the owner's look stops holding (a call that writes is made only if
     /// it ends before); None, a node alone's, whose look always holds.
     fn until(&self) -> Option<Instant> {
@@ -1730,9 +1763,8 @@ pub struct Alone<'a> {
 }
 
 impl Owner for Alone<'_> {
-    type Packer = Uploader;
-    fn packer(&self) -> &Uploader {
-        self.up
+    fn packer(&self) -> &Packer {
+        &self.up.packer
     }
     fn forget(&mut self) {
         self.p.swept = None;
@@ -1841,7 +1873,7 @@ impl<'a> Sync<'a> {
     /// repair), and what lies past it is not put.
     pub async fn log<O: Owner>(&mut self, o: &mut O, log: &LogId) -> Result<bool> {
         #[cfg(any(test, feature = "test-util"))]
-        if o.packer().faults().lock().fail_log.as_ref() == Some(log) {
+        if o.packer().faults.lock().fail_log.as_ref() == Some(log) {
             anyhow::bail!("a test's fault: {log:?} does not read");
         }
         let (node, db) = (self.node, self.node.store.db());
@@ -1872,7 +1904,7 @@ impl<'a> Sync<'a> {
             let rows = db.remote_rows(log).map_err(anyhow::Error::msg)?;
             let later: Vec<u64> = rows.iter().map(|r| r.0).filter(|&to| to > seq).collect();
             if !later.is_empty() {
-                (o.packer().stats().pruned).fetch_add(later.len() as u64, Relaxed);
+                (o.packer().stats.pruned).fetch_add(later.len() as u64, Relaxed);
                 era = rows.iter().map(|r| r.1.era).max().unwrap_or(0) + 1;
                 let kept = rows.iter().rev().find(|r| r.0 <= seq);
                 ends = kept.map(|k| (rows[0].0, k.0));
@@ -1921,7 +1953,7 @@ impl<'a> Sync<'a> {
             // Count: sequences dropped here before any chunk held them, above where nothing
             // was unaccounted for (the store's last chunk, or where the node first held the
             // log); a start not known to be the log's is counted as that
-            let stats = o.packer().stats();
+            let stats = &o.packer().stats;
             stats.skipped.fetch_add(from.saturating_sub(since), Relaxed);
             if !known {
                 stats.unknown_starts.fetch_add(1, Relaxed);
@@ -1959,7 +1991,7 @@ impl<'a> Sync<'a> {
     pub async fn flush<O: Owner>(&mut self, o: &mut O) -> Result<()> {
         let me = self.node.cfg.id;
         let packs = std::mem::take(&mut self.pending.0).into_iter();
-        let split = o.packer().split_bytes();
+        let split = o.packer().split;
         let packs = packs.flat_map(|(scope, (items, _))| {
             Pending::split(items, split)
                 .into_iter()
@@ -2055,8 +2087,6 @@ pub struct Faults {
     pub refuse_deletes: bool,
     /// Every GET fails without reaching the store; a listing still answers.
     pub get_down: bool,
-    /// Every call takes this long first, before its deadline starts.
-    pub latency: Option<Duration>,
     /// Every call moves the clock a look is held by (`Dest::now`) on by this much, and
     /// takes no longer: a pass that outlives its look on any machine, however fast.
     pub lag: Option<Duration>,
@@ -2256,9 +2286,9 @@ mod model_tiered {
                         *seq += n as u64;
                     }
                     Op::Pass => all = node.upload_pass().await.is_ok() && !down,
-                    Op::Tear => u.faults.lock().tear = true,
-                    Op::Unanswered => u.faults.lock().unanswered = true,
-                    Op::Down(d) => (down, u.faults.lock().down) = (d, d),
+                    Op::Tear => u.packer.faults.lock().tear = true,
+                    Op::Unanswered => u.packer.faults.lock().unanswered = true,
+                    Op::Down(d) => (down, u.packer.faults.lock().down) = (d, d),
                     Op::Delete(s) => {
                         let floor = node.delete_stream(&format!("s{s}")).await.unwrap();
                         epochs[s as usize] = epochs[s as usize].max(floor);
@@ -2271,14 +2301,14 @@ mod model_tiered {
                         node.shutdown().await;
                         drop(node);
                         node = LocalNode::open(cfg.clone()).await.unwrap();
-                        node.uploader.as_ref().unwrap().faults.lock().down = down;
+                        node.uploader.as_ref().unwrap().packer.faults.lock().down = down;
                     }
                 }
                 check(&node, &acked, all)?;
             }
             // the store back and no fault left: a pass goes through, and says so
             let u = node.uploader.as_ref().unwrap();
-            *u.faults.lock() = Faults::default();
+            *u.packer.faults.lock() = Faults::default();
             node.upload_pass().await.unwrap();
             let m = node.metrics();
             prop_assert!(
@@ -2311,6 +2341,71 @@ mod model_tiered {
 }
 
 /// Stream splitting's partition of a scope's items (`Pending::split`).
+#[cfg(test)]
+mod props_packer {
+    use super::*;
+
+    /// A `Packer` over a local directory, its calls given up after `timeout_ms`.
+    fn packer(dir: &std::path::Path, timeout_ms: u64) -> Packer {
+        let cfg: ObjectStoreConfig = serde_json::from_value(serde_json::json!({
+            "url": format!("file://{}", dir.display()),
+            "timeout_ms": timeout_ms,
+        }))
+        .unwrap();
+        Packer::new(
+            crate::obj::open_store(&cfg.url, &cfg.options).unwrap(),
+            "",
+            &cfg,
+        )
+    }
+
+    /// Why (the archive's Deadline, icecore-models `archive`): a call that puts or removes is
+    /// made only if it ends, its deadline whole, before the look stops holding; a node alone's
+    /// (no look) always may. A test's lag moves the look's clock on by itself at every call,
+    /// so a pass outlives its look whatever the machine.
+    #[tokio::test]
+    async fn a_write_ends_before_the_look_stops_holding_and_a_lag_moves_its_clock() {
+        let d = tempfile::tempdir().unwrap();
+        let p = packer(d.path(), 60_000);
+        let minute = Duration::from_secs(60);
+        let now = crate::clock::now();
+        assert!(p.may_write(None).is_ok());
+        assert!(
+            p.may_write(Some(now + minute / 2)).is_err(),
+            "past its deadline"
+        );
+        assert!(p.may_write(Some(now + minute * 3)).is_ok());
+        assert!(p.now() >= now && p.now() < now + minute);
+        p.faults.lock().lag = Some(minute * 2);
+        let _ = p.call("LIST", async { Ok(()) }).await;
+        assert!(
+            p.now() >= now + minute * 2,
+            "the lag moved the look's clock on"
+        );
+        assert!(p.may_write(Some(now + minute * 3)).is_err());
+    }
+
+    /// Why: a test's store that refuses DELETEs refuses them alone (a compaction's old pack
+    /// stays), and one whose GETs are down still lists and puts.
+    #[tokio::test]
+    async fn a_store_refusing_deletes_or_gets_refuses_those_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = packer(d.path(), 60_000);
+        let path = p.prefix.clone().join("x");
+        p.faults.lock().refuse_deletes = true;
+        p.put_now(&path, Bytes::from_static(b"x"), PutMode::Create)
+            .await
+            .unwrap();
+        assert!(p.get_object(&path, 10).await.unwrap().is_some());
+        assert!(p.delete_object(&path).await.is_err());
+        p.faults.lock().refuse_deletes = false;
+        p.faults.lock().get_down = true;
+        assert!(p.get_object(&path, 10).await.is_err());
+        assert_eq!(p.list_objects(&p.prefix).await.unwrap().len(), 1);
+        p.delete_object(&path).await.unwrap();
+    }
+}
+
 #[cfg(test)]
 mod props_split {
     use super::*;
@@ -2464,16 +2559,16 @@ mod props_tier {
             "behind, in seconds: {behind}"
         );
         // (a pass that fails is said, and the next goes on)
-        node.uploader.as_ref().unwrap().faults.lock().down = true;
+        node.uploader.as_ref().unwrap().packer.faults.lock().down = true;
         let serving = tokio::spawn({
             let node = node.clone();
             async move { node.until_fault().await }
         });
         let u = node.uploader.as_ref().unwrap();
-        while u.stats.failures.load(Relaxed) == 0 {
+        while u.packer.stats.failures.load(Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        u.faults.lock().down = false;
+        u.packer.faults.lock().down = false;
         let deadline = crate::clock::now() + Duration::from_secs(20);
         while node.store.db().remote_at(&log, 0).unwrap().is_none() {
             assert!(crate::clock::now() < deadline, "not put");
@@ -2555,7 +2650,13 @@ mod props_tier {
             "its last batch's accept time, from the chunk"
         );
         assert_eq!(
-            node.uploader.as_ref().unwrap().stats.adopted.load(Relaxed),
+            node.uploader
+                .as_ref()
+                .unwrap()
+                .packer
+                .stats
+                .adopted
+                .load(Relaxed),
             1
         );
     }
@@ -2695,7 +2796,10 @@ mod props_tier {
         assert_eq!(node.store.db().remote_logs(b"").unwrap(), vec![]);
         let u = node.uploader.as_ref().unwrap();
         assert_eq!(
-            (u.stats.pruned.load(Relaxed), u.stats.sweeps.load(Relaxed)),
+            (
+                u.packer.stats.pruned.load(Relaxed),
+                u.packer.stats.sweeps.load(Relaxed)
+            ),
             (1, 1)
         );
         node.shutdown().await;
@@ -2801,7 +2905,7 @@ mod props_tier {
                 .0
         );
         assert_eq!(
-            u.stats.compacted.load(Relaxed),
+            u.packer.stats.compacted.load(Relaxed),
             1,
             "the hot pack removed whole"
         );
@@ -2840,7 +2944,14 @@ mod props_tier {
         node.gate.look(Some(0), None);
         // (an append is refused now: a repair's batch is taken)
         node.take(&[Batch::parse(put(2)).unwrap()]).await.unwrap();
-        let u = node.uploader.as_ref().unwrap().uploads.clone().unwrap();
+        let u = node
+            .uploader
+            .as_ref()
+            .unwrap()
+            .packer
+            .uploads
+            .clone()
+            .unwrap();
         let before = u.waited_ns.load(Relaxed);
         node.upload_pass().await.unwrap();
         assert!(node.metrics().contains("icecore_upload_limit_lifted 1\n"));
@@ -2919,12 +3030,16 @@ mod props_tier {
         let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().tear = true;
+        u.packer.faults.lock().tear = true;
         assert!(node.upload_pass().await.is_err());
         assert_eq!(node.store.db().remote_logs(b"").unwrap(), vec![]);
         node.upload_pass().await.unwrap();
         assert_eq!(rows_read(&node, &log("w")), 1);
-        assert_eq!(u.stats.packs.load(Relaxed), 1, "the torn one is no pack");
+        assert_eq!(
+            u.packer.stats.packs.load(Relaxed),
+            1,
+            "the torn one is no pack"
+        );
     }
 
     /// Why (the SyncLoop model, `look_after_fail`; `MC_sync_core_before` was this loop): a
@@ -2941,7 +3056,7 @@ mod props_tier {
         let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().unanswered = true;
+        u.packer.faults.lock().unanswered = true;
         assert!(node.upload_pass().await.is_err());
         node.upload_pass().await.unwrap();
         assert_eq!(rows_read(&node, &log("w")), 1);
@@ -2973,7 +3088,7 @@ mod props_tier {
         let b = Batch::encode(&of("acme/x"), 0, &[(0, &b"x"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().tear_after = Some(2);
+        u.packer.faults.lock().tear_after = Some(2);
         assert!(node.upload_pass().await.is_err());
         let now = db.remote_at(&of("t"), 0).unwrap().unwrap().1.pack;
         assert_ne!(now, was, "t's chunk put again without s's");
@@ -2995,11 +3110,11 @@ mod props_tier {
             let b = Batch::encode(&log(w), 0, &[(0, &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        u.faults.lock().fail_log = Some(log("a"));
+        u.packer.faults.lock().fail_log = Some(log("a"));
         assert!(node.upload_pass().await.is_err());
         assert_eq!(db.remote_ends(&log("a")).unwrap(), None);
         assert_eq!(db.remote_ends(&log("b")).unwrap(), Some((1, 1)), "b put");
-        u.faults.lock().fail_log = None;
+        u.packer.faults.lock().fail_log = None;
         node.upload_pass().await.unwrap();
         assert_eq!(
             db.remote_ends(&log("a")).unwrap(),
@@ -3012,9 +3127,9 @@ mod props_tier {
             let b = Batch::encode(&log(w), 1, &[(1, &big()[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
         }
-        u.faults.lock().down = true;
+        u.packer.faults.lock().down = true;
         assert!(node.upload_pass().await.is_err());
-        u.faults.lock().down = false;
+        u.packer.faults.lock().down = false;
         node.upload_pass().await.unwrap();
         for w in ["a", "b"] {
             assert_eq!(db.remote_ends(&log(w)).unwrap(), Some((1, 2)), "{w}");
@@ -3097,8 +3212,7 @@ mod props_tier {
     struct Again<'a>(Alone<'a>, Option<u64>);
 
     impl Owner for Again<'_> {
-        type Packer = Uploader;
-        fn packer(&self) -> &Uploader {
+        fn packer(&self) -> &Packer {
             self.0.packer()
         }
         fn forget(&mut self) {
@@ -3147,9 +3261,9 @@ mod props_tier {
         sync.flush(&mut owner).await.unwrap();
         assert!(ran.error.is_none());
         assert_eq!(rows(db), [(0, 1, 0), (1, 3, 1)]);
-        assert_eq!(u.stats.pruned.load(Relaxed), 2);
-        assert_eq!(u.stats.skipped.load(Relaxed), 0);
-        assert_eq!(u.stats.unknown_starts.load(Relaxed), 0);
+        assert_eq!(u.packer.stats.pruned.load(Relaxed), 2);
+        assert_eq!(u.packer.stats.skipped.load(Relaxed), 0);
+        assert_eq!(u.packer.stats.unknown_starts.load(Relaxed), 0);
     }
 
     /// Why (`Owner::since`, the destination's count, now a node alone's too; the diff's
@@ -3169,7 +3283,7 @@ mod props_tier {
         assert!(node.append(1, b).await.is_success());
         node.upload_pass().await.unwrap();
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().down = true;
+        u.packer.faults.lock().down = true;
         for seq in 1..3 {
             let b = Batch::encode(&log("w"), seq, &[(seq, &b"x"[..])]).unwrap();
             assert!(node.append(1, b).await.is_success());
@@ -3179,15 +3293,15 @@ mod props_tier {
             .unwrap();
         let b = Batch::encode(&log("w"), 3, &[(3, &b"x"[..])]).unwrap();
         assert!(node.append(1, b).await.is_success());
-        u.faults.lock().down = false;
+        u.packer.faults.lock().down = false;
         node.upload_pass().await.unwrap();
         // (the store's log now ends at 4: its first chunk dead below the floor mark)
         assert_eq!(
             node.store.db().remote_ends(&log("w")).unwrap(),
             Some((4, 4))
         );
-        assert_eq!(u.stats.skipped.load(Relaxed), 2, "sequences 1 and 2");
-        assert_eq!(u.stats.unknown_starts.load(Relaxed), 0);
+        assert_eq!(u.packer.stats.skipped.load(Relaxed), 2, "sequences 1 and 2");
+        assert_eq!(u.packer.stats.unknown_starts.load(Relaxed), 0);
     }
 
     /// Why (`look_after_fail`; the diff's mutants): a PUT not known put mid-pass stops the
@@ -3206,10 +3320,14 @@ mod props_tier {
             assert!(node.append(1, b).await.is_success());
         }
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().tear = true;
+        u.packer.faults.lock().tear = true;
         assert!(node.upload_pass().await.is_err());
         assert_eq!(node.store.db().remote_logs(b"").unwrap(), vec![]);
-        assert_eq!(u.stats.packs.load(Relaxed), 0, "nothing put after it");
+        assert_eq!(
+            u.packer.stats.packs.load(Relaxed),
+            0,
+            "nothing put after it"
+        );
     }
 
     /// Why (the destination's look did, the node alone's did not: one look, `Uploader::view`):
@@ -3262,12 +3380,16 @@ mod props_tier {
         node.delete_stream("s").await.unwrap();
         let u = node.uploader.as_ref().unwrap();
         // (the delete's tomb is put, its answer lost: the pass fails before it compacts)
-        u.faults.lock().unanswered = true;
+        u.packer.faults.lock().unanswered = true;
         assert!(node.upload_pass().await.is_err());
         assert_eq!(files(store.path()).len(), 2);
-        u.faults.lock().tear = true;
+        u.packer.faults.lock().tear = true;
         let mut doomed = vec![];
-        assert!(u.adopt(&node, &mut doomed, &u.prefix, true).await.is_err());
+        assert!(
+            u.adopt(&node, &mut doomed, &u.packer.prefix, true)
+                .await
+                .is_err()
+        );
         assert!(doomed.is_empty());
     }
 
@@ -3285,7 +3407,7 @@ mod props_tier {
             .await
             .unwrap();
         let u = other.uploader.as_ref().unwrap();
-        u.faults.lock().get_down = true;
+        u.packer.faults.lock().get_down = true;
         // (a store that holds nothing is asked for no GET: the look goes through)
         other.upload_pass().await.unwrap();
         let node = LocalNode::open(alone(d.path(), store.path()))
@@ -3298,7 +3420,7 @@ mod props_tier {
         u.pass.lock().await.swept = None;
         assert!(other.upload_pass().await.is_err());
         assert_eq!(other.store.db().remote_logs(b"").unwrap(), vec![]);
-        u.faults.lock().get_down = false;
+        u.packer.faults.lock().get_down = false;
         other.upload_pass().await.unwrap();
         assert_eq!(rows_read(&other, &log("w")), 1);
     }
@@ -3352,7 +3474,7 @@ mod props_tier {
         let u = node.uploader.as_ref().unwrap();
         let gate = |u: &Uploader| {
             let g = Gate::default();
-            u.faults.lock().gates.insert("read", g.clone());
+            u.packer.faults.lock().gates.insert("read", g.clone());
             g
         };
         let mut g = gate(u);
@@ -3385,7 +3507,7 @@ mod props_tier {
         let chunk = reading.await.unwrap().unwrap().expect("a chunk");
         assert_eq!(chunk.batches, vec![b.clone()]);
         assert_eq!(
-            u.stats.compacted.load(Relaxed),
+            u.packer.stats.compacted.load(Relaxed),
             2,
             "both packs it took removed"
         );
@@ -3407,10 +3529,10 @@ mod props_tier {
         g.reached.notified().await;
         node.delete_stream("t").await.unwrap();
         node.upload_pass().await.unwrap();
-        u.faults.lock().gates.remove("read");
+        u.packer.faults.lock().gates.remove("read");
         g.go.notify_one();
         assert_eq!(reading.await.unwrap().unwrap().unwrap().batches, vec![b]);
-        assert_eq!(u.stats.compacted.load(Relaxed), 0);
+        assert_eq!(u.packer.stats.compacted.load(Relaxed), 0);
     }
 
     /// Why (audit §7.1): cursors that read one cold chunk at once make one GET of it, and each
@@ -3423,7 +3545,7 @@ mod props_tier {
         let (node, b) = tiered(d.path(), store.path(), 0).await;
         let u = node.uploader.as_ref().unwrap();
         let g = Gate::default();
-        u.faults.lock().gates.insert("cold-get", g.clone());
+        u.packer.faults.lock().gates.insert("cold-get", g.clone());
         let read = || {
             let node = node.clone();
             tokio::spawn(async move {
@@ -3506,22 +3628,22 @@ mod props_tier {
             copy.display().to_string()
         );
         // (a row whose pack the store holds is left as it is: the next look takes nothing)
-        let adopted = u.stats.adopted.load(Relaxed);
+        let adopted = u.packer.stats.adopted.load(Relaxed);
         u.pass.lock().await.swept = None;
         node.upload_pass().await.unwrap();
         assert_eq!(
-            u.stats.adopted.load(Relaxed),
+            u.packer.stats.adopted.load(Relaxed),
             adopted,
             "nothing new to take"
         );
         // (and the store away: its error, not a look elsewhere)
-        u.faults.lock().get_down = true;
+        u.packer.faults.lock().get_down = true;
         let e = u
             .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
             .await
             .unwrap_err();
         assert!(e.downcast_ref::<object_store::Error>().is_some(), "{e:#}");
-        u.faults.lock().get_down = false;
+        u.packer.faults.lock().get_down = false;
         std::fs::remove_file(&copy).unwrap();
         let e = u
             .read_cold(&node, &log("w"), 0, &obj::FOREGROUND)
@@ -3558,11 +3680,11 @@ mod props_tier {
         let (before, mut doomed) = (files(store.path()), vec![]);
         let marked = BTreeSet::from([id]);
         // (nor does it ask this store for it: one that does not answer fails nothing)
-        u.faults.lock().get_down = true;
-        u.compact_marked(u, &node, (0, None), &marked, |_| true, &mut doomed)
+        u.packer.faults.lock().get_down = true;
+        u.compact_marked(&u.packer, &node, (0, None), &marked, |_| true, &mut doomed)
             .await
             .unwrap();
-        u.faults.lock().get_down = false;
+        u.packer.faults.lock().get_down = false;
         assert!(doomed.is_empty());
         assert_eq!(files(store.path()), before);
         assert_eq!(db.remote_at(&log("w"), 0).unwrap().unwrap().1, row);
@@ -3703,10 +3825,10 @@ mod props_tier {
         node.upload_pass().await.unwrap();
         let other = LocalNode::open(cfg(e.path())).await.unwrap();
         let u = other.uploader.as_ref().unwrap();
-        u.faults.lock().down = true;
+        u.packer.faults.lock().down = true;
         let refused = other.delete_stream("s").await.unwrap_err();
         assert!(format!("{refused:#}").contains("try again"), "{refused:#}");
-        u.faults.lock().down = false;
+        u.packer.faults.lock().down = false;
         let floor = other.delete_stream("s").await.unwrap();
         assert!(floor > 5 && floor <= 9, "{floor}: above s's epochs alone");
         let req = crate::proto::Control::ReadCursor {
@@ -3826,7 +3948,7 @@ mod props_tier {
         let b = Batch::encode(&log("w"), 0, &[(0, &b"x"[..])]).unwrap();
         assert!(node.append(1, b.clone()).await.is_success());
         node.upload_pass().await.unwrap();
-        node.uploader.as_ref().unwrap().faults.lock().down = true;
+        node.uploader.as_ref().unwrap().packer.faults.lock().down = true;
         let req = crate::proto::Control::ReadCursor {
             stream: "s".into(),
             cursor: vec![],
@@ -3844,7 +3966,7 @@ mod props_tier {
         node.shutdown().await;
         drop(node);
         let node = LocalNode::open(cfg.clone()).await.unwrap();
-        node.uploader.as_ref().unwrap().faults.lock().down = true;
+        node.uploader.as_ref().unwrap().packer.faults.lock().down = true;
         assert_eq!(read(node).await.unwrap().body[4..], b[..]);
         // but a node that holds nothing of the stream (replaced empty) does: it says try
         // again, never that the stream is empty
@@ -3852,7 +3974,7 @@ mod props_tier {
         let mut c = alone(e.path(), store.path());
         c.streams = cfg.streams.clone();
         let empty = LocalNode::open(c).await.unwrap();
-        empty.uploader.as_ref().unwrap().faults.lock().down = true;
+        empty.uploader.as_ref().unwrap().packer.faults.lock().down = true;
         let said = match read(empty).await {
             Ok(f) => String::from_utf8_lossy(&f.body).into_owned(),
             Err(e) => format!("{e:#}"),
@@ -3866,7 +3988,13 @@ mod props_tier {
     async fn a_cold_read_the_store_does_not_answer_says_try_again() {
         let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (node, _) = tiered(d.path(), store.path(), 0).await;
-        node.uploader.as_ref().unwrap().faults.lock().get_down = true;
+        node.uploader
+            .as_ref()
+            .unwrap()
+            .packer
+            .faults
+            .lock()
+            .get_down = true;
         let req = crate::proto::Control::ReadCursor {
             stream: "s".into(),
             cursor: vec![],
@@ -3911,7 +4039,7 @@ mod props_tier {
         assert!(!read(node.clone()).await.is_empty(), "read from the store");
         let g = Gate::default();
         let u = node.uploader.as_ref().unwrap();
-        u.faults.lock().gates.insert("read", g.clone());
+        u.packer.faults.lock().gates.insert("read", g.clone());
         let reading = tokio::spawn(read(node.clone()));
         g.reached.notified().await;
         node.delete_stream("s").await.unwrap();
@@ -3921,12 +4049,12 @@ mod props_tier {
         // and a log deleted before is not asked of the store: a node that learns of a delete
         // after its peers compacted the log's packs away (down for it, its `REMOTE` rows naming
         // packs gone) reads nothing of it, not "try again" for good (tiered.feature)
-        u.faults.lock().get_down = true;
+        u.packer.faults.lock().get_down = true;
         assert!(
             read(node.clone()).await.is_empty(),
             "deleted before, its pack gone"
         );
-        u.faults.lock().get_down = false;
+        u.packer.faults.lock().get_down = false;
         // a writer of the delete's epoch is the stream's, from the store too
         let floor = node.store.floor("s");
         let new = LogId {
@@ -4044,7 +4172,7 @@ mod props_tier {
         assert!(node.append(1, b(0)).await.is_success());
         let u = node.uploader.as_ref().unwrap();
         let g = Gate::default();
-        u.faults.lock().gates.insert("synced", g.clone());
+        u.packer.faults.lock().gates.insert("synced", g.clone());
         let pass = tokio::spawn({
             let node = node.clone();
             async move { node.upload_pass().await }
@@ -4081,7 +4209,7 @@ mod props_tier {
         node.delete_stream("s").await.unwrap();
         let u = node.uploader.as_ref().unwrap();
         let g = Gate::default();
-        u.faults.lock().gates.insert("pack", g.clone());
+        u.packer.faults.lock().gates.insert("pack", g.clone());
         let pass = tokio::spawn({
             let node = node.clone();
             async move { node.upload_pass().await }
@@ -4400,8 +4528,8 @@ mod model_tier_reads {
                         }
                         let _ = node.upload_pass_at(now).await;
                     }
-                    Op::Tear => u.faults.lock().tear = true,
-                    Op::Down(d) => (down, u.faults.lock().down) = (d, d),
+                    Op::Tear => u.packer.faults.lock().tear = true,
+                    Op::Down(d) => (down, u.packer.faults.lock().down) = (d, d),
                     Op::Delete(s) => {
                         let deleted = node.delete_stream(&format!("s{s}")).await;
                         match deleted {
@@ -4428,7 +4556,7 @@ mod model_tier_reads {
                     },
                     Op::Racing(s) => {
                         let g = Gate::default();
-                        u.faults.lock().gates.insert("read", g.clone());
+                        u.packer.faults.lock().gates.insert("read", g.clone());
                         let mut reading = tokio::spawn({
                             let (node, s) = (node.clone(), format!("s{s}"));
                             async move { read(&node, &s).await }
@@ -4438,7 +4566,7 @@ mod model_tier_reads {
                             _ = g.reached.notified() => None,
                             got = &mut reading => Some(got.unwrap()),
                         };
-                        u.faults.lock().gates.remove("read");
+                        u.packer.faults.lock().gates.remove("read");
                         let got = match got {
                             Some(got) => got,
                             None => {
@@ -4461,16 +4589,16 @@ mod model_tier_reads {
                         node.shutdown().await;
                         drop(node);
                         node = LocalNode::open(cfg(disks)).await.unwrap();
-                        node.uploader.as_ref().unwrap().faults.lock().down = down;
+                        node.uploader.as_ref().unwrap().packer.faults.lock().down = down;
                     }
                     Op::Replace => {
-                        *u.faults.lock() = Faults::default();
+                        *u.packer.faults.lock() = Faults::default();
                         node.upload_pass().await.unwrap();
                         node.shutdown().await;
                         drop(node);
                         disks += 1;
                         node = LocalNode::open(cfg(disks)).await.unwrap();
-                        node.uploader.as_ref().unwrap().faults.lock().down = down;
+                        node.uploader.as_ref().unwrap().packer.faults.lock().down = down;
                         // (a new writer log of each stream: the old ones are the store's)
                         epochs.iter_mut().for_each(|e| *e += 1);
                     }
@@ -4479,7 +4607,7 @@ mod model_tier_reads {
                 kept(&node, &acked, (&gone, &floors))?;
             }
             // the store back and no fault left: every tier stream reads whole
-            *node.uploader.as_ref().unwrap().faults.lock() = Faults::default();
+            *node.uploader.as_ref().unwrap().packer.faults.lock() = Faults::default();
             node.upload_pass().await.unwrap();
             for s in 0..3 {
                 let got = read(&node, &format!("s{s}")).await.unwrap();

@@ -25,6 +25,8 @@
 //! - **Forks** (`Stream-Forked-From`) are by copy (`fork`, over `owned::fork`): a source
 //!   deleted is gone, not kept for its forks. The subscription APIs (`__ds`) are not served
 //!   (spec/README.md).
+#![forbid(unsafe_code)]
+
 use bytes::Bytes;
 use std::collections::HashMap;
 
@@ -230,14 +232,16 @@ impl Producers {
 
 // The door: the requests, served by an owner this gateway holds.
 
-use crate::admit::Use;
-use crate::http::{Body, Http, Refusal, Tenant, named, params, percent_decode, refusal_body};
 use base64::Engine;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
 use icecore_client::owned::{ForkRefused, Owner};
+use icecore_gateway::admit::Use;
+use icecore_gateway::http::{
+    Body, Http, Refusal, Tenant, named, params, percent_decode, refusal_body,
+};
 use icecore_wire::proto::Refused as OwnerRefused;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -265,7 +269,7 @@ const MAX_SAFE: u64 = (1 << 53) - 1;
 /// the readers waiting on it.
 #[derive(Default)]
 pub struct Streams {
-    held: parking_lot::Mutex<crate::lru::Lru<String, Arc<Held>>>,
+    held: parking_lot::Mutex<icecore_gateway::lru::Lru<String, Arc<Held>>>,
 }
 
 struct Held {
@@ -283,9 +287,9 @@ impl Held {
     /// last that did (a reader that asks in a loop takes it over once a `REFRESH` at most).
     fn may_refresh(&self) -> bool {
         let mut last = self.refreshed.lock();
-        let may = last.is_none_or(|t| crate::clock::elapsed(t) >= REFRESH);
+        let may = last.is_none_or(|t| icecore_gateway::clock::elapsed(t) >= REFRESH);
         if may {
-            *last = Some(crate::clock::now());
+            *last = Some(icecore_gateway::clock::now());
         }
         may
     }
@@ -579,12 +583,12 @@ impl Default for Durable {
     }
 }
 
-impl crate::http::Adapter for Durable {
+impl icecore_gateway::http::Adapter for Durable {
     fn take(
         &self,
         door: &Arc<Http>,
         req: Request<Incoming>,
-    ) -> Result<crate::http::Answer, Request<Incoming>> {
+    ) -> Result<icecore_gateway::http::Answer, Request<Incoming>> {
         let Some(name) = req.uri().path().strip_prefix(PATH).map(str::to_string) else {
             return Err(req);
         };
@@ -677,7 +681,7 @@ async fn body(
     req: Request<Incoming>,
 ) -> Result<(Bytes, Room), Response<Body>> {
     // (what the batch says beside its messages, and each event's tag byte, are `store`'s)
-    let most = crate::http::most_owned(stream);
+    let most = icecore_gateway::http::most_owned(stream);
     let too_large = || {
         let why = format!("a request's body is at most {most} bytes");
         refused(StatusCode::PAYLOAD_TOO_LARGE, &why, &[])
@@ -753,7 +757,7 @@ async fn store(
         let now_us = icecore_client::now_ms() * 1000;
         let bytes: Vec<Vec<u8>> = items.iter().map(Item::encode).collect();
         // (a batch is one owner append: a body at the most and its control event are not)
-        let most = crate::http::most_owned(stream);
+        let most = icecore_gateway::http::most_owned(stream);
         if bytes.iter().map(Vec::len).sum::<usize>() > most {
             let why =
                 format!("a batch is at most {most} bytes with what it says beside its messages");
@@ -772,8 +776,10 @@ async fn store(
             }
             Err(e) => {
                 *g = None;
+                // (fenced by another gateway's takeover, or the owner's node restarted or is
+                // down: nothing was stored, and the stream is claimed again from its log)
                 let fenced = matches!(e.downcast_ref(), Some(OwnerRefused::Fenced(_)));
-                if !fenced || again {
+                if !(fenced || e.reclaim()) || again {
                     return Err(failed(&e));
                 }
                 again = true;
@@ -816,7 +822,7 @@ async fn put(
     let host = header(&req, "host").unwrap_or("localhost");
     let location = format!(
         "{scheme}://{host}{PATH}{}",
-        crate::http::percent_encode(name)
+        icecore_gateway::http::percent_encode(name)
     );
     if let Some(from) = header(&req, "stream-forked-from") {
         let from = from.to_string();
@@ -1071,21 +1077,16 @@ async fn fork(
         };
     }
     *g = None;
-    // each batch the copy appends: admitted, given room, and metered as an append (as
-    // `Http::fork_as` charges it)
-    let charge = |bytes: u64, events: u64| async move {
-        let refused = icecore_client::Error::new;
-        http.admit(tenant, stream, bytes).await.map_err(refused)?;
-        let room = http.room(bytes as usize).await.map_err(refused)?;
-        tenant.meter(Use::AppendedEvents, events);
-        tenant.meter(Use::AppendedBytes, bytes);
-        tenant.meter(Use::AppendedWireBytes, bytes);
-        Ok(room)
-    };
     let epoch = icecore_client::epoch_nanos();
-    icecore_client::owned::fork(&http.client, &src, at, stream, epoch, charge)
+    let (owner, bytes) = (icecore_client::owned::fork(&http.client, &src, at, stream, epoch))
         .await
         .map_err(fork_refused)?;
+    // what it copied metered as an append (as `Http::fork_as` meters it)
+    if let Some(o) = &owner {
+        tenant.meter(Use::AppendedEvents, o.len());
+        tenant.meter(Use::AppendedBytes, bytes);
+        tenant.meter(Use::AppendedWireBytes, bytes);
+    }
     // (room for its own append, as any append's: nothing is held now, so none waits holding)
     let _room = http.room(body.len()).await.map_err(from_refusal)?;
     let mut items = vec![Item::Control(Control::Config(config.clone()))];
@@ -1162,7 +1163,7 @@ type Room = Option<tokio::sync::OwnedSemaphorePermit>;
 /// Each message stored metered as the tenant's appended event (`http::metered`).
 fn metered<'a>(tenant: &Tenant, msgs: impl IntoIterator<Item = &'a Bytes>) {
     for m in msgs {
-        crate::http::metered(tenant, m.len(), m.len());
+        icecore_gateway::http::metered(tenant, m.len(), m.len());
     }
 }
 
@@ -1544,7 +1545,7 @@ async fn get(
                 json: false,
                 base64,
                 given,
-                started: crate::clock::now(),
+                started: icecore_gateway::clock::now(),
                 done: false,
                 _places: places,
             };
@@ -1586,7 +1587,7 @@ async fn long_poll(
     mut rx: tokio::sync::watch::Receiver<u64>,
     cursor: impl Fn() -> String,
 ) -> Response<Body> {
-    let deadline = crate::clock::tokio_now() + http.part::<Durable>().long_poll;
+    let deadline = icecore_gateway::clock::tokio_now() + http.part::<Durable>().long_poll;
     while f.msgs.is_empty() && f.next >= f.len && !f.closed {
         if tokio::time::timeout_at(deadline, rx.changed())
             .await
@@ -1710,7 +1711,7 @@ impl Sse {
                 return Some(out);
             }
             sent = true;
-            if crate::clock::elapsed(self.started) >= self.http.part::<Durable>().sse_for {
+            if icecore_gateway::clock::elapsed(self.started) >= self.http.part::<Durable>().sse_for {
                 return None;
             }
             let mut rx = rx;
@@ -1993,6 +1994,9 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
+
+    /// The door's products in these tests: Durable Streams alone.
+    const PRODUCTS: icecore_gateway::http::Products = |_| Ok(vec![Arc::new(Durable::default())]);
     use icecore_node::node::{LocalNode as Node, NodeConfig};
     use proptest::prelude::*;
     use std::net::SocketAddr;
@@ -2026,7 +2030,11 @@ mod model {
     async fn door_counted(
         node: SocketAddr,
         change: impl FnOnce(&mut Http),
-    ) -> (Arc<Http>, SocketAddr, Arc<crate::admit::testing::Counted>) {
+    ) -> (
+        Arc<Http>,
+        SocketAddr,
+        Arc<icecore_gateway::admit::testing::Counted>,
+    ) {
         let config = format!(
             r#"{{"nodes": ["tcp://{node}"], "node_token": "tok",
                 "tokens": [{{"token": "acme", "prefixes": ["acme/"]}}, {{"token": "bolt", "prefixes": ["bolt/"]}},
@@ -2035,7 +2043,7 @@ mod model {
                            {{"token": "writer", "prefixes": ["acme/"], "read": false}}]}}"#
         );
         let cfg = serde_json::from_str(&config).unwrap();
-        let (mut http, counted) = crate::http::model::open_counted(&cfg).unwrap();
+        let (mut http, counted) = icecore_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
         change(Arc::get_mut(&mut http).unwrap());
         let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
         (http, at.unwrap(), counted)
@@ -2538,9 +2546,8 @@ mod model {
             panic!("{made:?}")
         };
         // (the copy, and no config: as `fork` leaves it when the gateway dies there)
-        let charge = |_, _| async { Ok(()) };
         let epoch = icecore_client::epoch_nanos();
-        let o = icecore_client::owned::fork(&h.client, "acme/a", len, "acme/f", epoch, charge);
+        let o = icecore_client::owned::fork(&h.client, "acme/a", len, "acme/f", epoch);
         drop(o.await.unwrap());
         let half = ask(at, "HEAD", f, "", "").await;
         assert_eq!(half.h("stream-closed"), Some("true"), "{half:?}");
@@ -2924,8 +2931,8 @@ mod model {
         // (each message stored is the tenant's appended event, metered as the door's appends)
         let used = |what| counted.used("acme/", what);
         let (events, bytes) = (
-            crate::admit::Use::AppendedEvents,
-            crate::admit::Use::AppendedBytes,
+            icecore_gateway::admit::Use::AppendedEvents,
+            icecore_gateway::admit::Use::AppendedBytes,
         );
         assert_eq!((used(events), used(bytes)), (3, 17));
     }
@@ -2971,7 +2978,7 @@ mod model {
             ("ab", Some("true"))
         );
         assert!(got.h("etag").unwrap().ends_with(":c\""));
-        let started = crate::clock::now();
+        let started = icecore_gateway::clock::now();
         let poll = ask(
             at,
             "GET",
@@ -2981,7 +2988,7 @@ mod model {
         )
         .await;
         assert_eq!((poll.status, poll.h("stream-closed")), (204, Some("true")));
-        assert!(crate::clock::elapsed(started) < Duration::from_secs(5));
+        assert!(icecore_gateway::clock::elapsed(started) < Duration::from_secs(5));
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 409);
         assert_eq!(
             ask(
@@ -3237,7 +3244,7 @@ mod model {
             "{read:?}"
         );
         // (and a body over the most is rated as the tenant's before it is read and refused)
-        let over = "x".repeat(crate::http::most_owned("slow/r") + 1);
+        let over = "x".repeat(icecore_gateway::http::most_owned("slow/r") + 1);
         assert_eq!(
             ask_as(at, "slow", "POST", "/v1/stream/r", TEXT, &over)
                 .await
@@ -3245,7 +3252,7 @@ mod model {
             429
         );
         let s = "/v1/stream/limits";
-        let huge = "x".repeat(crate::http::most_owned("acme/limits") + 1);
+        let huge = "x".repeat(icecore_gateway::http::most_owned("acme/limits") + 1);
         assert_eq!(ask(at, "PUT", s, TEXT, &huge).await.status, 413);
         made(at, "acme", s, TEXT, "").await;
         assert_eq!(ask(at, "POST", s, TEXT, &huge).await.status, 413);
@@ -3344,6 +3351,39 @@ mod model {
         for method in ["HEAD", "GET", "DELETE", "PUT"] {
             assert_eq!(ask(at, method, s, TEXT, "").await.status, 503, "{method}");
         }
+    }
+
+    /// Why: the node that runs a stream's owner restarted (it forgets its owners): an append
+    /// it answers `reclaim` stored nothing, so the door claims the stream again, from its log,
+    /// and stores the append once (as after another gateway's takeover, model rule `redecide`).
+    #[tokio::test]
+    async fn an_append_after_the_owner_s_node_restarted_is_stored_once() {
+        let (node, n, d) = node().await;
+        let (_h, at) = door(node, |_| {}).await;
+        let s = "/v1/stream/restarted";
+        assert_eq!(ask(at, "PUT", s, TEXT, "a").await.status, 201);
+        assert_eq!(ask(at, "POST", s, TEXT, "b").await.status, 204);
+        n.shutdown().await;
+        drop(n);
+        // (on its address again: the old listener's port can take a moment to free)
+        let mut tries = 0;
+        let _n = loop {
+            let mut cfg = NodeConfig::single(0, "d0", d.path().into(), "tok".into());
+            cfg.listen_tcp = Some(node);
+            let n = Node::open(cfg).await.unwrap();
+            match n.spawn_listeners().await {
+                Ok(_) => break n,
+                Err(e) if tries < 50 => {
+                    tries += 1;
+                    n.shutdown().await;
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("{e:#}"),
+            }
+        };
+        assert_eq!(ask(at, "POST", s, TEXT, "c").await.status, 204);
+        assert_eq!(ask(at, "GET", s, "", "").await.body, "abc");
     }
 
     /// A relay to `node` that drops the first reply from the node after `drop` is set (and
@@ -3736,7 +3776,7 @@ mod model {
     #[tokio::test]
     async fn a_revoked_key_reads_live_no_more() {
         let (node, _n, _d) = node().await;
-        let (_h, at) = door(node, |h| crate::http::model::revoke(h, 3)).await;
+        let (_h, at) = door(node, |h| icecore_gateway::testkit::revoke(h, 3)).await;
         let s = "/v1/stream/revoked";
         assert_eq!(ask(at, "PUT", s, TEXT, "").await.status, 201);
         let mut c = TcpStream::connect(at).await.unwrap();

@@ -5,11 +5,12 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
   and a release that misbehaves is taken back the same way. Nothing a client was told is
   stored may be lost, served twice or held back on the way there or on the way back. A release
   that changes a format on disk is not taken back across it: the previous release refuses the
-  node's data, loudly, and changes none of it (this one, segment format 2: an earlier change).
-  (The previous release is the latest tag. While nothing is tagged it is a pinned commit,
-  main before segment format 2, which is the one that refuses format 2: `origin/main`
-  serves it now, and a rollout over it would cross nothing. `scripts/previous-node.sh` builds it
-  and holds the pin, to replace by tagging a release.)
+  node's data, loudly, and changes none of it (this one, streams.redb 12: an earlier change).
+  (The previous release is the latest tag. While nothing is tagged it is a pinned commit, main
+  before peer protocol 10: until 1.0 each format and protocol keeps its current version
+  and the one before, which that commit writes and speaks (segment format 3, peer protocol 9,
+  placement 3). `scripts/previous-node.sh` builds it and holds the pin, to replace by tagging a
+  release.)
 
   Scenario: A node of this release serves beside nodes of the previous one, and a rollback of it is refused
     Given nodes of the previous release
@@ -22,20 +23,9 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     And the writer appends 40 more batches
     Then a cursor reads every batch of stream "s" from every node
 
-  # A zstd batch (PCZ3, the SDKs' default) is new in this release: a node of the previous one
-  # refuses it loudly, stores nothing of it, and takes it once restarted on this release. So an
-  # upgrade goes nodes first, then readers, then producers (docs/ARCHITECTURE.md, "Upgrading and
-  # rolling back").
-  Scenario: A zstd batch is refused by a node of the previous release and taken once it is upgraded
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    Then a zstd batch to stream "z" with 1 copy is refused by node 0, which serves nothing of it
-    When node 0 is restarted on this release
-    Then a zstd batch to stream "z" with 1 copy is acknowledged by node 0, which serves it
-
   # A batch's identity is (stream, writer, epoch, first sequence) on either release: a
   # producer's retry of a batch it sent before the rollout is a duplicate after it, and after a
-  # rollback is refused, and a reader group's saved position is where the group left it.
+  # refused rollback, and a reader group's saved position is where the group left it.
   Scenario: A retried batch stays a duplicate and a saved position holds, through an upgrade and a refused rollback
     Given nodes of the previous release
     And a 3-node cluster with 1 MiB segments
@@ -96,9 +86,8 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     Then every acknowledged batch is held by all 3 nodes
     And a cursor reads every batch of stream "s" from every node
 
-  # A feed's request of this release names a stream and a cursor alone, where the previous
-  # release asks for `from_start` beside them: a reader (a client, a gateway, a node carrying
-  # the feed) upgraded before the stream's nodes must still be taken by them.
+  # A feed's request is a stream and a cursor on either release: a reader (a client, a gateway,
+  # a node carrying the feed) upgraded before the stream's nodes is still taken by them.
   Scenario: A tail is read through nodes of either release while the cluster rolls
     Given nodes of the previous release
     And a 4-node cluster with 1 MiB segments
@@ -110,10 +99,7 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
 
   # an earlier change's review: an SDK of this release asks a read for the nodes' times, and a node of the
   # previous release that does not store the stream passes the request to the stream's holder
-  # as it came. The holder, of this release, answers it without them on that node's connection
-  # (whose hello says no protocol with times): the node of the previous release cannot read the
-  # answer that has them, and would lose its connection to the holder, every request on it with
-  # it.
+  # as it came, and the holder's answer back, with the times.
   Scenario: A read that asks for the nodes' times is answered through a node of the previous release that does not store its stream
     Given nodes of the previous release
     And a 4-node cluster with 1 MiB segments
@@ -146,33 +132,6 @@ Feature: A cluster is upgraded and rolled back node by node, with clients writin
     Then key "k2" reads its audit stream from every node within 60 seconds: "create_tenant, issue_key k1, issue_key k2"
     And the metrics of every node say no audit record is pending
     And the metrics of every node say no audit record was dropped
-
-  # streams.redb 11 (the design notes §6.1): a node of the previous release kept
-  # its owned streams' copies in owned.redb and the list of nodes it adopted in placement.json.
-  # A node of this release carries both into streams.redb at its first start, once, and removes
-  # the files: what each owner was promised and the list the node goes by outlive the upgrade
-  # and every restart after it. (The previous release takes a promise from this release's SDK,
-  # not its owner's batches: the owner here is fenced, and writes once upgraded.)
-  Scenario: Owned streams and the adopted list of nodes are read back after an upgrade and a restart
-    Given nodes of the previous release
-    And a 3-node cluster with 1 MiB segments
-    When agent "first" takes stream "session-1" over
-    And the operator gives every node the list of all 3 nodes
-    And the cluster has settled
-    Then every node's data directory holds owned.redb and placement.json
-    When node 0 is restarted on this release
-    And node 1 is restarted on this release
-    And node 2 is restarted on this release
-    And node 0 is killed and restarted
-    And node 1 is killed and restarted
-    And node 2 is killed and restarted
-    Then no node's data directory holds owned.redb or placement.json
-    And every node's metrics say it goes by list 1 and hands off no stream
-    And the operator's owner command shows every node of stream "session-1" fenced at agent "first", holding nothing
-    When agent "second" takes stream "session-1" over
-    And agent "second" appends 10 events to stream "session-1"
-    Then agent "first"'s next append to stream "session-1" is refused, as another owner took over
-    And agent "second" reads every acknowledged event of stream "session-1" at its number, 10 of them
 
   # streams.redb 12: a node of the previous release kept each compacted stream's snapshot in
   # compact/<hex>.snap (PCS2). A node of this release carries each into streams.redb at its first

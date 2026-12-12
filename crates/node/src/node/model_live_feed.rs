@@ -249,6 +249,12 @@ impl ext::Ext for ToggleExt {
     fn domain(&self) -> String {
         "a".into()
     }
+    fn members(&self) -> Vec<u32> {
+        vec![0]
+    }
+    fn peer_owner(self: Arc<Self>, _: u32, _: Control) -> BoxFuture<'static, Result<Frame>> {
+        Box::pin(async { anyhow::bail!("no peers") })
+    }
     fn holds(&self, _: &str) -> bool {
         self.held.load(Ordering::Acquire)
     }

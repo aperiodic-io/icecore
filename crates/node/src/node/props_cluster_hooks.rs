@@ -150,11 +150,11 @@ async fn an_append_waits_the_turn_its_token_s_rate_gives_or_is_refused() {
 /// Why: a replicate is taken only from the peer it says it is from (`origin`), and a
 /// hand-off's copy (its origin's `HANDOFF` bit) is not fenced by the stream's epoch as a
 /// copy of an append is. A frame of replicates is each one's, from that peer, and counted
-/// as a frame.
+/// as a frame; one without times (a peer's of protocol 6) is refused, naming its kind.
 #[cfg(feature = "enterprise")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replicate_is_a_peer_s_own_and_a_hand_off_s_copy_is_not_fenced() {
-    use icecore_wire::proto::{encode_replicate, encode_replicate_many};
+    use icecore_wire::proto::{encode_replicate, encode_replicate_timed};
     let d = tempfile::tempdir().unwrap();
     let node = Node::open(config(d.path())).await.unwrap();
     let x = Fake::default().attach(&node);
@@ -167,11 +167,19 @@ async fn a_replicate_is_a_peer_s_own_and_a_hand_off_s_copy_is_not_fenced() {
     assert!(node.handle(replicate(1), Ident::Client).await.is_err());
     assert_eq!(*x.replicated.lock(), [(true, (1, 7)), (false, (1, 7))]);
     x.replicated.lock().clear();
-    let many = encode_replicate_many(1, [&b, &batch("s", 1)]);
-    let f = node.handle(Frame::new(Kind::ReplicateMany, 1, many), peer);
+    let timed = encode_replicate_timed(1, [(&b, 5), (&batch("s", 1), 6)]);
+    let f = node.handle(Frame::new(Kind::ReplicateTimed, 1, timed), peer);
     assert!(f.await.is_ok());
     assert_eq!(*x.replicated.lock(), [(true, (1, 7)), (true, (1, 7))]);
     assert_eq!(node.replicate_frames.load(Ordering::Relaxed), 1);
+    // (a frame of replicates without times is a peer's of protocol 6 alone, refused by name)
+    let old = Frame::new(Kind::ReplicateMany, 1, Bytes::from_static(&[0; 8]));
+    let e = node.handle(old, peer).await.unwrap_err().to_string();
+    assert!(
+        e.contains("frame kind 13") && e.contains("peer protocol"),
+        "{e}"
+    );
+    assert_eq!(x.replicated.lock().len(), 2);
 }
 
 /// Why: while a node has not confirmed its copy of the tenants' classes, a client's request

@@ -34,6 +34,14 @@ Feature: Each stream is archived off-site once, to its tenant's destination, and
     And the writer appends 200 more batches
     Then within 20 seconds another node has taken over, and the archive holds every acknowledged batch
 
+  Scenario: The node that archives a stream is killed as it archives new batches, its pack being put or just landed: another takes over, and the archive holds every acknowledged batch once
+    Given a 3-node cluster with 1 MiB segments, archived every second to a directory
+    When a writer appends 200 batches of 4000 bytes with 2 copies
+    Then within 30 seconds every node's metrics say the archive holds all it is to archive
+    When the writer appends 1000 more batches, and the node that archives its stream is killed as it archives them
+    Then within 30 seconds another node has taken over, and the archive holds every acknowledged batch
+    And the archive holds every acknowledged batch once: its bytes are the batches', not one copy a node
+
   Scenario: The node that archives a stream is frozen past the bound: another takes over, and the frozen one, run again, puts nothing twice
     Given a 3-node cluster with 1 MiB segments, archived every second to a directory
     When a writer appends 200 batches of 4000 bytes with 2 copies

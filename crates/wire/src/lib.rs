@@ -9,6 +9,7 @@ pub mod control;
 pub mod cursor;
 #[cfg(feature = "agents")]
 pub mod extents;
+pub mod owned;
 pub mod placement;
 pub mod proto;
 pub mod rpc;

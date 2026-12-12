@@ -17,12 +17,12 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-pub(crate) fn refuse<T>(status: StatusCode, why: impl Into<String>) -> Result<T, Refusal> {
+pub fn refuse<T>(status: StatusCode, why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(status, refusal_body(status, &why.into())))
 }
 
 /// A refusal with its own code, and what else its body says (an object, or null).
-pub(super) fn refuse_as(
+pub fn refuse_as(
     status: StatusCode,
     code: &'static str,
     why: impl Into<String>,
@@ -92,11 +92,11 @@ pub(super) fn code_of(status: StatusCode) -> &'static str {
 }
 
 /// What a refusal answers with: `{"error": why, "code": ...}`.
-pub(crate) fn refusal_body(status: StatusCode, why: &str) -> serde_json::Value {
+pub fn refusal_body(status: StatusCode, why: &str) -> serde_json::Value {
     serde_json::json!({ "error": why, "code": code_of(status) })
 }
 
-pub(crate) fn json(status: StatusCode, v: serde_json::Value) -> Response<Body> {
+pub fn json(status: StatusCode, v: serde_json::Value) -> Response<Body> {
     let body = Full::new(Bytes::from(v.to_string())).boxed();
     let mut r = Response::new(body);
     *r.status_mut() = status;
@@ -105,7 +105,7 @@ pub(crate) fn json(status: StatusCode, v: serde_json::Value) -> Response<Body> {
 }
 
 /// The length a request says its body is, before any of it is read: 411 if it says none.
-pub(crate) fn content_length(req: &Request<Incoming>) -> Result<usize, Refusal> {
+pub fn content_length(req: &Request<Incoming>) -> Result<usize, Refusal> {
     let len = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -161,7 +161,7 @@ pub(super) fn fenced(newer: u64) -> Refusal {
 /// What a claim counts as of its tenant's append rate: a promise and an owner's log on
 /// every node of the stream, and a durable copy record.
 /// Limitation: a fixed price; the nodes' own cost of a takeover if tenants claim at a rate.
-pub(crate) const CLAIM_BYTES: u64 = 64 << 10;
+pub const CLAIM_BYTES: u64 = 64 << 10;
 /// What a seek (`from_time`) counts as of its tenant's append rate and of its reads: the
 /// node it asks may read the stream's index past the time under its lock
 /// (`Store::cursor_at`).
@@ -186,7 +186,7 @@ pub(super) fn reclaim() -> Refusal {
 
 /// What an owner's refusal answers with (`Owner::takeover`, `Owner::append`): a newer owner's
 /// fence 409 `fenced`, a delete 404 `deleted`, anything else 503.
-pub(crate) fn owner_refusal(e: &icecore_client::Error) -> Refusal {
+pub fn owner_refusal(e: &icecore_client::Error) -> Refusal {
     match e.refused() {
         Some(OwnerRefused::Fenced(newer)) => fenced(*newer),
         Some(OwnerRefused::Deleted(floor)) => refuse_as(

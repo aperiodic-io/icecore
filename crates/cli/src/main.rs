@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 async fn run() -> Result<()> {
-    let cli = icecore_gateway::cli::Cli::parse();
+    let cli = icecore_cli::Cli::parse();
     let env = |name: &str| std::env::var(name).with_context(|| format!("set {name}"));
     let (url, key) = (env("ICECORE_URL")?, env("ICECORE_KEY")?);
     let ca = std::env::var_os("ICECORE_CA").map(PathBuf::from);

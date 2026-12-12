@@ -53,13 +53,12 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // (a child of this module's, for the door's own parts: `Http`, `Tenant`, `Refusal`)
-#[path = "proxy.rs"]
-pub mod proxy;
 mod route;
 pub use route::*;
 mod refusal;
 pub use refusal::*;
 mod owners;
+pub use owners::most_owned;
 pub(crate) use owners::*;
 mod append;
 mod body;
@@ -68,7 +67,7 @@ mod read;
 mod tailing;
 use tailing::*;
 
-pub(crate) type Body = BoxBody<Bytes, Infallible>;
+pub type Body = BoxBody<Bytes, Infallible>;
 
 /// Most bytes of one event appended over HTTP. A larger one is the SDK's (it sends an event
 /// in chunks as it reads it; here the whole body is held while it is encoded).
@@ -84,7 +83,7 @@ pub const READ_BYTES: u32 = 1 << 20;
 const MAX_READ_BYTES: u32 = 8 << 20;
 /// Most bytes of a stream's name: what the nodes store (a longer one could be routed and
 /// never appended to).
-pub(crate) const MAX_NAME: usize = icecore_wire::proto::MAX_NAME;
+pub const MAX_NAME: usize = icecore_wire::proto::MAX_NAME;
 /// Tails open at once: each holds its stream's arena while it follows it. (Eight tenants at
 /// `TENANT_TAILS` fill the door.)
 const MAX_TAILS: usize = 1024;
@@ -133,21 +132,21 @@ impl Drop for Writer {
 
 /// Who a request is from: the holder of one of the config's tokens, or of a key the control
 /// plane issued, as the nodes say it is now (`Http::tenant`).
-pub(crate) struct Tenant {
-    pub(crate) cfg: TokenConfig,
+pub struct Tenant {
+    pub cfg: TokenConfig,
     /// Its rate, quotas and ledger (`Admit::held`).
-    pub(crate) held: Arc<dyn admit::Held>,
+    pub held: Arc<dyn admit::Held>,
     /// Its key, if it came with one: a tail asks about it again as it goes.
-    key: Option<Key>,
+    pub(crate) key: Option<Key>,
     /// When the share link it came with expires (Unix seconds): a tail ends then.
-    expires_s: Option<u64>,
+    pub(crate) expires_s: Option<u64>,
     /// `TENANT_TAILS`: a token's own, or the one of a key's tenant (`Http::places`).
-    pub(crate) tails: Arc<Semaphore>,
+    pub tails: Arc<Semaphore>,
 }
 
 impl Tenant {
     /// Adds `n` to what the tenant used (`Held::meter`).
-    pub(crate) fn meter(&self, what: Use, n: u64) {
+    pub fn meter(&self, what: Use, n: u64) {
         self.held.meter(what, n);
     }
 }
@@ -163,7 +162,7 @@ pub(crate) fn read_bytes(events: &[Event]) -> u64 {
 /// A key a request came with: its token, or the one that gave its share link, by name (the
 /// link holds no secret). Asked about while it is used (`Http::taken`).
 #[derive(Clone)]
-enum Key {
+pub(crate) enum Key {
     Token(String),
     Link(crate::share::KeyOf),
 }
@@ -186,22 +185,22 @@ pub type Answer = futures_util::future::BoxFuture<'static, Result<Response<Body>
 pub type Products = fn(&Config) -> Result<Vec<Arc<dyn Adapter>>>;
 
 pub struct Http {
-    pub(crate) client: Client,
+    pub client: Client,
     /// The products served above the door's routes, in the order they are asked.
     adapters: Vec<Arc<dyn Adapter>>,
-    tenants: Vec<Arc<Tenant>>,
+    pub(crate) tenants: Vec<Arc<Tenant>>,
     /// The tenancy and the tokens', as the frames door holds them too.
     pub shared: Shared,
     /// The tails of each tenant that comes with keys (`TENANT_TAILS` over all of them), and of
     /// the links it gave (`LINK_TAILS`), by its prefix.
     places: parking_lot::Mutex<HashMap<String, Places>>,
     /// The bytes of requests held (the frames door holds its own: `Shared`).
-    pub(crate) admitted: Meter,
+    pub admitted: Meter,
     /// The owners of the streams claimed through this door.
     owners: parking_lot::Mutex<Owners<Held>>,
     /// The sessions this door writes: a producer each, with the stream's arena.
     writers: parking_lot::Mutex<crate::lru::Lru<String, Arc<tokio::sync::Mutex<Writer>>>>,
-    pub(crate) open_streams: usize,
+    pub open_streams: usize,
     /// The bytes the writers hold together, and the most they may (`Config::writers_bytes`).
     held: Arc<AtomicUsize>,
     writers_bytes: usize,
@@ -210,22 +209,22 @@ pub struct Http {
     /// This process as a writer: two gateways are two writers of a stream.
     writer: String,
     /// `Config::body_timeout_ms`.
-    pub(crate) body_timeout: Duration,
+    pub body_timeout: Duration,
     /// `Config::tail_max_ms` (None: 0, tails last).
     pub(crate) tail_max: Option<Duration>,
     /// `Config::write_timeout_ms` (`icecore_node::stalled::Stalled`).
     write_timeout: Duration,
-    pub(crate) tails: Arc<Semaphore>,
-    conns: Arc<Semaphore>,
-    pub(crate) tls: Option<icecore_node::node::TlsConfig>,
+    pub tails: Arc<Semaphore>,
+    pub conns: Arc<Semaphore>,
+    pub tls: Option<icecore_node::node::TlsConfig>,
     /// `KEEP_ALIVE` (a field for its test, which does not wait that long).
     pub keep_alive: Duration,
     /// `FORK_TIMEOUT` (a field for its test).
-    pub(crate) fork_timeout: Duration,
+    pub fork_timeout: Duration,
     /// `Config::share_secret`: the key of the share links (`share`); None: none are given.
     pub(crate) share_secret: Option<Vec<u8>>,
     /// `Config::cors_origins`.
-    pub(crate) cors_origins: Vec<String>,
+    pub cors_origins: Vec<String>,
     /// `DIGEST_BYTES` (a field for its test).
     digest_bytes: u32,
 }
@@ -275,7 +274,7 @@ pub const MIN_SHARE_SECRET: usize = 32;
 impl Http {
     pub fn open(cfg: &Config) -> Result<Arc<Http>> {
         let shared = Shared::open(cfg, crate::DEFAULT_ADMIT)?;
-        Http::open_with(cfg, shared, crate::PRODUCTS)
+        Http::open_with(cfg, shared, crate::NO_PRODUCTS)
     }
 
     /// `open`, holding with the frames door what they `share` (`icecore_gateway::open`), and
@@ -439,7 +438,7 @@ impl Http {
     /// each to its end; a token that is none of them and is shaped as a key is its tenant's
     /// if the nodes take the key now (`Keys`: asked again every `KEY_TTL`). 401: no tenant's.
     /// 503: a key, and no node to say whether it is good.
-    pub(crate) async fn tenant(&self, req: &Request<Incoming>) -> Result<Arc<Tenant>, Refusal> {
+    pub async fn tenant(&self, req: &Request<Incoming>) -> Result<Arc<Tenant>, Refusal> {
         let given = req.headers().get(AUTHORIZATION);
         let bearer = given.and_then(|g| g.to_str().ok()?.strip_prefix("Bearer "));
         self.tenant_of(bearer, "Authorization: Bearer").await
@@ -447,7 +446,11 @@ impl Http {
 
     /// The tenant of `token`, as `tenant` says, metered the request (every product's: each
     /// request is found its tenant once); `header`: where a request carries it.
-    async fn tenant_of(&self, token: Option<&str>, header: &str) -> Result<Arc<Tenant>, Refusal> {
+    pub async fn tenant_of(
+        &self,
+        token: Option<&str>,
+        header: &str,
+    ) -> Result<Arc<Tenant>, Refusal> {
         let t = self.token_tenant(token, header).await?;
         t.meter(Use::Requests, 1);
         Ok(t)
@@ -493,7 +496,7 @@ impl Http {
     }
 
     /// The origin of a page `cors_origins` allows, from the request's `Origin`.
-    pub(crate) fn origin(&self, req: &Request<Incoming>) -> Option<HeaderValue> {
+    pub fn origin(&self, req: &Request<Incoming>) -> Option<HeaderValue> {
         let o = req.headers().get(header::ORIGIN)?;
         crate::share::allowed(&self.cors_origins, o.to_str().ok()?).then(|| o.clone())
     }
@@ -640,7 +643,7 @@ impl Http {
     /// stream). Its key revoked (the nodes are asked every `KEY_TTL`) or its share link
     /// expired: 401. No node to say whether the key is taken: 503, as at the door. Either
     /// way it ends, and its client is told why.
-    pub(crate) async fn still(&self, tenant: &Tenant) -> Result<(), Refusal> {
+    pub async fn still(&self, tenant: &Tenant) -> Result<(), Refusal> {
         if (tenant.expires_s).is_some_and(|e| icecore_client::now_ms() / 1000 >= e) {
             return refuse(StatusCode::UNAUTHORIZED, "the share link expired");
         }
@@ -1025,7 +1028,7 @@ fn appended(
 
 /// An append stored, metered as the tenant's: `logical` is the event's length as a reader
 /// gets it back (whichever way it was sent), `wire` the body's bytes.
-pub(crate) fn metered(tenant: &Tenant, logical: usize, wire: usize) {
+pub fn metered(tenant: &Tenant, logical: usize, wire: usize) {
     tenant.meter(Use::AppendedEvents, 1);
     tenant.meter(Use::AppendedBytes, logical as u64);
     tenant.meter(Use::AppendedWireBytes, wire as u64);
@@ -1033,7 +1036,7 @@ pub(crate) fn metered(tenant: &Tenant, logical: usize, wire: usize) {
 
 /// What a read answers with, and what a tail sends as one message: the events, and the
 /// position after them.
-pub(crate) fn page(events: &[Event], cursor: &str) -> serde_json::Value {
+pub fn page(events: &[Event], cursor: &str) -> serde_json::Value {
     serde_json::json!({
         "events": events.iter().map(event_json).collect::<Vec<_>>(),
         "cursor": cursor,

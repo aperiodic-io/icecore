@@ -1896,9 +1896,9 @@ mod props_since {
         /// restart too; a record that forgot the lists before it settled would let it promise
         /// a copy short of what the stream's earlier nodes acknowledged. Of format 4 it keeps
         /// them as they were, with their versions; one of format 3 reads each as its config's
-        /// (version 0, which places nothing: `config_unsettled`), one of format 2 (a release
-        /// before it) with none, and a format this node does not know is refused, never read
-        /// short.
+        /// (version 0, which places nothing: `config_unsettled`). One of format 2 (a release
+        /// before the N-1 one) is refused naming its format and what to do, as is a format this
+        /// node does not know: never read short.
         #[test]
         fn a_placement_keeps_the_lists_since_the_node_last_settled(
             lists in prop::collection::vec((0u64..9, prop::collection::btree_set(0u32..6, 1..6)), 0..4),
@@ -1930,8 +1930,8 @@ mod props_since {
             prop_assert_eq!(&got, &config);
             v["format"] = 2.into();
             v.as_object_mut().unwrap().remove("since");
-            let (_, _, got) = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).unwrap();
-            prop_assert!(got.is_empty());
+            let why = decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).err().map(|e| format!("{e:#}")).unwrap_or_default();
+            prop_assert!(why.contains("format 2") && why.contains("reads 3 to 4") && why.contains("a release before"), "{}", why);
             v["format"] = (PLACEMENT_FORMAT + 1).into();
             prop_assert!(decode_placement(&cfg, &serde_json::to_vec(&v).unwrap()).is_err());
         }
@@ -2125,7 +2125,7 @@ mod model_archive {
     }
 
     fn stat(node: &Node, of: impl Fn(&crate::archive::Stats) -> &AtomicU64) -> u64 {
-        of(&dest(node).stats).load(Ordering::Relaxed)
+        of(&dest(node).packer.stats).load(Ordering::Relaxed)
     }
 
     /// The packs under `dir` (a store, or a scope of it), by their paths, in order.
@@ -2345,7 +2345,7 @@ mod model_archive {
         // the first is back, and holds the rest by then
         give(&a, &log, 4..12).await;
         give(&b, &log, 8..12).await;
-        dest(&a).faults.lock().away = true;
+        dest(&a).packer.faults.lock().away = true;
         a.archive_pass().await.unwrap();
         // (back from a lapse, it puts nothing until the other has looked again: Handover)
         let held: Vec<_> = ranges(store.path()).into_values().flatten().collect();
@@ -2418,7 +2418,7 @@ mod model_archive {
         // the delete, and the archiver cannot reach the store
         delete(&a, STREAMS[1], 2).await;
         delete(&b, STREAMS[1], 2).await;
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         b.archive_pass().await.unwrap();
         assert!(
             !stored(store.path(), &log, 0),
@@ -2443,7 +2443,7 @@ mod model_archive {
         let (_dirs, store, a, _b) = pair(STREAMS[1]).await;
         let log = log_of(STREAMS[1], 1);
         give(&a, &log, 0..3).await;
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         assert!(a.archive_pass().await.is_err());
         assert_eq!(
             (stat(&a, |s| &s.failures), packs(store.path()).len()),
@@ -2461,14 +2461,14 @@ mod model_archive {
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(lag(&a) > 0.0);
-        dest(&a).faults.lock().down = false;
-        dest(&a).faults.lock().unanswered = true;
+        dest(&a).packer.faults.lock().down = false;
+        dest(&a).packer.faults.lock().unanswered = true;
         assert!(a.archive_pass().await.is_err());
         assert_eq!(packs(store.path()).len(), 1, "it arrived");
         a.archive_pass().await.unwrap();
         assert_eq!((packs(store.path()).len(), lag(&a)), (1, 0.0));
         give(&a, &log, 3..5).await;
-        dest(&a).faults.lock().tear = true;
+        dest(&a).packer.faults.lock().tear = true;
         assert!(a.archive_pass().await.is_err());
         // (a torn pack is said: a strict restore refuses, a lossy one lists it, until the next
         // pass removes it and puts the chunk again: an earlier change)
@@ -2496,13 +2496,13 @@ mod model_archive {
         let log = log_of(STREAMS[1], 1);
         give(&a, &log, 0..5).await;
         a.archive_pass().await.unwrap();
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         give(&a, &log, 5..80).await;
         assert!(a.archive_pass().await.is_err());
         a.local.apply_retention().await.unwrap();
         let ours = read(&a, STREAMS[1]);
         assert!(ours.len() < 60, "{}", ours.len());
-        dest(&a).faults.lock().down = false;
+        dest(&a).packer.faults.lock().down = false;
         a.archive_pass().await.unwrap();
         assert_eq!(stat(&a, |s| &s.skipped), 80 - ours.len() as u64 - 5);
         let held: Vec<_> = ranges(store.path()).into_values().flatten().collect();
@@ -2543,7 +2543,7 @@ mod model_archive {
     async fn what_retention_drops_before_the_first_chunk_is_counted_or_said_unknown() {
         let (_dirs, store, a, _b) = pair(STREAMS[1]).await;
         let (log, late) = (log_of(STREAMS[1], 1), log_of(STREAMS[1], 2));
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         give(&a, &log, 0..40).await;
         assert!(a.archive_pass().await.is_err());
         // (the second log is first looked at once retention has trimmed it)
@@ -2557,7 +2557,7 @@ mod model_archive {
             kept > 40 && kept_late > 0 && kept_late < 40,
             "{kept} {kept_late}"
         );
-        dest(&a).faults.lock().down = false;
+        dest(&a).packer.faults.lock().down = false;
         a.archive_pass().await.unwrap();
         let held = ranges(store.path());
         let first = |l: &LogId| held.get(l).and_then(|r| r.first()).map(|r| r.0);
@@ -2569,11 +2569,11 @@ mod model_archive {
         assert_eq!(stat(&a, |s| &s.skipped), kept);
         assert_eq!(stat(&a, |s| &s.unknown_starts), 1);
         // and from there on what it drops of either is counted
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         give(&a, &late, 40..120).await;
         assert!(a.archive_pass().await.is_err());
         a.local.apply_retention().await.unwrap();
-        dest(&a).faults.lock().down = false;
+        dest(&a).packer.faults.lock().down = false;
         a.archive_pass().await.unwrap();
         let lost = a.local.store.begins(&late).0 - 40;
         assert!(lost > 0);
@@ -2595,7 +2595,12 @@ mod model_archive {
         give(&a, &before, 0..2).await;
         give(&a, &log, 0..2).await;
         let gate = crate::archive::Gate::default();
-        dest(&a).faults.lock().gates.insert("beat", gate.clone());
+        dest(&a)
+            .packer
+            .faults
+            .lock()
+            .gates
+            .insert("beat", gate.clone());
         let pass = {
             let a = a.clone();
             tokio::spawn(async move { a.archive_pass().await })
@@ -2708,7 +2713,7 @@ mod model_archive {
         let e = again.restore(&twin, None, false).await.err().unwrap();
         assert!(format!("{e:#}").contains("not empty"), "{e:#}");
         // the store away
-        dest(&a).faults.lock().down = true;
+        dest(&a).packer.faults.lock().down = true;
         let e = a.archive.as_ref().unwrap().restore(&a, None, true).await;
         assert!(e.is_err());
     }
@@ -2822,7 +2827,12 @@ mod model_archive {
         a.archive_pass().await.unwrap();
         delete(&a, STREAMS[2], 2).await;
         let gate = crate::archive::Gate::default();
-        dest(&a).faults.lock().gates.insert("pack", gate.clone());
+        dest(&a)
+            .packer
+            .faults
+            .lock()
+            .gates
+            .insert("pack", gate.clone());
         let pass = {
             let a = a.clone();
             tokio::spawn(async move { a.archive_pass().await })
@@ -2886,10 +2896,10 @@ mod model_archive {
         let since = late(&a);
         assert!(since > 0.0 && since < 5.0, "{since}");
         // (not while its look at everything fails)
-        dest(&a).faults.lock().sweep_down = true;
+        dest(&a).packer.faults.lock().sweep_down = true;
         let _ = a.archive_pass().await;
         assert!(late(&a) >= since);
-        dest(&a).faults.lock().sweep_down = false;
+        dest(&a).packer.faults.lock().sweep_down = false;
         for _ in 0..100 {
             a.archive_pass().await.unwrap();
             if late(&a) == 0.0 {
@@ -2936,11 +2946,11 @@ mod model_archive {
         for log in [&bad, &good] {
             give(&a, log, 0..2).await;
         }
-        dest(&a).faults.lock().fail_log = Some(bad.clone());
+        dest(&a).packer.faults.lock().fail_log = Some(bad.clone());
         assert!(a.archive_pass().await.is_err());
         assert!(stored(store.path(), &good, 0), "the other log put");
         assert!(!stored(store.path(), &bad, 0));
-        dest(&a).faults.lock().fail_log = None;
+        dest(&a).packer.faults.lock().fail_log = None;
         a.archive_pass().await.unwrap();
         assert!(stored(store.path(), &bad, 0), "looked at again");
     }
@@ -3146,12 +3156,12 @@ mod model_archive {
     async fn a_packed_node_goes_by_what_the_packs_indexes_say() {
         let (_dirs, store, a, _b) = pair(STREAMS[0]).await;
         let (kept, gone) = (log_of(STREAMS[0], 1), log_of(STREAMS[2], 1));
-        dest(&a).faults.lock().sweep_down = true;
+        dest(&a).packer.faults.lock().sweep_down = true;
         give(&a, &kept, 0..4).await;
         give(&a, &gone, 0..1).await;
         let _ = a.archive_pass().await;
         assert!(packs(store.path()).is_empty(), "archived before it looked");
-        dest(&a).faults.lock().sweep_down = false;
+        dest(&a).packer.faults.lock().sweep_down = false;
         for from in [4, 8, 12] {
             give(&a, &kept, from..from + 4).await;
             a.archive_pass().await.unwrap();
@@ -3193,7 +3203,7 @@ mod model_archive {
         give(&a, &log, 0..3).await;
         a.archive_pass().await.unwrap();
         give(&a, &log, 3..6).await;
-        dest(&a).faults.lock().tear = true;
+        dest(&a).packer.faults.lock().tear = true;
         assert!(a.archive_pass().await.is_err());
         let e = restored(store.path(), None, false).await.err().unwrap();
         assert!(format!("{e:#}").contains("cut short"), "{e:#}");
@@ -3396,8 +3406,8 @@ mod model_archive {
         for fault in [0, 1] {
             give(&a, &log, 3 + 3 * fault..6 + 3 * fault).await;
             match fault {
-                0 => dest(&a).faults.lock().tear = true,
-                _ => dest(&a).faults.lock().unanswered = true,
+                0 => dest(&a).packer.faults.lock().tear = true,
+                _ => dest(&a).packer.faults.lock().unanswered = true,
             }
             assert!(a.archive_pass().await.is_err());
             a.archive_pass().await.unwrap();
@@ -3449,13 +3459,13 @@ mod model_archive {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         // the store away: passes fail, are counted, and go on once it is back
-        dest(&node).faults.lock().down = true;
+        dest(&node).packer.faults.lock().down = true;
         give(&node, &log, 5..6).await;
         while stat(&node, |s| &s.failures) < 2 {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        dest(&node).faults.lock().down = false;
+        dest(&node).packer.faults.lock().down = false;
         while held(store.path()) < 6 {
             assert!(Instant::now() < deadline, "{}", held(store.path()));
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3668,7 +3678,7 @@ mod model_archive {
                 }
                 Op::Pass(i) if !away[i] => {
                     let faulty = {
-                        let f = dest(&nodes[i]).faults.lock();
+                        let f = dest(&nodes[i]).packer.faults.lock();
                         f.down || f.tear || f.unanswered
                     };
                     let passed = nodes[i].archive_pass().await;
@@ -3677,10 +3687,10 @@ mod model_archive {
                 Op::Pass(_) => {}
                 Op::Down(i, d) => {
                     down[i] = d;
-                    dest(&nodes[i]).faults.lock().down = d;
+                    dest(&nodes[i]).packer.faults.lock().down = d;
                 }
-                Op::Tear(i) => dest(&nodes[i]).faults.lock().tear = true,
-                Op::Unanswered(i) => dest(&nodes[i]).faults.lock().unanswered = true,
+                Op::Tear(i) => dest(&nodes[i]).packer.faults.lock().tear = true,
+                Op::Unanswered(i) => dest(&nodes[i]).packer.faults.lock().unanswered = true,
                 Op::Retain(i) => nodes[i].local.apply_retention().await.unwrap(),
                 Op::Delete(s) => {
                     // (on both: a delete is the cluster's)
@@ -3694,7 +3704,7 @@ mod model_archive {
                     let gone = nodes.remove(i);
                     drop(gone);
                     nodes.insert(i, open(cfg(i)).await);
-                    dest(&nodes[i]).faults.lock().down = down[i];
+                    dest(&nodes[i]).packer.faults.lock().down = down[i];
                     // (it knows no more than a node that was away)
                     took = true;
                 }
@@ -3702,7 +3712,7 @@ mod model_archive {
                     if gone {
                         stale(store.path(), i as u32);
                     } else if away[i] {
-                        dest(&nodes[i]).faults.lock().away = true;
+                        dest(&nodes[i]).packer.faults.lock().away = true;
                     }
                     (away[i], took) = (gone, true);
                 }
@@ -3714,7 +3724,7 @@ mod model_archive {
             // (a node that was away and is back, and has not passed since, still finds at
             // its next pass that its heartbeat lapsed: the store's clock says so)
             {
-                let mut f = dest(&nodes[i]).faults.lock();
+                let mut f = dest(&nodes[i]).packer.faults.lock();
                 *f = crate::archive::Faults {
                     away: away[i] || f.away,
                     ..Default::default()
@@ -3879,7 +3889,7 @@ mod model_archive {
             "not at its first look, nor within the bound"
         );
         // (the store's clock past the bound since its last heartbeat, nothing waiting)
-        dest(&node).faults.lock().ahead = Duration::from_millis(BOUND + 1000);
+        dest(&node).packer.faults.lock().ahead = Duration::from_millis(BOUND + 1000);
         node.archive_pass().await.unwrap();
         assert_eq!(took(&node), 1, "its own heartbeat lapsed");
         // another node's heartbeat, stale: counted when it goes, not at each pass after
@@ -3969,7 +3979,7 @@ mod model_archive {
         give(&a, &log, 1..3).await;
         a.archive_pass().await.unwrap();
         // the first lapses, the second looks; the first replaces the batch, and waits
-        dest(&a).faults.lock().away = true;
+        dest(&a).packer.faults.lock().away = true;
         b.archive_pass().await.unwrap();
         let theirs = Batch::parse(batch(&log, 0)).unwrap();
         a.local.replace_with(&theirs).await.unwrap();
@@ -4001,14 +4011,14 @@ mod model_archive {
         // however fast the machine. Nothing waits, so no call nears its real deadline. With
         // real latency before a 2 s deadline, a loaded runner had a listing's page run out
         // of its deadline first (an earlier change's mutants baseline)
-        dest(&node).faults.lock().lag = Some(Duration::from_millis(BOUND));
+        dest(&node).packer.faults.lock().lag = Some(Duration::from_millis(BOUND));
         let e = (node.archive_pass().await).expect_err("no call fits in the look");
         assert!(format!("{e:#}").contains("outlived its look"), "{e:#}");
         assert!(packs(store.path()).is_empty());
         assert_eq!(stat(&node, |s| &s.failures), 1);
         // calls that fit: what is put lands before the bound has gone by since the
         // heartbeat (by the store's clock)
-        dest(&node).faults.lock().lag = None;
+        dest(&node).packer.faults.lock().lag = None;
         node.archive_pass().await.unwrap();
         let at = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
         let beat = at(&store.path().join("_/nodes/0"));
@@ -4032,7 +4042,7 @@ mod model_archive {
     async fn a_look_at_everything_that_fails_is_taken_again_and_its_logs_wait() {
         let (d, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let node = Node::open(config(0, d.path(), store.path())).await.unwrap();
-        dest(&node).faults.lock().sweep_down = true;
+        dest(&node).packer.faults.lock().sweep_down = true;
         for i in 0..5 {
             give(&node, &log_of(STREAMS[1], 1), i..i + 1).await;
             assert!(node.archive_pass().await.is_err());
@@ -4043,7 +4053,7 @@ mod model_archive {
         };
         assert_eq!(held(), 0);
         assert_eq!(stat(&node, |s| &s.sweeps), 0);
-        dest(&node).faults.lock().sweep_down = false;
+        dest(&node).packer.faults.lock().sweep_down = false;
         node.archive_pass().await.unwrap();
         node.archive_pass().await.unwrap();
         assert_eq!(held(), 5);
@@ -4077,11 +4087,11 @@ mod model_archive {
             let before = swept();
             // (the listing outlives the pass's look; it ends before the next pass)
             let held = Arc::new(tokio::sync::Notify::new());
-            dest(&node).faults.lock().held = Some(held.clone());
+            dest(&node).packer.faults.lock().held = Some(held.clone());
             dest(&node).age_sweep().await;
             node.archive_pass().await.unwrap();
             assert_eq!(swept(), before, "the listing ended within the look");
-            dest(&node).faults.lock().held = None;
+            dest(&node).packer.faults.lock().held = None;
             held.notify_one();
             let _other = match came {
                 true => {
@@ -4090,7 +4100,7 @@ mod model_archive {
                     Some(other)
                 }
                 false => {
-                    dest(&node).faults.lock().away = true;
+                    dest(&node).packer.faults.lock().away = true;
                     None
                 }
             };
@@ -4186,7 +4196,12 @@ mod model_archive {
         // (a pass held at a point, `Faults::gates`; let go by the test)
         let hold = |node: &Node, at: &'static str| {
             let gate = crate::archive::Gate::default();
-            dest(node).faults.lock().gates.insert(at, gate.clone());
+            dest(node)
+                .packer
+                .faults
+                .lock()
+                .gates
+                .insert(at, gate.clone());
             gate
         };
         // B's pass k: its look without A, held before its PUT of 2..4
@@ -4245,7 +4260,7 @@ mod model_archive {
         node.local.checkpoint().await.unwrap();
         drop(node);
         let node = Node::open(config(0, d.path(), store.path())).await.unwrap();
-        dest(&node).faults.lock().unanswered = true;
+        dest(&node).packer.faults.lock().unanswered = true;
         assert!(node.archive_pass().await.is_err());
         for _ in 0..3 {
             node.archive_pass().await.unwrap();
@@ -4280,7 +4295,7 @@ mod model_archive {
         // (each node's listing does not end while the passes go on: longer than any bound)
         let held = Arc::new(tokio::sync::Notify::new());
         for node in &nodes {
-            dest(node).faults.lock().held = Some(held.clone());
+            dest(node).packer.faults.lock().held = Some(held.clone());
             dest(node).age_sweep().await;
         }
         for node in &nodes {
@@ -4320,7 +4335,7 @@ mod model_archive {
         assert_eq!(packs(store.path()).len(), n + 1);
         // the hour's look at everything, whose listing outlives every look meanwhile
         let held = Arc::new(tokio::sync::Notify::new());
-        dest(&node).faults.lock().held = Some(held.clone());
+        dest(&node).packer.faults.lock().held = Some(held.clone());
         dest(&node).age_sweep().await;
         give(&node, &log_of("s1", 1), 1..2).await;
         let mut errors = vec![];
@@ -4336,7 +4351,7 @@ mod model_archive {
         );
         // (one listing, waited for by none of them, used once it ends: no pass began another)
         assert_eq!(swept(), before);
-        dest(&node).faults.lock().held = None;
+        dest(&node).packer.faults.lock().held = None;
         held.notify_one();
         node.archive_pass().await.unwrap();
         assert_eq!(swept(), before + 1);
@@ -4796,7 +4811,7 @@ mod model_archive {
             a.local.take(&[keyed(s, "a", 0, "x")]).await.unwrap(),
             [Ok(true)]
         );
-        dest(&a).faults.lock().tear = true;
+        dest(&a).packer.faults.lock().tear = true;
         let _ = a.archive_pass().await;
         a.archive_pass().await.unwrap();
         assert_eq!(restored_events(store.path(), s).await, ["a:x"]);
@@ -4979,7 +4994,7 @@ mod model_archive {
                         if gone {
                             stale(store.path(), i as u32);
                         } else if away[i] {
-                            dest(&nodes[i]).faults.lock().away = true;
+                            dest(&nodes[i]).packer.faults.lock().away = true;
                         }
                         away[i] = gone;
                     }
@@ -4988,7 +5003,7 @@ mod model_archive {
                         let c = config3(i as u32, dirs[i].path(), store.path());
                         nodes.insert(i, Node::open(c).await.unwrap());
                         // (it finds at its next pass that its heartbeat lapsed, if it did)
-                        dest(&nodes[i]).faults.lock().away = away[i];
+                        dest(&nodes[i]).packer.faults.lock().away = away[i];
                     }
                     Op::Read(i) => check(&nodes[i], &appended, given[i]).await?,
                 }
@@ -4996,7 +5011,7 @@ mod model_archive {
             // every node back, with all of the log, a few passes, and retention everywhere
             for i in 0..3 {
                 if away[i] {
-                    dest(&nodes[i]).faults.lock().away = true;
+                    dest(&nodes[i]).packer.faults.lock().away = true;
                 }
                 give(&nodes[i], &log, given[i]..appended.len() as u64).await;
                 given[i] = appended.len() as u64;
@@ -5102,7 +5117,14 @@ mod model_archive {
             drop(nodes.remove(0));
             let node = Node::open(config3(0, dirs[0].path(), store.path())).await;
             let node = node.unwrap();
-            node.local.uploader.as_ref().unwrap().faults.lock().down = true;
+            node.local
+                .uploader
+                .as_ref()
+                .unwrap()
+                .packer
+                .faults
+                .lock()
+                .down = true;
             let want: Vec<Bytes> = (0..4).map(|s| batch(&log, s)).collect();
             assert!(served(&node, TIER).await.unwrap() == want);
         }
@@ -5178,7 +5200,7 @@ mod model_archive {
             );
             let gate = crate::archive::Gate::default();
             let u = other.local.uploader.as_ref().unwrap();
-            u.faults.lock().gates.insert("read", gate.clone());
+            u.packer.faults.lock().gates.insert("read", gate.clone());
             let reading = tokio::spawn({
                 let other = other.clone();
                 async move { served(&other, TIER).await }
@@ -6613,7 +6635,7 @@ mod model_acked {
             c.peers = vec![PeerConfig {
                 id: 1,
                 domain: "b".into(),
-                addr: format!("tcp://{}", answering_peer(1, status).await)
+                addr: format!("tcp://{}", answering_peer(1, status).await.0)
                     .parse()
                     .unwrap(),
             }];
@@ -6641,16 +6663,22 @@ mod model_acked {
     }
 
     /// A peer, as node `id`, that answers each replicate at once with `status` (`Ok`: one it
-    /// took).
-    async fn answering_peer(id: u32, status: AckStatus) -> std::net::SocketAddr {
+    /// took), and the streams of the batches it was sent, in order.
+    async fn answering_peer(
+        id: u32,
+        status: AckStatus,
+    ) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
         use crate::rpc::read_frame;
         use bytes::BytesMut;
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = l.local_addr().unwrap();
+        let sent = Arc::new(parking_lot::Mutex::new(vec![]));
+        let seen = sent.clone();
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
+                let seen = seen.clone();
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
@@ -6662,7 +6690,9 @@ mod model_acked {
                                     true => decode_replicate_timed(f.body).unwrap().1[0].1.clone(),
                                     false => decode_replicate(f.body).unwrap().1,
                                 };
-                                let crc = ack_crc(Batch::parse(b).unwrap().ident());
+                                let b = Batch::parse(b).unwrap();
+                                seen.lock().push(b.id.log.stream.clone());
+                                let crc = ack_crc(b.ident());
                                 let (copies, nodes) = (1, 1 << id);
                                 let a = Ack {
                                     status,
@@ -6684,7 +6714,43 @@ mod model_acked {
                 });
             }
         });
-        at
+        (at, sent)
+    }
+
+    /// Why: a pass re-sends a log's lowest unconfirmed batch log by log, and stops at the first
+    /// the peer refuses. It took them in a hash map's order, which differs from one map to the
+    /// next: which logs went, and where the pass stopped, differed from one run to the next, and
+    /// the simulation's seed 208 ran two ways. They go in their logs' order.
+    #[tokio::test]
+    async fn a_pass_re_sends_in_its_logs_order() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = icecore_node::test_util::single(0, "a", d.path().into(), "tok".into());
+        c.segment_size = 1 << 20;
+        let (at, sent) = answering_peer(1, AckStatus::Conflict).await;
+        c.peers = vec![PeerConfig {
+            id: 1,
+            domain: "b".into(),
+            addr: format!("tcp://{at}").parse().unwrap(),
+        }];
+        let node = Node::open(c).await.unwrap();
+        let peer = node.members().peers[0].clone();
+        for i in (0..64).rev() {
+            let log = LogId {
+                stream: format!("s{i:02}"),
+                writer: "w".into(),
+                epoch: 1,
+            };
+            let b = Batch::encode(&log, 0, &[(0, b"x")]).unwrap();
+            node.append_timed(1, b.clone(), vec![]).await;
+            node.track(&Batch::parse(b).unwrap(), 1 << 1);
+            node.confirmed(&BatchId { log, first_seq: 0 }, 0);
+        }
+        node.resend_unconfirmed(&peer).await;
+        assert_eq!(
+            *sent.lock(),
+            ["s00"],
+            "the first log, refused: the pass ends"
+        );
     }
 
     /// Why: the re-send is only for what the peer is counted for once the append's own attempts
@@ -6903,7 +6969,7 @@ mod model_acked {
     }
 }
 
-/// The peer's side of `Kind::ReplicateMany` (crates/models/src/replicate_many.rs) against the
+/// The peer's side of `Kind::ReplicateTimed` (crates/models/src/replicate_many.rs) against the
 /// model's reference: each batch of a frame is answered, in order, as a `Replicate` of it would
 /// be after the batches before it.
 #[cfg(test)]
@@ -6912,6 +6978,11 @@ mod model_replicate_many {
     use super::*;
     use proptest::prelude::*;
     use std::collections::HashMap;
+
+    /// A frame of `batches` from `origin`, each accepted at 1.
+    fn timed(origin: u32, batches: &[Bytes]) -> Bytes {
+        encode_replicate_timed(origin, batches.iter().map(|b| (b, 1)))
+    }
 
     /// Batch `(log, seq)`'s bytes; `other`: another batch under its identity.
     fn batch(log: u8, seq: u8, other: bool) -> Bytes {
@@ -6955,12 +7026,12 @@ mod model_replicate_many {
                 let taken = frames.len();
                 for f in frames {
                     let batches: Vec<Bytes> = f.iter().map(|&(l, s, o)| batch(l, s, o)).collect();
-                    let spoofed = Frame::new(Kind::ReplicateMany, 1, encode_replicate_many(2, &batches));
+                    let spoofed = Frame::new(Kind::ReplicateTimed, 1, timed(2, &batches));
                     prop_assert!(node.handle(spoofed, Ident::Peer(1, 0)).await.is_err());
-                    let client = Frame::new(Kind::ReplicateMany, 1, encode_replicate_many(1, &batches));
+                    let client = Frame::new(Kind::ReplicateTimed, 1, timed(1, &batches));
                     prop_assert!(node.handle(client, Ident::Client).await.is_err());
                     counted[1] += 2;
-                    let req = Frame::new(Kind::ReplicateMany, 1, encode_replicate_many(1, &batches));
+                    let req = Frame::new(Kind::ReplicateTimed, 1, timed(1, &batches));
                     let answer = node.handle(req, Ident::Peer(1, 0)).await.unwrap();
                     prop_assert_eq!(answer.kind, Kind::Ack);
                     let acks = decode_acks(answer.body, batches.len()).unwrap();
@@ -7050,33 +7121,42 @@ mod model_replicate_many {
         );
     }
 
-    /// Why: repair asks a peer's log with each batch's accept time, and a peer of
-    /// protocol 6 (a rollout) answers it without them (`Kind::Batches`): its batches are logged
-    /// here as accepted on arrival, not refused, and not given a time of 0. An answer of any
-    /// other kind is no fetch's: refused, by name, with nothing logged.
+    /// Why: repair asks a peer's log with each batch's accept time, and every peer taken
+    /// answers with them (`OLDEST_PEER_PROTOCOL` 9): an answer without them (`Kind::Batches`,
+    /// a peer of 6's) or of any other kind is no fetch's, refused, by name, with nothing logged,
+    /// never logged as accepted on arrival. A batch answered with its time is logged with it;
+    /// one whose time is 0 (none known there) as accepted on arrival, never at 0.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_repair_from_a_peer_before_times_logs_its_batches_as_they_arrive() {
+    async fn a_repair_answer_without_times_is_refused_and_logs_nothing() {
         use crate::rpc::read_frame;
         use bytes::BytesMut;
         use tokio::io::AsyncWriteExt;
         let (a, b) = (batch(0, 0, false), batch(1, 0, false));
-        let answer = Arc::new(parking_lot::Mutex::new(Kind::Batches));
+        // (the answer's kind, and the batch it holds with its time)
+        let answer = Arc::new(parking_lot::Mutex::new((Kind::Batches, a.clone(), 0u64)));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = l.local_addr().unwrap();
-        let (kind, sent) = (answer.clone(), a.clone());
+        let kind = answer.clone();
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
-                let (kind, sent) = (kind.clone(), sent.clone());
+                let kind = kind.clone();
                 tokio::spawn(async move {
                     let mut buf = BytesMut::new();
                     while let Ok(Some(f)) = read_frame(&mut s, &mut buf).await {
                         let (k, body) = match f.kind {
-                            Kind::Hello => (Kind::Ack, Bytes::copy_from_slice(&6u32.to_le_bytes())),
+                            Kind::Hello => (
+                                Kind::Ack,
+                                Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                            ),
                             _ => {
+                                let (k, sent, t) = kind.lock().clone();
                                 let mut body = (sent.len() as u32).to_le_bytes().to_vec();
                                 body.extend_from_slice(&sent);
-                                (*kind.lock(), Bytes::from(body))
+                                match k {
+                                    Kind::TimedBatches => (k, encode_timed_batches(&[t], &body)),
+                                    _ => (k, Bytes::from(body)),
+                                }
                             }
                         };
                         let mut out = BytesMut::new();
@@ -7102,22 +7182,34 @@ mod model_replicate_many {
             contiguous: 1,
             high: 1,
         };
+        let sent = Batch::parse(a.clone()).unwrap().id;
+        for (kind, x) in [(Kind::Batches, a.clone()), (Kind::Ack, b.clone())] {
+            // (`a`'s bytes whatever is asked: never logged)
+            *answer.lock() = (kind, a.clone(), 0);
+            let e = node
+                .fetch_missing(&p, vec![frontier(&x)])
+                .await
+                .unwrap_err();
+            let named = format!("unexpected fetch response {kind:?}");
+            assert!(format!("{e:#}").contains(&named), "{e:#}");
+            assert_eq!(
+                node.local.store.time_of_batch(&sent),
+                None,
+                "nothing logged"
+            );
+        }
+        // with its time: logged with it; with 0, as accepted now
         let before = crate::store::now_ms();
-        assert_eq!(node.fetch_missing(&p, vec![frontier(&a)]).await.unwrap(), 1);
-        let id = Batch::parse(a.clone()).unwrap().id;
-        let t = node.local.store.time_of_batch(&id);
-        assert!(t.is_some_and(|t| t >= before), "{t:?}: accepted on arrival");
-        *answer.lock() = Kind::Ack;
-        let e = node
-            .fetch_missing(&p, vec![frontier(&b)])
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{e:#}").contains("unexpected fetch response Ack"),
-            "{e:#}"
-        );
-        let id = Batch::parse(b).unwrap().id;
-        assert_eq!(node.local.store.time_of_batch(&id), None, "nothing logged");
+        for (x, t) in [(&a, 0u64), (&b, 4242)] {
+            *answer.lock() = (Kind::TimedBatches, x.clone(), t);
+            assert_eq!(node.fetch_missing(&p, vec![frontier(x)]).await.unwrap(), 1);
+            let id = Batch::parse(x.clone()).unwrap().id;
+            let got = node.local.store.time_of_batch(&id).unwrap();
+            match t {
+                0 => assert!(got >= before, "{got}: accepted on arrival"),
+                _ => assert_eq!(got, t),
+            }
+        }
     }
 }
 
@@ -7218,12 +7310,12 @@ mod props_export {
             }
         }
     }
-    /// Why: `icecore-node backup` opens the local node alone, before the cluster's first start
-    /// on this release has carried a placement.json into streams.redb (11): the list the node
-    /// adopted, read from the file, must still decide, or the export is checked against the
-    /// config's list and may pass short.
+    /// Why: `icecore-node backup` opens the local node alone. A placement.json that no start
+    /// of the release before this one carried into streams.redb (11) holds the list the node
+    /// adopted: checked against the config's list instead, the export may pass short. It is
+    /// refused, naming the file.
     #[test]
-    fn an_export_reads_a_placement_file_not_yet_carried() {
+    fn an_export_refuses_a_placement_file_not_yet_carried() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let d = tempfile::tempdir().unwrap();
         let mut c = icecore_node::test_util::single(0, "d0", d.path().into(), "tok".into());
@@ -7253,9 +7345,11 @@ mod props_export {
             let node = LocalNode::open_with(c, Default::default(), true)
                 .await
                 .unwrap();
-            short_export(&node).unwrap()
+            short_export(&node).err().map(|e| format!("{e:#}"))
         });
-        assert!(said.is_some_and(|w| w.contains("every stream")));
+        let said = said.unwrap_or_default();
+        assert!(said.contains("placement.json"), "{said}");
+        assert!(said.contains("release before this one"), "{said}");
     }
 }
 
@@ -7514,6 +7608,49 @@ mod props_reask {
     use bytes::BytesMut;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncWriteExt;
+
+    /// Why (Placement rule `joint_fanout`, `Node::fan_also`): a node that has not settled sends
+    /// an append to the stream's nodes by each list since too, past its targets by its list:
+    /// never to a target again (the peer would be sent the batch twice), nor to itself, nor
+    /// twice to one node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_fans_out_to_each_earlier_node_once_past_its_targets() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = NodeConfig::single(0, "a", d.path().join("n0"), "tok".into());
+        c.peers = (1..4)
+            .map(|id| PeerConfig {
+                id,
+                domain: ["b", "c", "d"][id as usize - 1].into(),
+                addr: format!("tcp://127.0.0.1:{}", 1 + id).parse().unwrap(),
+            })
+            .collect();
+        let node = Node::open(c).await.unwrap();
+        // from its config's list of four to {0, 1}: every stream is on both
+        let m = node.members();
+        let now: Vec<Member> = m.nodes.iter().filter(|n| n.id < 2).cloned().collect();
+        assert!(node.adopt_list(1, now, m.rules.clone()).await.unwrap());
+        let mut fanned = 0;
+        for k in 0..32 {
+            let stream = format!("session-{k}");
+            let targets = node.targets(&stream);
+            let also: Vec<u32> = (node.fan_also(&stream, &targets).iter())
+                .map(|p| p.cfg.id)
+                .collect();
+            let was = placed_by(&stream, &m.nodes, &m.rules);
+            let mut want: Vec<u32> = was.into_iter().filter(|&id| id >= 2).collect();
+            want.sort();
+            let mut got = also.clone();
+            got.sort();
+            assert_eq!(
+                got,
+                want,
+                "{stream}: {also:?} past {targets:?}",
+                targets = targets.iter().map(|p| p.cfg.id).collect::<Vec<_>>()
+            );
+            fanned += also.len();
+        }
+        assert!(fanned > 0, "no stream fans out");
+    }
 
     /// Why: reads that come together to a node on its config's list that has not yet
     /// heard it agree each wait for one re-ask, and go by its answer: the peer is asked its

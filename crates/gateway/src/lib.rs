@@ -42,24 +42,18 @@
 //! checked with the nodes' own rule (`TokenConfig::reads`, `writes`).
 
 #![forbid(unsafe_code)]
-pub mod a2a;
 pub mod admit;
 pub mod agui;
 pub mod chain;
-pub mod cli;
 pub use icecore_node::clock;
-pub(crate) mod conn;
-pub mod dev;
-pub mod durable;
+pub mod conn;
 pub mod export;
 pub mod frames;
 pub mod http;
-pub(crate) mod lru;
-pub mod mcp;
-pub mod otlp;
-pub mod serve;
+pub mod lru;
 pub mod share;
-pub mod tasks;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 
 use std::sync::Arc;
 
@@ -238,7 +232,7 @@ pub struct Doors {
 }
 
 /// The HTTP door, the frames door and what they share (`doors`).
-type Opened = (
+pub type Opened = (
     Option<Arc<http::Http>>,
     Option<Arc<Gateway>>,
     frames::Shared,
@@ -247,17 +241,9 @@ type Opened = (
 /// What makes a gateway's tenancy (`admit::Admit`) of the nodes' client.
 pub type MakeAdmit = fn(&icecore_client::Client) -> Arc<dyn admit::Admit>;
 
-/// The products a gateway this crate opens serves above the door's routes, in the order the
-/// door asks them (`http::Adapter`): Durable Streams, the LLM proxy, MCP, A2A, OTLP.
-pub const PRODUCTS: http::Products = |cfg| {
-    Ok(vec![
-        Arc::new(durable::Durable::default()),
-        Arc::new(http::proxy::Proxy::new(cfg)?),
-        Arc::new(mcp::Mcp::new(cfg)),
-        Arc::new(a2a::A2a::new(cfg)?),
-        Arc::new(otlp::Otlp::default()),
-    ])
-};
+/// A door that serves no product above its own routes (its own tests'; a gateway's binary
+/// gives its products, icecore-gateway-community's `PRODUCTS`).
+pub const NO_PRODUCTS: http::Products = |_| Ok(vec![]);
 
 /// The tenancy of a gateway this crate opens: the operator's tokens alone (`admit::Operator`;
 /// the Enterprise gateway's is icecore-tenancy's).
@@ -265,7 +251,7 @@ pub const DEFAULT_ADMIT: MakeAdmit = |_| Arc::new(admit::Operator);
 
 /// The doors of `cfg` that listen and what they share (`frames::Shared`, which checks the
 /// config's tokens), with the tenancy `make` makes, not yet listening.
-pub(crate) fn doors(cfg: &Config, make: MakeAdmit) -> Result<Opened> {
+pub fn doors(cfg: &Config, make: MakeAdmit, products: http::Products) -> Result<Opened> {
     anyhow::ensure!(
         cfg.listen_tcp.is_some() || cfg.listen_http.is_some(),
         "the gateway listens nowhere: give listen_tcp, listen_http or both"
@@ -278,15 +264,15 @@ pub(crate) fn doors(cfg: &Config, make: MakeAdmit) -> Result<Opened> {
     // listen (`Shared`)
     let shared = frames::Shared::open(cfg, make).context("config")?;
     let door = (cfg.listen_http.is_some())
-        .then(|| http::Http::open_with(cfg, shared.clone(), PRODUCTS))
+        .then(|| http::Http::open_with(cfg, shared.clone(), products))
         .transpose()?;
     let gw = (cfg.listen_tcp.is_some()).then(|| Gateway::open_with(cfg.clone(), shared.clone()));
     Ok((door, gw, shared))
 }
 
 /// Opens the doors `cfg` names, with this crate's tenancy (`DEFAULT_ADMIT`).
-pub async fn open(cfg: Config) -> Result<Doors> {
-    open_with(cfg, DEFAULT_ADMIT).await
+pub async fn open(cfg: Config, products: http::Products) -> Result<Doors> {
+    open_with(cfg, DEFAULT_ADMIT, products).await
 }
 
 /// A door's socket, bound, and its TLS prepared, not yet served (`Gateway::bind`, `Http::bind`).
@@ -299,8 +285,8 @@ pub(crate) struct Bound {
 /// Opens the doors `cfg` names, with the tenancy `make` makes. Every socket is bound and every
 /// TLS prepared before a task is spawned (a door's, the tenancy's meter): an error drops what
 /// was bound, and starts nothing.
-pub async fn open_with(cfg: Config, make: MakeAdmit) -> Result<Doors> {
-    let (door, gw, shared) = doors(&cfg, make)?;
+pub async fn open_with(cfg: Config, make: MakeAdmit, products: http::Products) -> Result<Doors> {
+    let (door, gw, shared) = doors(&cfg, make, products)?;
     let frames = match (cfg.listen_tcp, &gw) {
         (Some(at), Some(gw)) => Some(gw.bind(at).await?),
         _ => None,
@@ -329,7 +315,7 @@ mod model {
                 "nodes": ["tcp://127.0.0.1:1"], "node_token": "tok",
                 "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
             });
-            let doors = super::open(serde_json::from_value(cfg).unwrap())
+            let doors = super::open(serde_json::from_value(cfg).unwrap(), super::NO_PRODUCTS)
                 .await
                 .unwrap();
             let open = |d: Option<std::net::SocketAddr>| d.is_some_and(|a| a.port() != 0);
@@ -355,7 +341,7 @@ mod model {
             "tokens": [{"token": "acme", "prefixes": ["acme/"]}],
         });
         let cfg: super::Config = serde_json::from_value(cfg).unwrap();
-        assert!(super::open(cfg).await.is_err());
+        assert!(super::open(cfg, super::NO_PRODUCTS).await.is_err());
         // (the listener task, were there one, gets to run)
         tokio::task::yield_now().await;
         tokio::net::TcpListener::bind(frames)
@@ -377,10 +363,17 @@ mod model {
         };
         let rated = serde_json::json!({"token": "acme", "prefixes": ["acme/"],
             "append_bytes_per_s": 1000});
-        let e = super::open(cfg(rated)).await.map(|_| ()).unwrap_err();
+        let e = super::open(cfg(rated), super::NO_PRODUCTS)
+            .await
+            .map(|_| ())
+            .unwrap_err();
         assert!(format!("{e:#}").contains("Enterprise"), "{e:#}");
         let token = serde_json::json!({"token": "acme", "prefixes": ["acme/"]});
-        let at = super::open(cfg(token)).await.unwrap().http.unwrap();
+        let at = super::open(cfg(token), super::NO_PRODUCTS)
+            .await
+            .unwrap()
+            .http
+            .unwrap();
         let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
         let ask =
             "GET /v1/usage HTTP/1.1\r\nauthorization: Bearer acme\r\nconnection: close\r\n\r\n";
@@ -420,11 +413,12 @@ mod model {
             serde_json::from_value(cfg).unwrap()
         };
         let one = serde_json::json!([{"token": "acme", "prefixes": ["acme/"]}]);
-        let (http, frames, _) = super::doors(&cfg(one), super::DEFAULT_ADMIT).unwrap();
+        let (http, frames, _) =
+            super::doors(&cfg(one), super::DEFAULT_ADMIT, super::NO_PRODUCTS).unwrap();
         assert!(http.is_some() && frames.is_none(), "no frames door");
         let twice = serde_json::json!([{"token": "acme", "prefixes": ["acme/"]},
                                        {"token": "acme", "prefixes": ["bolt/"]}]);
-        let e = super::doors(&cfg(twice), super::DEFAULT_ADMIT)
+        let e = super::doors(&cfg(twice), super::DEFAULT_ADMIT, super::NO_PRODUCTS)
             .map(|_| ())
             .unwrap_err();
         assert!(format!("{e:#}").contains("given twice"), "{e:#}");

@@ -923,11 +923,9 @@ pub enum Kind {
     /// version before it refuses the frame (an unknown kind), never serves it as a feed of
     /// every stream.
     SubscribeMany = 12,
-    /// Several replicates to one peer in one frame (the batched-appends plan, item 4;
-    /// crates/models/src/replicate_many.rs), `encode_replicate_many`'s body, answered by one
-    /// `Ack` frame of one ack per batch, in order (`encode_acks`). Each batch is taken exactly as
-    /// a `Replicate` of it would be: only the frame is shared. Every peer speaks it: one whose
-    /// hello answer says a `PEER_PROTOCOL` below 1 is refused (`peer_protocol`).
+    /// Several replicates without their times in one frame, a peer's of protocol 6 alone: removed
+    /// in peer protocol 10 (`ReplicateTimed` took its place at 7), kept only so a node refuses it
+    /// by name (`REPLICATE_MANY_REMOVED`).
     ReplicateMany = 13,
     /// Several appends to one node in one frame (the batched-appends plan, item 5;
     /// crates/models/src/append_many.rs), `encode_append_many`'s body, answered by one `Ack`
@@ -947,11 +945,29 @@ pub enum Kind {
     /// of a version before it ignores the field and answers `Batches`, and the reader takes
     /// those as batches without times, counted.
     TimedBatches = 17,
-    /// A peer's replicates with their batches' accept times (`encode_replicate_timed`, peer
-    /// protocol 7): sent only to a peer whose hello answer says 7 or more; to one before it,
-    /// `ReplicateMany`.
+    /// Several replicates to one peer in one frame, each with its batch's accept time (    /// the batched-appends plan, item 4; crates/models/src/replicate_many.rs),
+    /// `encode_replicate_timed`'s body, answered by one `Ack` frame of one ack per batch, in
+    /// order (`encode_acks`). Each batch is taken exactly as a `Replicate` of it would be: only
+    /// the frame is shared. Every peer speaks it (protocol 7 on: `OLDEST_PEER_PROTOCOL`).
     ReplicateTimed = 18,
+    /// An owned stream's request to the node that runs its owner (`OwnerReq`, a coordinator:
+    /// the design notes, complexity audit S5; crates/models/src/owner_rpc.rs), and its
+    /// answer (`OwnerResp`), each `encode_owner`'s body: a JSON head, then raw bytes (an
+    /// append's batch, a read's batches). A coordinator's `Control::Own` with its batch to a
+    /// peer goes in one too (`OwnerReq::Peer`). Peer protocol 11 (`OWNER_PROTOCOL`): a node of
+    /// a version before it refuses the frame (an unknown kind).
+    Owner = 19,
 }
+
+/// What a node answers a client's `Control::Promise` or `Control::Own` (an owner run by an SDK
+/// of a version before `Kind::Owner`): forbidden, which such an SDK passes on as it is.
+pub const OWNER_MOVED: &str = "forbidden: an owned stream's owner runs on a node since peer \
+     protocol 11 (frame kind 19, `Kind::Owner`): upgrade the SDK";
+
+/// What a node answers a `Kind::ReplicateMany` frame.
+pub const REPLICATE_MANY_REMOVED: &str = "a frame of replicates without times (frame kind 13, a \
+     peer's of peer protocol 6) was removed in peer protocol 10: upgrade that peer through a \
+     release of peer protocol 9 first";
 
 /// What a node answers a `Kind::HashOnly` frame.
 pub const HASH_ONLY_REMOVED: &str = "a hash-only append (an A/B standby collector's, frame kind \
@@ -980,6 +996,7 @@ impl Kind {
             ),
             17 => Kind::TimedBatches,
             18 => Kind::ReplicateTimed,
+            19 => Kind::Owner,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -1057,22 +1074,28 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// 10: `ControlResp::Status` names at most `STATUS_LOGS` logs and says how many there are
 /// (`logs_total`); a node of 9 names every log and says none, read as 0, so at 10 a hello answer
 /// of 9 (and of 6 to 8) is still taken.
+/// 11: `Kind::Owner`, an owned stream's owner on a node (`OWNER_PROTOCOL`); a coordinator
+/// sends a peer of 9 or 10 its `Control::Own` in JSON, as before, so at 11 a hello answer of 9
+/// or 10 is still taken.
+/// Protocols 1 to 8 are no longer spoken (`OLDEST_PEER_PROTOCOL`).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 10;
+pub const PEER_PROTOCOL: u32 = 11;
+
+/// The first peer protocol with `Kind::Owner`: a coordinator sends a peer an owner's batch in
+/// one (`OwnerReq::Peer`) only if its hello says it; else `Control::Own` in JSON.
+pub const OWNER_PROTOCOL: u32 = 11;
 
 /// The first peer protocol with a read's node times (`ReadCursor::times`): a node answers them
 /// only on a connection whose hello says it (`Hello::protocol`).
 pub const TIMED_PROTOCOL: u32 = 7;
 
-/// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's:
-/// a node of 6 speaks every kind this version sends, and a read that asks it for times it
-/// answers without them (it ignores the field), which a reader takes by its own clock, counted;
-/// a node of 6 or 7 answers a position without its order, ranked below one with it; a node of
-/// 6 to 8 a position without its generation, read as 0; a node of 6 to 9 a status of every log
-/// without its total; so a cluster rolls from 6, 7, 8 or 9 to 10 a node at a time
-/// (features/upgrade.feature).
-pub const OLDEST_PEER_PROTOCOL: u32 = 6;
+/// The oldest peer protocol a node or a client takes (`peer_protocol`), the previous release's
+/// (this one's and the one before alone are kept, until 1.0): a node of 9 speaks every kind
+/// this version sends to it (an owner's `Control::Own` in JSON: `OWNER_PROTOCOL`), and answers
+/// a status of every log without its total, read as 0; so a cluster rolls from 9 or 10 to 11 a
+/// node at a time (features/upgrade.feature). A node of 8 or below is refused, naming its protocol: it rolls through a release of 9 first.
+pub const OLDEST_PEER_PROTOCOL: u32 = 9;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
 #[derive(Debug)]
@@ -1100,26 +1123,6 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
         true => Ok(v),
         false => Err(OldProtocol(v).into()),
     }
-}
-
-/// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
-/// none empty.
-/// From any batches it can walk twice: a slice of them, or the replicates waiting for a frame,
-/// which keep their own batch (no vector of cloned handles first: an earlier change).
-pub fn encode_replicate_many<'a, I>(origin: u32, batches: I) -> Bytes
-where
-    I: IntoIterator<Item = &'a Bytes>,
-    I::IntoIter: Clone,
-{
-    let batches = batches.into_iter();
-    let n: usize = batches.clone().map(|b| 4 + b.len()).sum();
-    let mut b = BytesMut::with_capacity(4 + n);
-    b.put_u32_le(origin);
-    for x in batches {
-        b.put_u32_le(x.len() as u32);
-        b.put_slice(x);
-    }
-    b.freeze()
 }
 
 /// `Kind::ReplicateTimed`'s body: `u32 origin | repeated (u32 len | u64 accept_ms | batch)`, at
@@ -1154,20 +1157,9 @@ pub fn decode_replicate_timed(body: Bytes) -> Result<(u32, Vec<(u64, Bytes)>)> {
 
 /// The parts of a `Kind::ReplicateTimed` body, each a time and a batch (Kani: `proofs`).
 fn replicate_timed_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
-    let (origin, parts) = replicate_many_parts(b)?;
-    parts.iter().all(|r| r.len() > 8).then_some((origin, parts))
-}
-
-/// `encode_replicate_many`'s origin and batches, each a slice of `body`.
-pub fn decode_replicate_many(body: Bytes) -> Result<(u32, Vec<Bytes>)> {
-    let (origin, parts) = replicate_many_parts(&body).context("a damaged replicate frame")?;
-    Ok((origin, parts.into_iter().map(|r| body.slice(r)).collect()))
-}
-
-/// The batches of a `Kind::ReplicateMany` body, where each lies in it (Kani: `proofs`).
-fn replicate_many_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
     let origin = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
-    Some((origin, parts(b, 4, MAX_PARTS_PER_FRAME)?))
+    let parts = parts(b, 4, MAX_PARTS_PER_FRAME)?;
+    parts.iter().all(|r| r.len() > 8).then_some((origin, parts))
 }
 
 /// The parts of `b` from `at` on, `repeated (u32 len | part)`, where each lies in it: at least
@@ -1777,6 +1769,176 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// An owned stream's request to the node that runs its owner (`Kind::Owner`; the coordinator,
+/// `icecore_node::owner`): one call an operation, whose answer is an `OwnerResp`. The owner is
+/// the node's under (stream, epoch): a request of an epoch it holds no owner of is answered
+/// `reclaim` (crates/models/src/owner_rpc.rs, rule `no_resume`), of an older one `fenced`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OwnerReq {
+    /// Take the stream over at `epoch` (above every owner before it): `OwnerResp::Claimed`.
+    Claim { stream: String, epoch: u64 },
+    /// Append the batch after the head (of the owner log `(stream, OWNER, epoch)`, at the
+    /// owner's next sequence number) by the owner of `epoch`; `expect`: the number it is to
+    /// take, else `seq_mismatch` (rule `expect_seq`). `ckpt`: it is a checkpoint, the stream's
+    /// latest once acknowledged. `OwnerResp::Stored`.
+    Append {
+        stream: String,
+        epoch: u64,
+        expect: Option<u64>,
+        #[serde(default)]
+        ckpt: bool,
+        /// Answered once every node heard the batch is acknowledged (best effort,
+        /// `TOLD_WAIT` at most): a reader that asks next, of any node, reads it (F1-1).
+        #[serde(default)]
+        told: bool,
+    },
+    /// The owner's log from `from`, about `max_bytes` of it: `OwnerResp::Events`.
+    Read {
+        stream: String,
+        epoch: u64,
+        from: u64,
+        max_bytes: u32,
+    },
+    /// The latest checkpoint the owner knows, and the stream's last event if a handoff:
+    /// `OwnerResp::Control`.
+    Control { stream: String, epoch: u64 },
+    /// Whether the owner still holds the stream (`OwnerResp::Current`), and, with `told`,
+    /// once every node heard what it acknowledged (best effort, `TOLD_WAIT` at most).
+    Current {
+        stream: String,
+        epoch: u64,
+        #[serde(default)]
+        told: bool,
+    },
+    /// Fork owned stream `from` at `at` to `to` (the design notes, F2-0;
+    /// crates/models/src/fork.rs), taking `to` over at `epoch` if it copies:
+    /// `OwnerResp::Forked`.
+    Fork {
+        from: String,
+        at: u64,
+        to: String,
+        epoch: u64,
+    },
+    /// A coordinator's `Control::Own` to a peer, its batch (none in the JSON) after the head:
+    /// answered as that request is, a `ControlResp` in a `Kind::ControlResp` frame. A peer's
+    /// alone.
+    Peer { own: Control },
+}
+
+impl OwnerReq {
+    /// The stream the request writes (a fork's: the stream forked to).
+    pub fn stream(&self) -> &str {
+        match self {
+            OwnerReq::Claim { stream, .. }
+            | OwnerReq::Append { stream, .. }
+            | OwnerReq::Read { stream, .. }
+            | OwnerReq::Control { stream, .. }
+            | OwnerReq::Current { stream, .. } => stream,
+            OwnerReq::Fork { to, .. } => to,
+            OwnerReq::Peer { own } => match own {
+                Control::Own { stream, .. } => stream,
+                _ => "",
+            },
+        }
+    }
+}
+
+/// A coordinator's answer to an `OwnerReq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum OwnerResp {
+    /// The claim's epoch, the stream's next sequence number (every one below it acknowledged),
+    /// and its latest checkpoint's.
+    Claimed {
+        epoch: u64,
+        len: u64,
+        ckpt: Option<u64>,
+    },
+    /// Where the batch was stored (its first sequence number).
+    Stored {
+        seq: u64,
+    },
+    /// The events read, after the head as `Kind::Batches` holds them (`u32 len | batch` each).
+    Events,
+    /// The latest checkpoint (its number and state) and the last event if a handoff (its
+    /// number, from, to, note).
+    Control {
+        ckpt: Option<(u64, serde_json::Value)>,
+        handoff: Option<(u64, u64, String, String)>,
+    },
+    Current {
+        owns: bool,
+    },
+    /// The fork copied: its owner's epoch and next sequence number; `whole`: `to` was this
+    /// fork already (a retry after it finished), and no one took it over.
+    /// `bytes`: of the events it copied (a door charges them).
+    Forked {
+        whole: bool,
+        epoch: u64,
+        len: u64,
+        #[serde(default)]
+        bytes: u64,
+    },
+    /// Refused, or the outcome not known (`code`, `OwnerCode`), with the epoch, floor or
+    /// length it names (a fenced owner's newer epoch, a deleted stream's floor, the owner's
+    /// length after `seq_mismatch`, a fork's events at `beyond_end`), and why.
+    Refused {
+        code: OwnerCode,
+        #[serde(default)]
+        at: u64,
+        why: String,
+    },
+}
+
+/// Why a coordinator refused an owned stream's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerCode {
+    /// A newer owner took over (`at`: its epoch). Nothing was stored.
+    Fenced,
+    /// The stream is deleted below `at`. Nothing was stored.
+    Deleted,
+    /// The node holds no owner of the request's epoch (it restarted, or it is another node):
+    /// claim again. Nothing was stored.
+    Reclaim,
+    /// The owner's next sequence number is `at`, not the one expected. Nothing was stored.
+    SeqMismatch,
+    /// The outcome is not known: the batch may be stored or not. Claim again, and read.
+    Unknown,
+    /// A malformed request (a batch not of the owner's log), or a copy that is not a log.
+    Malformed,
+    /// A fork's refusals (`ForkRefused`): `from` is not owned; `at` is past its `at` events;
+    /// `to` is a fork of `from` at another point; `to` is no fork of `from`.
+    NotOwned,
+    BeyondEnd,
+    Conflict,
+    Exists,
+}
+
+/// `Kind::Owner`'s body: `u32` (little endian) the head's length, the head in JSON, then `tail`.
+pub fn encode_owner<T: Serialize>(head: &T, tail: &[u8]) -> Bytes {
+    let j = serde_json::to_vec(head).expect("JSON");
+    let mut b = BytesMut::with_capacity(4 + j.len() + tail.len());
+    b.put_u32_le(j.len() as u32);
+    b.put_slice(&j);
+    b.put_slice(tail);
+    b.freeze()
+}
+
+/// Where `Kind::Owner`'s head ends in `b` (its length is in its first four bytes), if it does.
+fn owner_head_end(b: &[u8]) -> Option<usize> {
+    let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+    let end = 4usize.checked_add(n)?;
+    (end <= b.len()).then_some(end)
+}
+
+/// `encode_owner`'s head and tail, read back; refused if cut short or not its JSON.
+pub fn decode_owner<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<(T, Bytes)> {
+    let end = owner_head_end(b).context("an owner's frame cut short")?;
+    Ok((serde_json::from_slice(&b[4..end])?, b.slice(end..)))
+}
 
 /// A cursor within one stream: (writer, epoch, next sequence) per writer log. A sequence of
 /// `store::FOLDED` is a fold: that epoch and every lower one of the writer the cursor does not
@@ -2554,8 +2716,8 @@ mod props {
                 ok,
                 "{n}"
             );
-            let many = encode_replicate_many(1, parts.iter());
-            assert_eq!(decode_replicate_many(many).is_ok(), ok, "{n}");
+            let timed = encode_replicate_timed(1, parts.iter().map(|b| (b, 0)));
+            assert_eq!(decode_replicate_timed(timed).is_ok(), ok, "{n}");
         }
     }
 
@@ -2960,7 +3122,7 @@ mod props {
     }
 
     proptest! {
-        /// Why: a `ReplicateMany` frame carries many streams' batches to a peer, which stores
+        /// Why: a `ReplicateTimed` frame carries many streams' batches to a peer, which stores
         /// each as its own `Replicate` and answers one ack per batch; the origin credits batch i
         /// from ack i alone (crates/models/src/replicate_many.rs, `ack_per_batch`). A frame
         /// misread hands the peer other bytes than the origin sent (a batch split or two run
@@ -2979,26 +3141,28 @@ mod props {
             flip in 1u8..,
             junk in prop::collection::vec(any::<u8>(), 0..80),
         ) {
-            let batches: Vec<Bytes> = batches.into_iter().map(Bytes::from).collect();
-            let b = encode_replicate_many(origin, &batches);
-            prop_assert_eq!(decode_replicate_many(b.clone()).unwrap(), (origin, batches.clone()));
-            prop_assert_eq!(Kind::from_u8(Kind::ReplicateMany as u8).unwrap(), Kind::ReplicateMany);
-            let empty = [batches.clone(), vec![Bytes::new()]].concat();
-            prop_assert!(decode_replicate_many(encode_replicate_many(origin, &empty)).is_err());
+            let batches: Vec<(u64, Bytes)> =
+                batches.into_iter().zip(0..).map(|(b, t)| (t, Bytes::from(b))).collect();
+            let enc = |bs: &[(u64, Bytes)]| encode_replicate_timed(origin, bs.iter().map(|(t, b)| (b, *t)));
+            let b = enc(&batches);
+            prop_assert_eq!(decode_replicate_timed(b.clone()).unwrap(), (origin, batches.clone()));
+            prop_assert_eq!(Kind::from_u8(Kind::ReplicateTimed as u8).unwrap(), Kind::ReplicateTimed);
+            let empty = [batches.clone(), vec![(0, Bytes::new())]].concat();
+            prop_assert!(decode_replicate_timed(enc(&empty)).is_err());
             // (cut where a batch ends, it is a frame of the batches before: the frame's own
             // length is what keeps a frame whole)
-            if let Ok((o, read)) = decode_replicate_many(b.slice(..cut.index(b.len()))) {
+            if let Ok((o, read)) = decode_replicate_timed(b.slice(..cut.index(b.len()))) {
                 prop_assert!(o == origin && read.len() < batches.len());
                 prop_assert_eq!(&read[..], &batches[..read.len()]);
             }
-            prop_assert!(decode_replicate_many(Bytes::from([&b[..], &[0]].concat())).is_err());
+            prop_assert!(decode_replicate_timed(Bytes::from([&b[..], &[0]].concat())).is_err());
             let mut d = b.to_vec();
             d[at.index(b.len())] ^= flip;
-            if let Ok((o, read)) = decode_replicate_many(Bytes::from(d.clone())) {
-                prop_assert!(read.iter().all(|b| !b.is_empty()), "an empty batch read");
-                prop_assert_eq!(&encode_replicate_many(o, &read)[..], &d[..]);
+            if let Ok((o, read)) = decode_replicate_timed(Bytes::from(d.clone())) {
+                prop_assert!(read.iter().all(|(_, b)| !b.is_empty()), "an empty batch read");
+                prop_assert_eq!(&encode_replicate_timed(o, read.iter().map(|(t, b)| (b, *t)))[..], &d[..]);
             }
-            let _ = decode_replicate_many(Bytes::from(junk.clone()));
+            let _ = decode_replicate_timed(Bytes::from(junk.clone()));
 
             let a = encode_acks(&acks);
             prop_assert_eq!(&decode_acks(a.clone(), acks.len()).unwrap(), &acks);
@@ -3117,14 +3281,15 @@ mod props {
             let batches: Vec<Bytes> = batches.into_iter().map(Bytes::from).collect();
             let mut reference = BytesMut::new();
             reference.put_u32_le(origin);
-            for x in &batches {
-                reference.put_u32_le(x.len() as u32);
+            for (x, t) in batches.iter().zip(0u64..) {
+                reference.put_u32_le(8 + x.len() as u32);
+                reference.put_u64_le(t);
                 reference.put_slice(x);
             }
-            let waiters: Vec<(Bytes, usize)> = batches.iter().cloned().zip(0..).collect();
-            let encoded = encode_replicate_many(origin, waiters.iter().map(|(b, _)| b));
+            let waiters: Vec<(Bytes, u64, usize)> =
+                batches.iter().cloned().zip(0..).map(|(b, t)| (b, t, 0)).collect();
+            let encoded = encode_replicate_timed(origin, waiters.iter().map(|(b, t, _)| (b, *t)));
             prop_assert_eq!(&encoded[..], &reference[..]);
-            prop_assert_eq!(&encode_replicate_many(origin, &batches)[..], &reference[..]);
         }
 
         /// Why: a feed is of one stream from a cursor, and nothing else: one with a position
@@ -3192,10 +3357,9 @@ mod props {
             }
             let old: ControlResp = serde_json::from_str(r#"{"op":"cursor","cursor":[["w",1,2]]}"#).unwrap();
             let none = matches!(old, ControlResp::Cursor { order, .. } if order.is_empty());
-            prop_assert!(none, "an answer of protocol 7 reads with no order");
+            prop_assert!(none, "an answer without one reads with no order");
             let bad = r#"{"op":"cursor","cursor":null,"order":[[1,"w",2]]}"#;
             prop_assert!(serde_json::from_str::<ControlResp>(bad).is_err());
-            prop_assert!(PEER_PROTOCOL >= 8 && OLDEST_PEER_PROTOCOL <= 7);
         }
 
         /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
@@ -3213,6 +3377,22 @@ mod props {
             }
             let e = peer_protocol(&[]).unwrap_err().to_string();
             prop_assert!(e.contains("peer protocol 0") && e.contains(&format!("speaks {PEER_PROTOCOL}")), "{}", e);
+        }
+    }
+
+    /// Why: a node keeps the peer protocol of the release before alone (9) beside its own:
+    /// a hello answer of 8 or below is refused naming it, never spoken to with frames it
+    /// cannot read (`OLDEST_PEER_PROTOCOL`).
+    #[test]
+    fn a_hello_answer_older_than_the_release_before_is_refused_naming_it() {
+        assert_eq!(peer_protocol(&9u32.to_le_bytes()).unwrap(), 9);
+        assert_eq!(
+            peer_protocol(&PEER_PROTOCOL.to_le_bytes()).unwrap(),
+            PEER_PROTOCOL
+        );
+        for v in [6u32, 7, 8] {
+            let e = peer_protocol(&v.to_le_bytes()).unwrap_err().to_string();
+            assert!(e.contains(&format!("peer protocol {v} ")), "{e}");
         }
     }
 
@@ -3747,9 +3927,129 @@ mod props {
     }
 }
 
+#[cfg(test)]
+mod props_owner {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Why: an owned stream's request and its batch cross the wire in one frame
+        /// (`Kind::Owner`): the head reads back as sent and the tail byte for byte, and a
+        /// frame cut anywhere inside its head is refused, never read as another request.
+        #[test]
+        fn an_owner_frame_reads_back_and_refuses_a_cut_head(
+            stream in "[a-z/]{1,12}", epoch: u64, expect: Option<u64>, ckpt: bool,
+            tail in prop::collection::vec(any::<u8>(), 0..64), cut in any::<prop::sample::Index>(),
+        ) {
+            let req = OwnerReq::Append { stream: stream.clone(), epoch, expect, ckpt, told: ckpt };
+            let b = encode_owner(&req, &tail);
+            let (back, t): (OwnerReq, Bytes) = decode_owner(&b).unwrap();
+            prop_assert_eq!(back.stream(), stream.as_str());
+            prop_assert_eq!(format!("{back:?}"), format!("{req:?}"));
+            prop_assert_eq!(&t[..], &tail[..]);
+            let head = b.len() - tail.len();
+            let short = b.slice(..cut.index(head));
+            prop_assert!(decode_owner::<OwnerReq>(&short).is_err());
+        }
+
+        /// Why: an answer's code and what it names read back as the coordinator said them
+        /// (the SDKs' refusals are these words).
+        #[test]
+        fn an_owner_answer_reads_back(at: u64, k in 0usize..10, why in ".{0,8}") {
+            let codes = [
+                OwnerCode::Fenced, OwnerCode::Deleted, OwnerCode::Reclaim, OwnerCode::SeqMismatch,
+                OwnerCode::Unknown, OwnerCode::Malformed, OwnerCode::NotOwned,
+                OwnerCode::BeyondEnd, OwnerCode::Conflict, OwnerCode::Exists,
+            ];
+            let r = OwnerResp::Refused { code: codes[k], at, why };
+            let (back, _): (OwnerResp, Bytes) = decode_owner(&encode_owner(&r, &[])).unwrap();
+            prop_assert_eq!(back, r);
+        }
+    }
+
+    #[test]
+    fn every_owner_request_names_its_stream() {
+        let own = Control::Own {
+            stream: "p".into(),
+            epoch: 1,
+            log: vec![],
+            batch: None,
+            gone: 0,
+            acked: 0,
+            ckpt: None,
+        };
+        let reqs = [
+            (
+                OwnerReq::Claim {
+                    stream: "a".into(),
+                    epoch: 1,
+                },
+                "a",
+            ),
+            (
+                OwnerReq::Read {
+                    stream: "b".into(),
+                    epoch: 1,
+                    from: 0,
+                    max_bytes: 1,
+                },
+                "b",
+            ),
+            (
+                OwnerReq::Control {
+                    stream: "c".into(),
+                    epoch: 1,
+                },
+                "c",
+            ),
+            (
+                OwnerReq::Current {
+                    stream: "d".into(),
+                    epoch: 1,
+                    told: true,
+                },
+                "d",
+            ),
+            (
+                OwnerReq::Fork {
+                    from: "x".into(),
+                    at: 1,
+                    to: "e".into(),
+                    epoch: 1,
+                },
+                "e",
+            ),
+            (OwnerReq::Peer { own }, "p"),
+            (
+                OwnerReq::Peer {
+                    own: Control::Status,
+                },
+                "",
+            ),
+        ];
+        for (r, s) in reqs {
+            assert_eq!(r.stream(), s, "{r:?}");
+        }
+        assert_eq!(Kind::from_u8(Kind::Owner as u8).unwrap(), Kind::Owner);
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// `decode_owner`'s split of a node's or a client's bytes never panics, and takes only a
+    /// head inside the frame, after its length.
+    #[kani::proof]
+    fn an_owner_head_lies_inside_its_frame() {
+        let b: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        if let Some(end) = owner_head_end(&b[..n]) {
+            let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            assert!(end == 4 + len && end <= n);
+        }
+    }
 
     /// `decode_timed_batches`' parse of a node's bytes never panics, and takes only its form:
     /// a count, that many whole times, and the rest that many batches, each whole with its
@@ -3768,30 +4068,6 @@ mod proofs {
                 let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
                 at += 4 + len;
                 assert!(at <= n);
-            }
-            assert!(at == n);
-        }
-    }
-
-    /// `decode_replicate_many`'s parse of a peer's bytes never panics, and takes only a frame
-    /// of its form: an origin, then batches that are each non-empty, lie inside it one after
-    /// another with their length before each, and cover all of it.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn replicate_many_parts_take_only_their_form() {
-        let b: [u8; 14] = kani::any();
-        let n: usize = kani::any();
-        kani::assume(n <= b.len());
-        let b = &b[..n];
-        if let Some((origin, parts)) = replicate_many_parts(b) {
-            assert!(origin == u32::from_le_bytes(b[..4].try_into().unwrap()));
-            assert!(!parts.is_empty());
-            let mut at = 4;
-            for r in &parts {
-                assert!(r.start == at + 4 && r.end > r.start && r.end <= n);
-                let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-                assert!(r.end - r.start == len);
-                at = r.end;
             }
             assert!(at == n);
         }

@@ -14,6 +14,7 @@
 //! - **Answers.** 200 `{}`, or `partialSuccess` naming the records no stream could take; 400
 //!   for bad data; a refused append's own answer (429, 503) otherwise, which the exporter
 //!   retries.
+#![forbid(unsafe_code)]
 
 /// The GenAI attributes stored as fields of their own (a string's not empty, a count an
 /// integer: of another value, the attribute stays among the others), by the field's name.
@@ -1339,11 +1340,13 @@ impl Drop for Storing<'_> {
     }
 }
 
-use crate::http::{Body, Http, Refusal, Tenant, content_length, named, refusal_body, refuse};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use hyper::{Response, StatusCode};
+use icecore_gateway::http::{
+    Body, Http, Refusal, Tenant, content_length, named, refusal_body, refuse,
+};
 use std::sync::Arc;
 
 /// OTLP/HTTP (`POST /v1/traces`, `/v1/logs`) as a product of the door: the spans it stored
@@ -1359,12 +1362,12 @@ impl Default for Otlp {
     }
 }
 
-impl crate::http::Adapter for Otlp {
+impl icecore_gateway::http::Adapter for Otlp {
     fn take(
         &self,
         door: &Arc<Http>,
         req: hyper::Request<hyper::body::Incoming>,
-    ) -> Result<crate::http::Answer, hyper::Request<hyper::body::Incoming>> {
+    ) -> Result<icecore_gateway::http::Answer, hyper::Request<hyper::body::Incoming>> {
         let path = req.uri().path();
         let spans = path == "/v1/traces";
         if req.method() != hyper::Method::POST || !(spans || path == "/v1/logs") {
@@ -1372,8 +1375,11 @@ impl crate::http::Adapter for Otlp {
         }
         let door = door.clone();
         Ok(Box::pin(async move {
-            if crate::http::names_a_share(&req) {
-                return refuse(StatusCode::FORBIDDEN, crate::http::SHARE_ONLY_READS);
+            if icecore_gateway::http::names_a_share(&req) {
+                return refuse(
+                    StatusCode::FORBIDDEN,
+                    icecore_gateway::http::SHARE_ONLY_READS,
+                );
             }
             let tenant = door.tenant(&req).await?;
             match spans {
@@ -1551,11 +1557,11 @@ async fn store<R: Record>(
     spans: Vec<R>,
     deadline: std::time::Duration,
 ) -> Result<(u64, String), Refusal> {
-    let started = crate::clock::now();
+    let started = icecore_gateway::clock::now();
     let prefix = tenant.cfg.prefixes.first().map_or("", String::as_str);
     let (mut rejected, mut why) = (0, String::new());
     for s in spans {
-        if crate::clock::elapsed(started) >= deadline {
+        if icecore_gateway::clock::elapsed(started) >= deadline {
             let why = "the request's records took past their deadline: send it again for the rest";
             return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
         }
@@ -3510,8 +3516,15 @@ mod props_route {
 #[cfg(test)]
 mod model {
     use super::*;
-    use crate::http::Http;
-    use crate::http::model::{door_to, one_node};
+    use icecore_gateway::http::{Http, Products};
+    use icecore_gateway::testkit::one_node;
+
+    /// The door's products in these tests: OTLP alone.
+    const PRODUCTS: Products = |_| Ok(vec![Arc::new(Otlp::default())]);
+
+    async fn door_to(node: SocketAddr, change: impl FnOnce(&mut Http)) -> (Arc<Http>, SocketAddr) {
+        icecore_gateway::testkit::door_to(node, PRODUCTS, change).await
+    }
     use icecore_node::node::LocalNode as Node;
     use std::io::Write;
     use std::net::SocketAddr;
@@ -3557,6 +3570,23 @@ mod model {
 
     const PB: &str = "\r\ncontent-type: application/x-protobuf";
     const JS: &str = "\r\ncontent-type: application/json";
+
+    /// Why: a share link reads, tails and digests its one stream, nothing else: a request to
+    /// OTLP that comes with one is refused, never served by the token it also names (as the
+    /// door's own routes refuse one, `a_share_link_reads_and_tails_its_stream_alone`).
+    #[tokio::test]
+    async fn a_request_with_a_share_link_is_refused() {
+        let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
+        for path in ["/v1/traces", "/v1/logs"] {
+            for (path, more) in [
+                (format!("{path}?share=x"), ""),
+                (path.into(), "\r\nicecore-share: x"),
+            ] {
+                let head = format!("POST {path} HTTP/1.1\r\nauthorization: Bearer acme{JS}{more}");
+                assert_eq!(ask(at, &head, b"{}", None).await.0, 403, "{path} {more}");
+            }
+        }
+    }
 
     /// The events of `stream`, as the read route gives them.
     async fn events(at: SocketAddr, stream: &str) -> Vec<serde_json::Value> {
@@ -3967,7 +3997,7 @@ mod model {
         writer.abort();
         assert_eq!(&got[9..12], b"413");
         // the store's deadline: nothing more after it, and 503 for the rest
-        let tenant = crate::http::model::tenant_of(&door, 0);
+        let tenant = icecore_gateway::testkit::tenant_of(&door, 0);
         let spans = vec![span(2, 1, Some("d")), span(2, 2, Some("d"))];
         let got = store(&door, &tenant, spans.clone(), Duration::ZERO).await;
         assert_eq!(got.err().map(|r| r.0.as_u16()), Some(503));

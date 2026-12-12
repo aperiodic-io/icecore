@@ -399,9 +399,35 @@ async fn forks(w: &mut Mesh, client: String, from: String, at: u64, to: String, 
     w.http_owned.acked.insert(to, acked);
 }
 
+/// (the copy runs on a node, which may have finished it after the gateway that asked died:
+/// asked again, the fork is whole, and the client claims it to write)
+#[when(
+    regex = r#"^client "(\w+)" forks stream "([\w/-]+)" at (\d+) to stream "([\w/-]+)" over HTTP as tenant "(\w+)", and claims it if the node finished it$"#
+)]
+async fn forks_or_claims(
+    w: &mut Mesh,
+    client: String,
+    from: String,
+    at: u64,
+    to: String,
+    tenant: String,
+) {
+    let (status, said) = fork(w, &tenant, &from, at, &to);
+    assert_eq!(status, 200, "{said}");
+    w.http_owned.acked.insert(to.clone(), at + 1);
+    match said["whole"].as_bool() {
+        Some(true) => claims(w, client, to, tenant).await,
+        _ => {
+            assert_eq!(said["next_seq"].as_u64(), Some(at + 1), "{said}");
+            let epoch = said["epoch"].as_u64().expect("an epoch");
+            w.http_owned.claims.insert(client, (tenant, epoch));
+        }
+    }
+}
+
 /// What a reader of the nodes reads of owned stream `stream` (the SDK's, over TCP), by
 /// sequence number, once it reads `want` events (or 20 s went by).
-async fn read_owned(w: &Mesh, stream: &str, want: usize) -> Vec<Vec<u8>> {
+pub(crate) async fn read_owned(w: &Mesh, stream: &str, want: usize) -> Vec<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let mut c = sdk(w).consumer_at(stream, icecore_client::Cursor::new());
@@ -474,18 +500,28 @@ async fn forks_killed(
     w.start_gateway().await;
 }
 
+/// (the copy runs on a node, which goes on once the gateway that asked is killed: B holds a
+/// prefix of A's first `at`, or all of them and the fork event)
 #[then(
-    regex = r#"^a reader of stream "([\w/-]+)" reads part of the first (\d+) events of stream "([\w/-]+)" and no fork event$"#
+    regex = r#"^a reader of stream "([\w/-]+)" reads a prefix of the fork of the first (\d+) events of stream "([\w/-]+)", as far as the node that copies it got$"#
 )]
 async fn reads_part(w: &mut Mesh, to: String, at: usize, from: String) {
     let a = read_owned(w, &from, at).await;
     let b = read_owned(w, &to, 1).await;
     assert!(
-        !b.is_empty() && b.len() < at,
-        "B holds {} events: not mid-fork",
+        !b.is_empty() && b.len() <= at + 1,
+        "B holds {} events",
         b.len()
     );
-    assert_eq!(b[..], a[..b.len()], "B is not a prefix of A");
+    let copied = b.len().min(at);
+    assert_eq!(b[..copied], a[..copied], "B is not a prefix of A");
+    if b.len() > at {
+        let event: serde_json::Value = serde_json::from_slice(&b[at]).unwrap();
+        assert_eq!(
+            event,
+            serde_json::json!({"type": "fork", "from": from, "at": at})
+        );
+    }
 }
 
 #[then(

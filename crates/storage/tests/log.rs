@@ -871,7 +871,7 @@ fn opening_and_dropping_never_hangs() {
 fn seg_header_bytes(id: u64, generation: u64, base: u64) -> Vec<u8> {
     let mut b = vec![];
     b.extend_from_slice(b"PCSG");
-    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(icecore_storage::record::FORMAT as u32).to_le_bytes());
     for v in [id, generation, base] {
         b.extend_from_slice(&v.to_le_bytes());
     }

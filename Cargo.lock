@@ -1203,6 +1203,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "icecore-agents"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "icecore-client",
+ "icecore-gateway",
+ "icecore-node",
+ "icecore-wire",
+ "parking_lot",
+ "proptest",
+ "rand 0.9.5",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "icecore-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "icecore-gateway",
+ "proptest",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "icecore-client"
 version = "0.1.0"
 dependencies = [
@@ -1277,15 +1318,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "icecore-gateway"
+name = "icecore-durable"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
  "chrono",
- "clap",
- "flate2",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "icecore-client",
+ "icecore-gateway",
+ "icecore-node",
+ "icecore-wire",
+ "parking_lot",
+ "proptest",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "icecore-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
  "futures",
  "futures-util",
  "http-body-util",
@@ -1298,7 +1361,6 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "rcgen",
- "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -1306,8 +1368,27 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
  "xxhash-rust",
+]
+
+[[package]]
+name = "icecore-gateway-community"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "icecore-agents",
+ "icecore-durable",
+ "icecore-gateway",
+ "icecore-node",
+ "icecore-otlp",
+ "icecore-proxy",
+ "proptest",
+ "rand 0.9.5",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1340,6 +1421,50 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "icecore-otlp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "http-body-util",
+ "hyper",
+ "icecore-gateway",
+ "icecore-node",
+ "icecore-wire",
+ "parking_lot",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "icecore-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "icecore-gateway",
+ "icecore-node",
+ "parking_lot",
+ "proptest",
+ "rand 0.9.5",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
  "xxhash-rust",
 ]
 

@@ -26,10 +26,10 @@
 //! - **A cancel of a task that has ended** is answered the empty ack: the 2026-07-28 text says
 //!   nothing of it, and an ended task is a known one (its -32602 is for an id that is not).
 use crate::a2a::rfc3339;
-use crate::http::{Http, Refusal, Tenant, metered, most_owned, owner_refusal, refuse};
 use crate::mcp::{Door, TaskOp, err, tool_result};
 use hyper::StatusCode;
 use icecore_client::owned::Owner;
+use icecore_gateway::http::{Refusal, Tenant, metered, most_owned, owner_refusal, refuse};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -263,12 +263,12 @@ fn internal(r: Refusal) -> Unserved {
     )
 }
 
-impl Http {
+impl crate::AgentDoor {
     /// `tools/call` of a task tool, for a client that has tasks (the model's `Create`): the
     /// task's stream claimed and its first record stored before the answer (the model's
     /// `durable_create`), then the tool run by this gateway (`drive`). The `CreateTaskResult`.
     pub(crate) async fn task_create(
-        self: &Arc<Self>,
+        &self,
         tenant: &Arc<Tenant>,
         d: Door,
         tool: String,
@@ -296,7 +296,7 @@ impl Http {
 
     /// `tasks/get`, `tasks/update` and `tasks/cancel` of task `id` of `tenant`.
     pub(crate) async fn task(
-        self: &Arc<Self>,
+        &self,
         tenant: &Arc<Tenant>,
         op: TaskOp,
         id: &str,
@@ -327,7 +327,7 @@ impl Http {
         if !writes_tasks(tenant) {
             return match op {
                 TaskOp::Cancel => {
-                    let refusal = json!({ "code": crate::http::code::FORBIDDEN });
+                    let refusal = json!({ "code": icecore_gateway::http::code::FORBIDDEN });
                     let why = "this token may not cancel tasks";
                     Err((
                         err::INVALID_PARAMS,
@@ -379,7 +379,7 @@ impl Http {
     /// Runs the tool of task `stream` on `tenant`'s behalf, and stores its answer as the
     /// task's end with `owner`, the claim it drives under: refused if a cancel or a re-drive
     /// claimed it since (the model's `Finish`, `fence`).
-    fn drive(self: &Arc<Self>, tenant: &Arc<Tenant>, stream: String, mut owner: Owner, d: Door) {
+    fn drive(&self, tenant: &Arc<Tenant>, stream: String, mut owner: Owner, d: Door) {
         let (door, tenant) = (self.clone(), tenant.clone());
         tokio::spawn(async move {
             let answer = door.door_as(&tenant, d).await.map_err(|r| r.1);
@@ -418,7 +418,8 @@ impl Http {
     /// A claim of task `stream`, at a new epoch: within the tenant's quotas and rate, as a
     /// claim through the door is.
     async fn task_claim(&self, tenant: &Tenant, stream: &str) -> Result<Owner, Refusal> {
-        self.admit(tenant, stream, crate::http::CLAIM_BYTES).await?;
+        self.admit(tenant, stream, icecore_gateway::http::CLAIM_BYTES)
+            .await?;
         self.client.own(stream).await.map_err(|e| owner_refusal(&e))
     }
 
@@ -677,7 +678,8 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
-    use crate::http::model::{ask_with, door, door_to};
+    use crate::{door, door_to};
+    use icecore_gateway::testkit::ask_with;
     use std::net::SocketAddr;
     use std::time::Duration;
 
@@ -738,10 +740,10 @@ mod model {
 
     /// `tasks/get` until the task's status is not `working`, 15 s at most.
     async fn ended(at: SocketAddr, id: &str) -> Value {
-        let end = crate::clock::now() + Duration::from_secs(15);
+        let end = icecore_gateway::clock::now() + Duration::from_secs(15);
         loop {
             let t = get(at, "acme", id).await["result"].clone();
-            if t["status"] != "working" || crate::clock::now() > end {
+            if t["status"] != "working" || icecore_gateway::clock::now() > end {
                 return t;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1029,7 +1031,7 @@ mod model {
         );
         assert_eq!(
             r["structuredContent"]["code"],
-            crate::http::code::TOO_LARGE,
+            icecore_gateway::http::code::TOO_LARGE,
             "{}",
             r["structuredContent"]
         );
@@ -1054,7 +1056,7 @@ mod model {
         assert_eq!((status, r["isError"].as_bool()), (200, Some(true)));
         assert_eq!(
             r["structuredContent"]["code"],
-            crate::http::code::TOO_LARGE,
+            icecore_gateway::http::code::TOO_LARGE,
             "{}",
             r["structuredContent"]
         );
@@ -1100,7 +1102,7 @@ mod model {
             stream: "acme/x".into(),
         };
         assert_eq!(
-            none.bound(&claim),
+            crate::AgentDoor(none.clone()).bound(&claim),
             none.fork_timeout.as_millis() as u64 + DRIVE_MARGIN_MS
         );
         let wait = Door::Wait {
@@ -1108,7 +1110,10 @@ mod model {
             cursor: String::new(),
             timeout_ms: 7,
         };
-        assert_eq!(none.bound(&wait), 7 + DRIVE_MARGIN_MS);
+        assert_eq!(
+            crate::AgentDoor(none.clone()).bound(&wait),
+            7 + DRIVE_MARGIN_MS
+        );
     }
 
     /// Why: a task's record of exactly the most an owner's event holds is kept; one byte more
@@ -1117,7 +1122,7 @@ mod model {
     async fn a_record_at_the_most_an_owner_keeps_is_kept_and_one_byte_more_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let (_held, node_at) = icecore_node::test_util::reserve();
-        let mut cfg = crate::http::model::one_node(dir.path());
+        let mut cfg = icecore_gateway::testkit::one_node(dir.path());
         cfg.listen_tcp = Some(node_at);
         // (segments that take the largest owner's event: a node takes no batch past its own)
         cfg.segment_size = 16 << 20;

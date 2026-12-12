@@ -20,7 +20,7 @@ impl Http {
     /// Limitation: a sender that sends a part and stalls holds the whole length until
     /// `body_timeout`, as a head did before; the node's half of the room for bodies on their way
     /// (`Meter::unread`) if they ever starve the rest.
-    pub(crate) async fn body(
+    pub async fn body(
         &self,
         req: Request<Incoming>,
         len: usize,
@@ -67,7 +67,7 @@ impl Http {
 
     /// The body of a request that says its length (`content_length`), `most` bytes at most
     /// (413, told as `what`'s: "an MCP request is at most …"), read as `body` reads it.
-    pub(crate) async fn body_of(
+    pub async fn body_of(
         &self,
         req: Request<Incoming>,
         what: &str,
@@ -83,7 +83,7 @@ impl Http {
 
     /// Room for a request of `len` bytes among those in flight (`Config::inflight_bytes`),
     /// within `body_timeout`: one behind a door full of others is told to come back.
-    pub(crate) async fn room(&self, len: usize) -> Result<Option<OwnedSemaphorePermit>, Refusal> {
+    pub async fn room(&self, len: usize) -> Result<Option<OwnedSemaphorePermit>, Refusal> {
         match tokio::time::timeout(self.body_timeout, self.admitted.admit(len)).await {
             Ok(room) => Ok(room),
             Err(_) => refuse(
@@ -126,12 +126,7 @@ impl Http {
     /// Whether `tenant` may store `bytes` more to `stream`: within its quotas (a tenant at
     /// one stores no more, and reads and deletes as before), and its rate (it waits its turn,
     /// or is refused past the longest wait).
-    pub(crate) async fn admit(
-        &self,
-        tenant: &Tenant,
-        stream: &str,
-        bytes: u64,
-    ) -> Result<(), Refusal> {
+    pub async fn admit(&self, tenant: &Tenant, stream: &str, bytes: u64) -> Result<(), Refusal> {
         match tenant.held.admit(stream, bytes).await {
             Ok(()) => Ok(()),
             Err(admit::Refused::Quota(why)) => refuse(StatusCode::INSUFFICIENT_STORAGE, why),

@@ -25,11 +25,18 @@
 //!   live and are recorded there. Where the run stands is the session's (`Http::held`, under
 //!   `Proxy::session`'s lock, held by a task of its own), not a count in the door. A recording is no owned stream, so this is a
 //!   copy through the session's writer, not a fork (`fork_as`).
-use super::{Body, Http, MAX_EVENT, Refusal, StatusCode, Tenant, named, refuse, refuse_as};
+#![forbid(unsafe_code)]
+
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::StatusCode;
 use hyper::body::{Frame, Incoming};
 use hyper::{HeaderMap, Request, Response};
+use icecore_gateway::http::{
+    Adapter, Answer, Body, Http, MAX_EVENT, READ_BYTES, Refusal, Tenant, named, percent_decode,
+    refuse, refuse_as,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -187,7 +194,7 @@ pub struct Proxy {
 /// The calls each replay answered, by tenant and the name it counts by: `most` names a
 /// tenant at most, past which its least recently used is forgotten (and never another's).
 pub struct Replays {
-    counts: HashMap<String, crate::lru::Lru<String, usize>>,
+    counts: HashMap<String, icecore_gateway::lru::Lru<String, usize>>,
     most: usize,
 }
 
@@ -213,7 +220,7 @@ impl Replays {
 }
 
 impl Proxy {
-    pub fn new(cfg: &crate::Config) -> anyhow::Result<Proxy> {
+    pub fn new(cfg: &icecore_gateway::Config) -> anyhow::Result<Proxy> {
         for (name, base) in &cfg.proxy_upstreams {
             upstream(name, base)?;
         }
@@ -261,7 +268,7 @@ impl Proxy {
 /// URL's parser would climb above the base (`..`, `%2e%2e`, `\`), and `..%5c..` for a
 /// provider's server that reads `%5c` as `\`. The base's path is the most a call reaches.
 pub fn url(base: &str, path: &str) -> Option<reqwest::Url> {
-    let decoded = super::percent_decode(path.split('?').next().unwrap_or_default())?;
+    let decoded = percent_decode(path.split('?').next().unwrap_or_default())?;
     if decoded.split(['/', '\\']).any(|s| s == "." || s == "..") {
         return None;
     }
@@ -292,7 +299,7 @@ fn put_body(v: &mut serde_json::Value, key: &str, body: &[u8]) {
     use base64::Engine;
     match std::str::from_utf8(body) {
         Ok(text) => v[key] = text.into(),
-        Err(_) => v[format!("{key}_base64")] = super::STANDARD.encode(body).into(),
+        Err(_) => v[format!("{key}_base64")] = STANDARD.encode(body).into(),
     }
 }
 
@@ -301,7 +308,7 @@ fn get_body(v: &serde_json::Value, key: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     match v.get(key).and_then(|t| t.as_str()) {
         Some(text) => Some(text.as_bytes().to_vec()),
-        None => (super::STANDARD.decode(v.get(format!("{key}_base64"))?.as_str()?)).ok(),
+        None => (STANDARD.decode(v.get(format!("{key}_base64"))?.as_str()?)).ok(),
     }
 }
 
@@ -322,26 +329,33 @@ enum Rec {
     Bytes(Vec<u8>, Vec<OwnedSemaphorePermit>),
 }
 
-impl super::Adapter for Proxy {
-    fn take(
-        &self,
-        door: &Arc<Http>,
-        req: Request<Incoming>,
-    ) -> Result<super::Answer, Request<Incoming>> {
+impl Adapter for Proxy {
+    fn take(&self, door: &Arc<Http>, req: Request<Incoming>) -> Result<Answer, Request<Incoming>> {
         let Some((upstream, path)) = route(req.uri().path()) else {
             return Err(req);
         };
         let (upstream, path, door) = (upstream.to_string(), path.to_string(), door.clone());
-        Ok(Box::pin(
-            async move { door.proxy(&upstream, path, req).await },
-        ))
+        Ok(Box::pin(async move {
+            Door(door).proxy(&upstream, path, req).await
+        }))
     }
 }
 
-impl Http {
+/// The door, as the proxy's code takes it: `Http`'s calls, and the proxy's own.
+#[derive(Clone)]
+struct Door(Arc<Http>);
+
+impl std::ops::Deref for Door {
+    type Target = Http;
+    fn deref(&self) -> &Http {
+        &self.0
+    }
+}
+
+impl Door {
     /// A call through the proxy to `upstream`'s `path`: forwarded and recorded, or replayed.
-    pub(super) async fn proxy(
-        self: &Arc<Self>,
+    async fn proxy(
+        &self,
         upstream: &str,
         path: String,
         req: Request<Incoming>,
@@ -381,7 +395,7 @@ impl Http {
             }
         };
         let method = req.method().clone();
-        let cut = req.extensions().get::<crate::conn::Cut>().cloned();
+        let cut = req.extensions().get::<icecore_gateway::conn::Cut>().cloned();
         let path = match req.uri().query() {
             Some(q) => format!("{path}?{q}"),
             None => path,
@@ -390,7 +404,7 @@ impl Http {
             let why = format!("{path:?} reaches above upstream {upstream:?}");
             return refuse(StatusCode::BAD_REQUEST, why);
         };
-        let headers = super::proxy::forwarded(req.headers());
+        let headers = forwarded(req.headers());
         // the body's length before any of it is read, and room for it, as an append's
         let body = self.body_of(req, "a call's body", MAX_CALL).await?;
         let call = format!("{:016x}", rand::random::<u64>());
@@ -467,7 +481,7 @@ impl Http {
                 Some(c) if c.is_empty() => None,
                 Some(c) => Some((Ok::<_, Infallible>(Frame::data(c)), (rx, cut))),
                 None => {
-                    cut.as_ref().map(crate::conn::Cut::cut);
+                    cut.as_ref().map(icecore_gateway::conn::Cut::cut);
                     std::future::pending().await
                 }
             }
@@ -479,7 +493,7 @@ impl Http {
     /// Sends the answer's bytes to the client as they come (as long as it is there), and
     /// records them in `session`, with its head and its end.
     async fn tee(
-        self: Arc<Self>,
+        self,
         tenant: Arc<Tenant>,
         session: String,
         call: String,
@@ -558,7 +572,7 @@ impl Http {
     /// Appends what `tee` sends, in order: the answer's bytes that came while the last append
     /// was on its way as one event. Stops at the first append refused.
     async fn record(
-        self: Arc<Self>,
+        self,
         tenant: Arc<Tenant>,
         session: String,
         call: String,
@@ -615,7 +629,7 @@ impl Http {
         let (mut at, mut seen) = (String::new(), 0);
         let (mut recorded, mut head, mut body, mut end) = (None, None, vec![], None);
         'read: loop {
-            let (page, next) = self.read_as(tenant, stream, &at, super::READ_BYTES).await?;
+            let (page, next) = self.read_as(tenant, stream, &at, READ_BYTES).await?;
             if page.is_empty() {
                 break;
             }
@@ -701,7 +715,7 @@ impl Http {
     /// (copied into the session, or the copy of a call sent again), or None for a live call,
     /// its request appended in its place.
     async fn travel(
-        self: Arc<Self>,
+        self,
         tenant: Arc<Tenant>,
         recording: String,
         until: usize,
@@ -764,7 +778,7 @@ impl Http {
     ) -> Result<(), Refusal> {
         loop {
             let (page, next) = self
-                .read_as(tenant, session, &stands.at, super::READ_BYTES)
+                .read_as(tenant, session, &stands.at, READ_BYTES)
                 .await?;
             if page.is_empty() {
                 return Ok(());
@@ -800,9 +814,7 @@ impl Http {
     ) -> Result<Option<(serde_json::Value, Vec<u8>)>, Refusal> {
         let (mut at, mut last) = (at.to_string(), None);
         loop {
-            let (page, next) = self
-                .read_as(tenant, session, &at, super::READ_BYTES)
-                .await?;
+            let (page, next) = self.read_as(tenant, session, &at, READ_BYTES).await?;
             if page.is_empty() {
                 break;
             }
@@ -834,7 +846,7 @@ type Recorded = (serde_json::Value, serde_json::Value, Vec<u8>);
 /// its last call's key if that was a copy and the position of the page it is in, and the
 /// position read up to.
 #[derive(Default)]
-pub(super) struct Stands {
+pub(crate) struct Stands {
     calls: usize,
     copied: Vec<u64>,
     last: Option<u64>,
@@ -1194,6 +1206,9 @@ mod props {
 #[cfg(test)]
 mod model {
     use super::*;
+
+    /// The door's products in these tests: the proxy alone.
+    const PRODUCTS: icecore_gateway::http::Products = |cfg| Ok(vec![Arc::new(Proxy::new(cfg)?)]);
     use icecore_node::node::LocalNode as Node;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1288,7 +1303,7 @@ mod model {
     async fn node() -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let (_held, node_at) = icecore_node::test_util::reserve();
-        let mut node = super::super::model::one_node(dir.path());
+        let mut node = icecore_gateway::testkit::one_node(dir.path());
         node.listen_tcp = Some(node_at);
         let node = Node::open(node).await.unwrap();
         node.spawn_listeners().await.unwrap();
@@ -1310,7 +1325,11 @@ mod model {
         node_at: SocketAddr,
         upstream: SocketAddr,
         more: serde_json::Value,
-    ) -> (SocketAddr, Arc<Http>, Arc<crate::admit::testing::Counted>) {
+    ) -> (
+        SocketAddr,
+        Arc<Http>,
+        Arc<icecore_gateway::admit::testing::Counted>,
+    ) {
         let mut config = serde_json::json!({
             "nodes": [format!("tcp://{node_at}")], "node_token": "tok",
             "tokens": [{"token": "acme", "prefixes": ["acme/"]},
@@ -1321,7 +1340,7 @@ mod model {
             config[k] = v.clone();
         }
         let cfg = serde_json::from_value(config).unwrap();
-        let (http, counted) = crate::http::model::open_counted(&cfg).unwrap();
+        let (http, counted) = icecore_gateway::testkit::open_counted(&cfg, PRODUCTS).unwrap();
         let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
         (at.unwrap(), http, counted)
     }
@@ -1392,7 +1411,10 @@ mod model {
                 }
                 // (an event that is not JSON is no part of a recording)
                 events.extend(more.iter().filter_map(|e| {
-                    serde_json::from_slice::<serde_json::Value>(&crate::http::event_body(e)?).ok()
+                    serde_json::from_slice::<serde_json::Value>(&icecore_gateway::http::event_body(
+                        e,
+                    )?)
+                    .ok()
                 }));
                 cursor = page["cursor"].as_str().unwrap().to_string();
             }
@@ -1886,7 +1908,7 @@ mod model {
             post_event(at, "acme/big", &body("b", t.clone())).await;
         }
         post_event(at, "acme/big", &end("b")).await;
-        let read = || counted.used("acme/", crate::admit::Use::ReadBytes);
+        let read = || counted.used("acme/", icecore_gateway::admit::Use::ReadBytes);
         let before = read();
         let path = "/v1/proxy/anthropic/v1/messages";
         let replay = "icecore-key: acme\r\nicecore-replay: acme/big\r\n";
@@ -1918,7 +1940,7 @@ mod model {
         let more = serde_json::json!({ "body_timeout_ms": 300 });
         let (at, http, _) = door_with(node_at, p.at, more).await;
         // (the door's accept holds one place while it waits for a connection)
-        let idle = crate::frames::MAX_CONNS - 1;
+        let idle = icecore_gateway::frames::MAX_CONNS - 1;
         let mut s = TcpStream::connect(at).await.unwrap();
         let head = "POST /v1/proxy/anthropic/v1/messages HTTP/1.1\r\nhost: x\r\n\
                     icecore-key: acme\r\nicecore-session: acme/stuck\r\ncontent-length: 2\r\n\r\n{}";
@@ -1983,7 +2005,7 @@ mod model {
         let (node_at, _node, _dir) = node().await;
         let more = serde_json::json!({ "body_timeout_ms": 600_000, "write_timeout_ms": 500 });
         let (at, http, _) = door_with(node_at, p.at, more).await;
-        let idle = crate::frames::MAX_CONNS - 1;
+        let idle = icecore_gateway::frames::MAX_CONNS - 1;
         let rec = "icecore-key: acme\r\nicecore-session: acme/never\r\n";
         let _s = send(at, "/v1/proxy/anthropic/v1/messages", rec, b"{}").await;
         // (the client reads nothing, and stays connected)
@@ -2007,7 +2029,7 @@ mod model {
         let (answer, chunks) = anthropic();
         let p = provider(SSE, chunks, 1).await;
         let (node_at, _node, _dir) = node().await;
-        let (via, relay) = super::super::model::relay(node_at).await;
+        let (via, relay) = icecore_gateway::testkit::relay(node_at).await;
         let more = serde_json::json!({ "append_deadline_ms": 1000, "rpc_timeout_ms": 300 });
         let at = door_to(via, p.at, more).await;
         let rec = "icecore-key: acme\r\nicecore-session: acme/cut\r\n";

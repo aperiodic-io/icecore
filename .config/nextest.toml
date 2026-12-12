@@ -10,14 +10,14 @@ threads-required = "num-cpus"
 # the door's 30 s deadlines, and the test beside it got a 503 for an append in neither's fault
 # (an earlier change's and an earlier change's test (1): the two failed within 10 ms of each other, at drop-12 both times).
 [[profile.default.overrides]]
-filter = 'test(=http::proxy::model::odd_calls_and_answers_are_recorded_as_they_are_or_refused)'
+filter = 'test(=model::odd_calls_and_answers_are_recorded_as_they_are_or_refused)'
 threads-required = "num-cpus"
 
 # The proxy's tests of a client that stops reading record an answer of 7.5 MiB through fsynced
 # appends within 30 s, and run with nothing beside it: on a loaded runner the recording of
 # 19 MiB, as they once were, missed it (an earlier change's test (4)).
 [[profile.default.overrides]]
-filter = 'test(=http::proxy::model::an_agent_that_stops_reading_does_not_hold_the_recording_up) | test(=http::proxy::model::a_client_that_never_reads_is_dropped_and_gives_back_its_place)'
+filter = 'test(=model::an_agent_that_stops_reading_does_not_hold_the_recording_up) | test(=model::a_client_that_never_reads_is_dropped_and_gives_back_its_place)'
 threads-required = "num-cpus"
 
 # Mutation testing: stop immediately on the first failing test (.cargo/mutants.toml skips the

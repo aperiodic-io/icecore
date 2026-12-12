@@ -9,7 +9,7 @@ use std::hash::Hash;
 /// Entries by key, in order of last use (`get` and `insert` are uses; `peek` is not).
 /// `order` holds a key once for each use, with the use's count: all but the newest are stale,
 /// and are dropped as `put_out` comes to them, or all at once when they outnumber the map.
-pub(crate) struct Lru<K, V> {
+pub struct Lru<K, V> {
     map: HashMap<K, (V, u64)>,
     order: VecDeque<(K, u64)>,
     uses: u64,
@@ -27,11 +27,15 @@ impl<K, V> Default for Lru<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V> Lru<K, V> {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    pub(crate) fn contains<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> bool
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn contains<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> bool
     where
         K: Borrow<Q>,
     {
@@ -39,7 +43,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// The entry of `k`, not a use.
-    pub(crate) fn peek<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<&V>
+    pub fn peek<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
     {
@@ -47,7 +51,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// The entry of `k`, changed in place: not a use.
-    pub(crate) fn peek_mut<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&mut V>
+    pub fn peek_mut<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
     {
@@ -55,7 +59,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// The entry of `k`, used now.
-    pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&mut V>
+    pub fn get<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
     {
@@ -66,27 +70,27 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 
     /// `v` as `k`'s entry, used now.
-    pub(crate) fn insert(&mut self, k: K, v: V) {
+    pub fn insert(&mut self, k: K, v: V) {
         self.map.insert(k.clone(), (v, 0));
         self.used(k);
         self.compact();
     }
 
-    pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<V>
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
         self.map.remove(k).map(|(v, _)| v)
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+    pub fn values(&self) -> impl Iterator<Item = &V> {
         self.map.values().map(|(v, _)| v)
     }
 
     /// Takes out the entry used longest ago that `idle` takes. One it passes over is in use:
     /// it goes after the rest, as used now. A call steps past each entry in use at most
     /// once, so it costs one step for each request in flight, not one for each entry held.
-    pub(crate) fn put_out(&mut self, idle: impl Fn(&V) -> bool) -> Option<(K, V)> {
+    pub fn put_out(&mut self, idle: impl Fn(&V) -> bool) -> Option<(K, V)> {
         for _ in 0..self.order.len() {
             let (k, at) = self.order.pop_front()?;
             match self.map.get(&k) {
@@ -199,6 +203,7 @@ mod props {
                     }
                 }
                 prop_assert_eq!(lru.len(), want.len());
+                prop_assert_eq!(lru.is_empty(), want.is_empty());
                 most = most.max(lru.len());
                 prop_assert!(lru.order.len() <= 2 * most + 9, "stale uses are dropped");
             }

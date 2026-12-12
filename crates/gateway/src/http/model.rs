@@ -1,32 +1,37 @@
 use super::*;
 use crate::admit::testing::{Counted, Room};
-use icecore_node::node::{LocalNode as Node, NodeConfig};
+use icecore_node::node::LocalNode as Node;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// A node alone, with the default settings but small segments. The default's 1 GiB is
-/// zero-filled at open and again by the spare preallocator: 2 GiB of writes per test, and
-/// on a disk shared with the other tests' nodes this node's appends and commits wait
-/// behind theirs, past an append's deadline (30 s seen in CI).
-pub(crate) fn one_node(dir: &std::path::Path) -> NodeConfig {
-    let mut node = NodeConfig::single(0, "d0", dir.into(), "tok".into());
-    node.segment_size = 1 << 20;
-    node
-}
+pub(crate) use crate::testkit::{ask_with, one_node, relay, revoked, tenant_of};
 
-/// A door to a cluster of one node, changed by `change` before it listens.
+/// A door to a cluster of one node, serving this crate's products (`testkit::door`).
 pub(crate) async fn door(
     change: impl FnOnce(&mut Http),
 ) -> (SocketAddr, Arc<Node>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let (_held, at) = icecore_node::test_util::reserve();
-    let mut node = one_node(dir.path());
-    node.listen_tcp = Some(at);
-    let node = Node::open(node).await.unwrap();
-    node.spawn_listeners().await.unwrap();
-    let (http, at) = door_to(at, change).await;
-    drop(http);
-    (at, node, dir)
+    crate::testkit::door(crate::NO_PRODUCTS, change).await
+}
+
+/// A door to the node at `node`, serving this crate's products (`testkit::door_to`).
+pub(crate) async fn door_to(
+    node: SocketAddr,
+    change: impl FnOnce(&mut Http),
+) -> (Arc<Http>, SocketAddr) {
+    crate::testkit::door_to(node, crate::NO_PRODUCTS, change).await
+}
+
+/// As `door_to`, with the tenancy that counts (`testkit::door_counted`).
+pub(crate) async fn door_counted(
+    node: SocketAddr,
+    change: impl FnOnce(&mut Http),
+) -> (Arc<Http>, SocketAddr, Arc<Counted>) {
+    crate::testkit::door_counted(node, crate::NO_PRODUCTS, change).await
+}
+
+/// `testkit::open_counted`, serving this crate's products.
+pub(crate) fn open_counted(cfg: &Config) -> Result<(Arc<Http>, Arc<Counted>)> {
+    crate::testkit::open_counted(cfg, crate::NO_PRODUCTS)
 }
 
 /// Why: a tenant's rate is its own token's at the HTTP door too: a share whose tokens
@@ -42,52 +47,11 @@ fn each_tenant_of_the_door_takes_its_own_limiter_whatever_the_order_of_the_share
     let client = Client::connect(&["tcp://127.0.0.1:1"], "nodes").unwrap();
     let counted = Counted::new();
     let share = Shared::new(client, "nodes", &reversed, counted.clone()).unwrap();
-    let door = Http::open_with(&cfg, share, crate::PRODUCTS).unwrap();
+    let door = Http::open_with(&cfg, share, crate::NO_PRODUCTS).unwrap();
     for t in &door.tenants {
         let key = counted.rate_of(&t.held).expect("a rate");
         assert_eq!(key, icecore_node::node::rate_key(&t.cfg.token));
     }
-}
-
-/// A door to the node at `node`: a gateway of its cluster, and where it listens.
-/// The door's `i`th tenant of its config.
-pub(crate) fn tenant_of(door: &Http, i: usize) -> Arc<Tenant> {
-    door.tenants[i].clone()
-}
-
-/// The door's `i`th tenant with a key no node takes (these nodes keep no control plane):
-/// a revoked key's, from its next question on.
-pub(crate) fn revoked(door: &Http, i: usize) -> Arc<Tenant> {
-    let t = &door.tenants[i];
-    Arc::new(Tenant {
-        cfg: t.cfg.clone(),
-        held: t.held.clone(),
-        key: Some(Key::Token("pk_acme_k1_s3cret".into())),
-        expires_s: None,
-        tails: t.tails.clone(),
-    })
-}
-
-/// The door's `i`th token from now on the tenant `revoked` says.
-pub(crate) fn revoke(door: &mut Http, i: usize) {
-    door.tenants[i] = revoked(door, i);
-}
-
-pub(crate) async fn door_to(
-    node: SocketAddr,
-    change: impl FnOnce(&mut Http),
-) -> (Arc<Http>, SocketAddr) {
-    let (http, at, _) = door_counted(node, change).await;
-    (http, at)
-}
-
-/// The door of `cfg`, with a tenancy for tests that counts what each tenant used
-/// (`admit::testing::Counted`).
-pub(crate) fn open_counted(cfg: &Config) -> Result<(Arc<Http>, Arc<Counted>)> {
-    let counted = Counted::new();
-    let admit = counted.clone();
-    let shared = Shared::open(cfg, move |_| admit as Arc<dyn admit::Admit>)?;
-    Ok((Http::open_with(cfg, shared, crate::PRODUCTS)?, counted))
 }
 
 /// `open_counted`'s door.
@@ -98,26 +62,7 @@ pub(crate) fn open(cfg: &Config) -> Result<Arc<Http>> {
 /// A door no node can say anything of a key to (`Counted::unsaid`): as with no node up.
 fn open_unsaid(cfg: &Config) -> Arc<Http> {
     let admit = |_: &Client| Counted::unsaid() as Arc<dyn admit::Admit>;
-    Http::open_with(cfg, Shared::open(cfg, admit).unwrap(), crate::PRODUCTS).unwrap()
-}
-
-/// As `door_to`, with the door's tenancy, which counts what each tenant used.
-pub(crate) async fn door_counted(
-    node: SocketAddr,
-    change: impl FnOnce(&mut Http),
-) -> (Arc<Http>, SocketAddr, Arc<Counted>) {
-    let config = format!(
-        r#"{{"nodes": ["tcp://{node}"], "node_token": "tok",
-                "tokens": [{{"token": "acme", "prefixes": ["acme/"]}},
-                           {{"token": "acme-reads", "prefixes": ["acme/"], "write": false}},
-                           {{"token": "acme-team", "prefixes": ["acme/team/"]}},
-                           {{"token": "bolt", "prefixes": ["bolt/"]}},
-                           {{"token": "acme-client", "prefixes": ["acme/echo/tasks/"]}}]}}"#
-    );
-    let (mut http, counted) = open_counted(&serde_json::from_str(&config).unwrap()).unwrap();
-    change(Arc::get_mut(&mut http).unwrap());
-    let at = http.spawn_listener("127.0.0.1:0".parse().unwrap()).await;
-    (http, at.unwrap(), counted)
+    Http::open_with(cfg, Shared::open(cfg, admit).unwrap(), crate::NO_PRODUCTS).unwrap()
 }
 
 /// One request and its answer: the status, and the body as JSON.
@@ -129,31 +74,6 @@ async fn ask(
     body: &[u8],
 ) -> (u16, serde_json::Value) {
     ask_with(at, method, path, token, "", body).await
-}
-
-/// As `ask`, with more of the head (`name: value\r\n` each).
-pub(crate) async fn ask_with(
-    at: SocketAddr,
-    method: &str,
-    path: &str,
-    token: &str,
-    more: &str,
-    body: &[u8],
-) -> (u16, serde_json::Value) {
-    let mut s = TcpStream::connect(at).await.unwrap();
-    let head = format!(
-        "{method} {path} HTTP/1.1\r\nauthorization: Bearer {token}\r\nconnection: close\r\n{more}content-length: {}\r\n\r\n",
-        body.len()
-    );
-    s.write_all(&[head.as_bytes(), body].concat())
-        .await
-        .unwrap();
-    let mut got = vec![];
-    s.read_to_end(&mut got).await.unwrap();
-    let got = String::from_utf8(got).unwrap();
-    let (head, body) = got.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap_or_default())
 }
 
 /// One request over HTTP/1.0 (an answer the connection's end delimits, not chunked): the
@@ -2810,8 +2730,6 @@ async fn a_share_link_reads_and_tails_its_stream_alone() {
         ("POST", "/v1/streams/acme/s1/share"),
         ("GET", "/v1/streams?prefix=acme/s1"),
         ("GET", "/v1/usage"),
-        ("POST", "/v1/traces"),
-        ("POST", "/v1/logs"),
     ] {
         let (status, said) = ask(at, method, &with(path), "", b"x").await;
         assert_eq!(
@@ -3160,21 +3078,6 @@ async fn a_page_of_a_listed_origin_calls_the_door_and_another_does_not() {
     assert!(page.contains("sessionStorage") && !page.contains("localStorage"));
 }
 
-pub(crate) async fn relay(node: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let via = relay.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let mut conns = tokio::task::JoinSet::new();
-        while let Ok((mut from, _)) = relay.accept().await {
-            let mut to = TcpStream::connect(node).await.unwrap();
-            conns.spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
-            });
-        }
-    });
-    (via, task)
-}
-
 /// Asks for a tail of a stream, and returns the connection and what came until `until`
 /// was in it `times` times.
 async fn tail(at: SocketAddr, until: &str, times: usize) -> (TcpStream, String) {
@@ -3446,80 +3349,4 @@ async fn a_digest_reads_a_bounded_prefix_and_holds_a_tail_s_place() {
     let (_held, _) = tail(at, ": nothing new\n\n", 1).await;
     let (status, why) = ask(at, "GET", "/v1/streams/acme/d/digest", "acme", b"").await;
     assert_eq!(status, 503, "{why}");
-}
-
-/// Why: a tenant is billed a request for each one it makes, whichever product it reaches
-/// (the streams, Durable Streams, MCP, A2A, the LLM proxy), and one alone: metered where
-/// the request's tenant is found. A request no tenant makes is metered to none.
-#[tokio::test]
-async fn each_request_is_metered_once_to_its_tenant_whatever_it_reaches() {
-    let (_door, at, counted) = door_counted("127.0.0.1:1".parse().unwrap(), |_| {}).await;
-    let requests = || counted.used("acme/", Use::Requests);
-    let mcp = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let asks: [(&str, &str, &str, &[u8]); 5] = [
-        ("GET", "/v1/streams/acme%2Fs/events", "", b""),
-        ("GET", "/v1/stream/acme/d", "", b""),
-        ("POST", "/mcp", "content-type: application/json\r\n", mcp),
-        ("POST", "/a2a/acme/agent", "", b"{}"),
-        (
-            "POST",
-            "/v1/proxy/none/v1/messages",
-            "icecore-key: acme\r\n",
-            b"{}",
-        ),
-    ];
-    for (method, path, more, body) in asks {
-        let before = requests();
-        ask_with(at, method, path, "acme", more, body).await;
-        assert_eq!(requests(), before + 1, "{method} {path}");
-    }
-    let before = requests();
-    ask_with(at, "GET", "/v1/stream/acme/d", "nobody", "", b"").await;
-    assert_eq!(requests(), before, "no tenant's");
-}
-
-/// Why: the door asks its products in one order (`crate::PRODUCTS`, `Http::serve`), and each
-/// keeps the checks it makes before a token's: `/health`, `/ui` and a preflight need none;
-/// MCP refuses a foreign `Origin` (a page's, DNS rebinding) and a method other than POST
-/// before it looks at one; the proxy's token is `Icecore-Key`; a path no product takes is the
-/// door's own, and one the door has no route for is 404 whoever asks.
-#[tokio::test]
-async fn the_door_asks_its_products_in_order_each_with_its_own_checks_first() {
-    let (_door, at) = door_to("127.0.0.1:1".parse().unwrap(), |_| {}).await;
-    let mcp = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let asks = [
-        ("GET", "/health", "", "", 200, ""),
-        ("GET", "/ui", "", "", 200, ""),
-        (
-            "POST",
-            "/mcp",
-            "origin: https://evil.example\r\n",
-            mcp,
-            403,
-            "origin",
-        ),
-        ("GET", "/mcp", "", "", 405, "POST only"),
-        ("POST", "/mcp", "", mcp, 401, "token"),
-        ("GET", "/v1/stream/acme/d", "", "", 401, "token"),
-        (
-            "POST",
-            "/v1/proxy/none/v1/messages",
-            "",
-            "{}",
-            401,
-            "Icecore-Key",
-        ),
-        ("POST", "/a2a/acme/agent", "", "{}", 401, "token"),
-        ("POST", "/v1/traces", "", "", 401, "token"),
-        ("GET", "/v1/traces", "", "", 404, "no such request"),
-    ];
-    for (method, path, more, body, status, why) in asks {
-        let (got, r) = ask_with(at, method, path, "nobody", more, body.as_bytes()).await;
-        assert_eq!(got, status, "{method} {path}: {r}");
-        let said = r["error"].as_str().unwrap_or_default();
-        assert!(said.contains(why), "{method} {path}: {r}");
-    }
-    // a path of the door's own, past every product: its token asked for
-    let (got, _) = ask_with(at, "GET", "/v1/streams/acme%2Fs/events", "nobody", "", b"").await;
-    assert_eq!(got, 401);
 }
